@@ -214,17 +214,47 @@ bixi_esp_load_payload(void)
 }
 
 static void
-bixi_esp_save_log(const char *data, uint64_t len)
+bixi_nvram_save_raw_log(const char *data, uint64_t len)
+{
+	static const char16 nv_name[] = u"darwin_nvram";
+	if (BS == NULL || data == NULL || len == 0 || firmware_fault) return;
+
+	efi_block_io *bio = find_partition_named(nv_name, sizeof(nv_name) / sizeof(nv_name[0]));
+	if (bio == NULL || bio->media == NULL || bio->media->block_size == 0) return;
+
+	uint64_t bs = bio->media->block_size;
+	/* Write at +16 MiB inside 32 MiB darwin_nvram (well clear of NVRAM banks at offset 0) */
+	uint64_t start_lba = (16ULL << 20) / bs;
+	if (bio->media->last_block <= start_lba + 64) return;
+
+	uint64_t max_payload = (1ULL << 20) - 16; /* cap at 1 MiB */
+	if (len > max_payload) len = max_payload;
+	uint64_t total = 16 + len;
+	uint64_t aligned = (total + bs - 1) / bs * bs;
+	if (aligned > sizeof(block_buffer)) aligned = sizeof(block_buffer);
+
+	memset(block_buffer, 0, aligned);
+	memcpy(block_buffer, "BIXILOG1", 8);
+	memcpy(block_buffer + 8, &len, 8);
+	memcpy(block_buffer + 16, data, len);
+	clean_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + aligned);
+
+	efi_status ws = bio->write_blocks(bio, bio->media->media_id, start_lba, aligned, block_buffer);
+	if (!EFI_ERROR(ws)) {
+		bio->flush_blocks(bio);
+		print("bixi-log: raw blackbox saved %d bytes to darwin_nvram +16MiB\n", len);
+	} else {
+		print("bixi-log: raw blackbox write failed (%x)\n", ws);
+	}
+}
+
+static void
+bixi_esp_save_file(const char16 *target_path, const char *data, uint64_t len)
 {
 	static const efi_guid sfs_guid = EFI_SIMPLE_FILE_SYSTEM_GUID;
-	static const char16 log_path[] = u"\\EFI\\bixi-ios\\bixi_xnu_last.log";
 	static const char16 fallback_path[] = u"\\bixi_xnu_last.log";
 
 	if (BS == NULL || data == NULL || len == 0 || firmware_fault) return;
-	if (kernel_resources_held) {
-		print("bixi-esp: kernel_resources_held=1, skipping FAT write to avoid IRQ/UFS stall\n");
-		return;
-	}
 
 	efi_handle vol = bixi_esp_vol_handle;
 	efi_handle *handles = NULL;
@@ -242,7 +272,7 @@ bixi_esp_save_log(const char *data, uint64_t len)
 	if (!EFI_ERROR(BS->handle_protocol(vol, &sfs_guid, (void **)&sfs)) && sfs != NULL &&
 	    !EFI_ERROR(sfs->open_volume(sfs, &root)) && root != NULL) {
 		bixi_efi_file *f = NULL;
-		const char16 *target = log_path;
+		const char16 *target = target_path;
 
 		/* Delete previous log file first so no trailing garbage remains */
 		if (!EFI_ERROR(root->open(root, &f, target, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && f != NULL) {
@@ -272,13 +302,36 @@ bixi_esp_save_log(const char *data, uint64_t len)
 			f->close(f);
 			if (done == len) {
 				bixi_esp_log_saved = 1;
-				print("bixi-esp: saved %d bytes kernel/loader log to win_esp\n", done);
+				print("bixi-esp: saved %d bytes log to win_esp\n", done);
 			}
 		}
 		root->flush(root);
 		root->close(root);
 	}
 	if (handles != NULL) BS->free_pool(handles);
+}
+
+static void
+bixi_esp_save_log(const char *data, uint64_t len)
+{
+	static const char16 log_path[] = u"\\EFI\\bixi-ios\\bixi_xnu_last.log";
+	if (data == NULL || len == 0) {
+		compose_logs(NULL, 0);
+		data = staged_data;
+		len = staged_len;
+	}
+	/* Channel 1: polled raw BlockIo write to darwin_nvram +16 MiB (works even under held_irq_mask) */
+	bixi_nvram_save_raw_log(data, len);
+	/* Channel 2: standard FAT32 file on win_esp */
+	bixi_esp_save_file(log_path, data, len);
+}
+
+static void
+bixi_esp_save_preboot_log(void)
+{
+	static const char16 pre_path[] = u"\\EFI\\bixi-ios\\bixi_xnu_preboot.log";
+	compose_logs(NULL, 0);
+	bixi_esp_save_file(pre_path, staged_data, staged_len);
 }
 
 #endif /* BIXI_ESP_EXT_INC */

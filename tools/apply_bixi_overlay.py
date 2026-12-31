@@ -120,6 +120,14 @@ def main():
     )
 
     patch_file(
+        os.path.join(k90, "xnuloader/loader_02_platform_cpu_ufs_survey.inc"),
+        [
+            ('#define SILENCE_SECONDS         50', '#define SILENCE_SECONDS         15'),
+        ],
+        "bixi-stage1-silence-15s",
+    )
+
+    patch_file(
         os.path.join(k90, "xnuloader/loader_06_usb_entry.inc"),
         [
             (
@@ -142,6 +150,7 @@ def main():
             (
                 '\t\tkernel_return_intent = 0;\n'
                 '\t\trun_kernel(0, 0);',
+                '\t\tbixi_esp_save_preboot_log();\n'
                 '\t\tkernel_return_intent = 0;\n'
                 '\t\trun_kernel(0, 0);\n'
                 '\t\tbixi_esp_save_log(staged_data, staged_len);',
@@ -152,8 +161,8 @@ def main():
                 '\t\t\treboot();\n'
                 '\t\t}',
                 '\t\tif (!usb_connected) {\n'
-                '\t\t\tprint("boot fallback: holding screen 6s then rebooting to Android\\n");\n'
-                '\t\t\tBS->stall(6000000);\n'
+                '\t\t\tprint("boot fallback: holding screen 8s then rebooting to Android\\n");\n'
+                '\t\t\tBS->stall(8000000);\n'
                 '\t\t\treboot();\n'
                 '\t\t}',
             ),
