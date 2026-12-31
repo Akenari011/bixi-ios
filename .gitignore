@@ -1,0 +1,37 @@
+# Local work directories & reference clones (never commit)
+.work/
+out/
+build/
+tmp/
+
+# Proprietary Apple / Qualcomm / Xiaomi artifacts (strictly forbidden in public repo)
+*.ipsw
+*.dmg
+*.aea
+*.kdk
+*.xip
+*.mbn
+*.mdt
+*.b[0-9][0-9]
+*.fw
+*.bin
+*.img
+*.img.gz
+*.apfs
+*.efi
+*.obj
+*.o
+*.a
+*.dylib
+*.exe
+
+# Keys, certificates, backups & machine-local dumps
+*.pem
+*.key
+*.p12
+*.pfx
+*backup*/
+*dump*/
+.DS_Store
+__pycache__/
+*.pyc

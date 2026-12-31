@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Apply Xiaomi MIX Flip 2 (bixi / SM8750-AB) overlay onto pinned HackiOS SM8750 kernel tree.
+
+Safety & Hardware Adjustments Applied for bixi:
+  1. Platform identity: platform_annibale.name -> "bixi" (keeps all SM8750 phone branches intact).
+  2. Verified memory map: PAYLOAD_BASE 0xEB700000 -> 0xE5000000, PANIC_LOG_BASE 0xF3700000 -> 0xED000000
+     so the 129 MiB payload/panic window sits cleanly inside bixi's free DDR (0xD5100000..0xF3000000)
+     without overlapping HWFence_Shmem (0xD4E00000) or Kernel_Log (0xF3000000).
+  3. Inner OLED geometry: fallback 1156x2510 -> 1224x2912 (matches live PABL-FB GOP 1224x2912 @ 0xFC800000)
+     and MiniFramebufferIsland.h panel bounds -> 1224x2912.
+  4. Hard slot-write guard (BIXI_DISABLE_SLOT_WRITE): disables all GPT slot / UFS Boot LUN4 writes in
+     xnuloader (slot_apply_active & slot_set_active_other) to obey the bixi anti-brick rule.
+"""
+import argparse
+import os
+import shutil
+import struct
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXPECTED_COMMIT = "1ddda4fb6aae893c7ec7a99844e220931d760dad"
+
+
+def patch_file(path, replacements, tag):
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    changed = False
+    for old, new in replacements:
+        if new in text:
+            continue
+        if old not in text:
+            raise RuntimeError(f"[{tag}] Expected anchor not found in {path}:\n{old}")
+        if text.count(old) != 1:
+            raise RuntimeError(f"[{tag}] Anchor matched {text.count(old)} times in {path}:\n{old}")
+        text = text.replace(old, new, 1)
+        changed = True
+    if changed:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"  [PATCHED] {tag} -> {os.path.relpath(path)}")
+    else:
+        print(f"  [OK/IDEMPOTENT] {tag}")
+
+
+def verify_efi_pe_arm64(efi_path):
+    with open(efi_path, "rb") as f:
+        data = f.read()
+    if len(data) < 0x200 or data[:2] != b"MZ":
+        raise RuntimeError(f"Invalid DOS header in {efi_path}")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        raise RuntimeError(f"Invalid PE signature in {efi_path}")
+    machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+    if machine != 0xAA64:
+        raise RuntimeError(f"Unexpected PE machine 0x{machine:04X} (expected 0xAA64)")
+    opt_magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+    subsys = struct.unpack_from("<H", data, pe_off + 24 + 68)[0]
+    if opt_magic != 0x20B or subsys != 10:
+        raise RuntimeError(f"Unexpected PE32+/EFI subsystem (magic=0x{opt_magic:X}, subsys={subsys})")
+    print(f"  [PASS] Verified AArch64 UEFI PE/COFF: {efi_path} ({len(data)} bytes)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--k90-dir", required=True, help="Path to cloned hackios-xnu-kernel (k90-port)")
+    ap.add_argument("--build-loader", action="store_true", help="Compile loader-bixi.efi using clang + lld-link")
+    ap.add_argument("--out-dir", default=os.path.join(ROOT, "out"), help="Output directory for built loader")
+    ap.add_argument("--allow-unpinned", action="store_true", help="Skip strict commit hash check")
+    args = ap.parse_args()
+
+    k90 = os.path.abspath(args.k90_dir)
+    if not os.path.isdir(os.path.join(k90, "xnuloader")):
+        sys.exit(f"ERROR: {k90} does not look like hackios-xnu-kernel")
+
+    if not args.allow_unpinned and os.path.isdir(os.path.join(k90, ".git")):
+        head = subprocess.check_output(["git", "-C", k90, "rev-parse", "HEAD"], text=True).strip()
+        if head != EXPECTED_COMMIT:
+            print(f"  [WARN] Upstream commit is {head[:12]} (pinned baseline: {EXPECTED_COMMIT[:12]})")
+
+    print("=== Applying Xiaomi MIX Flip 2 (bixi) overlay ===")
+
+    # 1. Platform identity ("bixi")
+    patch_file(
+        os.path.join(k90, "xnuloader/platform_private.h"),
+        [
+            ('.name = "annibale", .io_base = 0x00400000', '.name = "bixi", .io_base = 0x00400000'),
+        ],
+        "platform-name-bixi",
+    )
+
+    # 2. Safe memory window avoiding HWFence_Shmem (0xD4E00000) & Kernel_Log (0xF3000000)
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_01_base_log_dt.inc"),
+        [
+            ('#define PAYLOAD_BASE        0xEB700000ULL', '#define PAYLOAD_BASE        0xE5000000ULL'),
+            ('#define PANIC_LOG_BASE      0xF3700000ULL', '#define PANIC_LOG_BASE      0xED000000ULL'),
+        ],
+        "safe-memory-window-0xE5000000",
+    )
+
+    # 3. Inner OLED fallback geometry (1224x2912)
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_06_usb_entry.inc"),
+        [
+            (
+                '\t\tSCREEN.width = 1156;\n\t\tSCREEN.height = 2510;\n\t\tSCREEN.stride = 1156 * 4;',
+                '\t\tSCREEN.width = 1224;\n\t\tSCREEN.height = 2912;\n\t\tSCREEN.stride = 1224 * 4;',
+            ),
+        ],
+        "inner-oled-1224x2912",
+    )
+
+    # 4. Hard anti-brick guard: BIXI_DISABLE_SLOT_WRITE (never write UFS LUN4 / GPT slot attrs)
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_slots.inc"),
+        [
+            (
+                'static int\nslot_apply_active(char target_slot)\n{',
+                'static int\nslot_apply_active(char target_slot)\n{\n'
+                '#ifdef BIXI_DISABLE_SLOT_WRITE\n'
+                '\t(void)target_slot;\n'
+                '\tprint("slot: bixi hard guard active (BIXI_DISABLE_SLOT_WRITE), skipping LUN4/GPT write\\n");\n'
+                '\treturn 0;\n'
+                '#endif',
+            ),
+        ],
+        "slot-write-guard-gpt",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_06b_android_slot.inc"),
+        [
+            (
+                'static const char *\nslot_set_active_other(void)\n{',
+                'static const char *\nslot_set_active_other(void)\n{\n'
+                '#ifdef BIXI_DISABLE_SLOT_WRITE\n'
+                '\tprint("slot: bixi hard guard active (BIXI_DISABLE_SLOT_WRITE), rebooting without slot switch\\n");\n'
+                '\treturn NULL;\n'
+                '#endif',
+            ),
+        ],
+        "slot-write-guard-lun",
+    )
+
+    # 5. Kernel framebuffer island bounds aligned to bixi 1224x2912 inner OLED
+    patch_file(
+        os.path.join(k90, "xnu/files/iokit/Kernel/MiniFramebufferIsland.h"),
+        [
+            ('#define FB_ISLAND_HOLE_PANEL_WIDTH      1156u', '#define FB_ISLAND_HOLE_PANEL_WIDTH      1224u'),
+            ('#define FB_ISLAND_HOLE_PANEL_HEIGHT     2510u', '#define FB_ISLAND_HOLE_PANEL_HEIGHT     2912u'),
+        ],
+        "kernel-panel-1224x2912",
+    )
+
+    if args.build_loader:
+        print("=== Building loader-bixi.efi (clang + lld-link) ===")
+        env = os.environ.copy()
+        env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
+        env["LOADER_VERSION"] = "bixi-stage0"
+        env["BUILD_ID"] = EXPECTED_COMMIT
+        subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
+        src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")
+        os.makedirs(args.out_dir, exist_ok=True)
+        dst_efi = os.path.join(args.out_dir, "loader-bixi.efi")
+        shutil.copy2(src_efi, dst_efi)
+        verify_efi_pe_arm64(dst_efi)
+
+
+if __name__ == "__main__":
+    main()
