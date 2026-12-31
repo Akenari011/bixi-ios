@@ -29,8 +29,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
-      - name: Build static ARM64 bixi-f2fs-probe (100% read-only)
-        run: bash tools/build_f2fs_probe.sh out
+      - name: Build static ARM64 Android tools (f2fs-probe & gpt-carve)
+        run: bash tools/build_tools.sh out
 
       - name: Clone pinned HackiOS SM8750 baseline (k90-port)
         run: |
@@ -45,15 +45,16 @@ jobs:
 
       - name: Record SHA-256 checksums
         run: |
-          sha256sum out/loader-bixi.efi out/bixi-f2fs-probe-arm64 | tee out/SHA256SUMS.txt
+          sha256sum out/loader-bixi.efi out/bixi-f2fs-probe-arm64 out/bixi-gpt-carve-arm64 | tee out/SHA256SUMS.txt
 
-      - name: Upload Stage 0 loader & probe artifacts
+      - name: Upload Stage 0/1 loader & Android tools artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: bixi-ios-loader-and-probe
+          name: bixi-ios-loader-and-tools
           path: |
             out/loader-bixi.efi
             out/bixi-f2fs-probe-arm64
+            out/bixi-gpt-carve-arm64
             out/SHA256SUMS.txt
           retention-days: 30
 

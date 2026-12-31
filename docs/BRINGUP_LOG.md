@@ -15,4 +15,14 @@
    - 实机 `Linux 6.6.118-android15` 内核实测：`F2FS_IOC_RESIZE_FS` 返回 **`EINVAL (22)`（原生支持在线缩容）**；
    - `/data` (`/dev/block/dm-52`) 共 `232.44 GiB`（可用 `201.97 GiB`），F2FS `segment_info` 总段数 `118,655`（最后非空段 `68,160`），**尾部连续纯空段高达 `50,494` 段（`~98.62 GiB`），无需 GC 搬迁即可直接划出双系统分区**；
    - 确认 `userdata` = `/dev/block/sda34`（4K LBA `3,107,840..64,041,978`，共 `60,934,139` 块），精准位于 256 GB UFS LUN0 (`64,041,984` 块) 最末尾紧贴备 GPT；
-   - SELinux 处于 `Enforcing (1)`，root 终端上下文 `u:r:ksu:s0`，`/dev/block/sda` 标签 `u:object_r:vendor_gpt_block_device:s0`（写 GPT 前需验证或放行 KSU SELinux 写权限）。
+   - SELinux 处于 `Enforcing (1)`，root 终端上下文 `u:r:ksu:s0`，`/dev/block/sda` 标签 `u:object_r:vendor_gpt_block_device:s0`（写 GPT 前需通过 `/data/adb/ksud sepolicy live` 放行写权限）。
+5. **原厂 GPT、`/dev/block/dm-52` 与 `fstab` 几何零差值实锤**：
+   - 主 GPT（`LBA 1`，表 `LBA 2..3`）与备 GPT（`LBA 64,041,983`，表 `LBA 64,041,979..64,041,980`）CRC32 全部通过且主备逐字节一致；64 槽位已用 34 个，剩余 30 个空闲槽位；
+   - 实测 `sda34 (userdata)` = `/dev/block/dm-52` = F2FS `raw_super->block_count` = **`249,586,233,344` 字节**（`60,934,139 × 4 KiB`），三者差值精确为 `0` 字节；
+   - `/vendor/etc/fstab.qcom` 确认 `metadata_encryption` 密钥位于独立 `sda17 (metadata)` 分区，`userdata` 尾部无加密 footer，且 F2FS `main_blkaddr = 182,272`、`segment_count_main = 118,655`（保留尾差 `507` 块）。
+6. **云端 `macos-15` XNU `12377.121.6` 完整编通（CI Run `53025482566`）**：
+   - 补齐 Apple Silicon runner 缺失的 `gmake` 与 `nproc` shim 后，零 KDK 自动完成 XNU Headers 导出、`libfirehose_kernel` / `libpthread_kext` 静态库构建、`mach.development.bixi` 内核编译与 Stage 1 `XNUP` 载荷打包（产物 `bixi-ios-xnu12377-stage1`, `14.48 MiB`）。
+7. **多系统安全缩容切分工具 [`tools/bixi_gpt_carve.c`](../tools/bixi_gpt_carve.c) 离线双盲校验通过**：
+   - 零外部依赖静态 ARM64 可执行程序，默认 `--dry-run` 纯只读；支持 `quad-136`（Win 48G + iOS 44G + macOS 44G，Android 保留 `~96.45 GiB`）、`quad-128`、`quad-120`、`triple-96` 及自定义配比；
+   - 严格对照 Linux 6.6 `fs/f2fs/gc.c` `f2fs_resize_fs()` 与 `update_sb_metadata()` 语义设计五道门控（写前 `O_RDWR` + `BLKROGET` 预检、原厂 GPT 落盘备份、`F2FS_IOC_RESIZE_FS` 含 `EAGAIN` 重试 + `statvfs`/`segment_info`/`O_DIRECT` superblock 三重核验、动态备表 `entries_lba` 原子写入与全段回读比对及失败自动回滚）；
+   - 已在宿主机使用实机原厂主/备 GPT 与 F2FS superblock 副本离线演练 `quad-136` 与 `triple-96`，经独立上游 GPT 校验器双盲交叉核验 100% 通过。
