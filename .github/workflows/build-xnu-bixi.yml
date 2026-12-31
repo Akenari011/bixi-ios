@@ -65,12 +65,16 @@ jobs:
       - name: Checkout bixi-ios
         uses: actions/checkout@v4
 
-      - name: Verify Xcode & install GNU make (gmake)
+      - name: Verify Xcode & install GNU make (gmake) + nproc
         run: |
           sw_vers
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           brew install make
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexec sysctl -n hw.ncpu\n' > "$HOME/.local/bin/nproc"
+          chmod +x "$HOME/.local/bin/nproc"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           gmake --version | head -n 1
 
       - name: Clone pinned HackiOS SM8750 baseline (k90-port)

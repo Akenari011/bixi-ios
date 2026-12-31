@@ -11,3 +11,8 @@
 3. **只读在线缩容预检与云端 macOS CI**：
    - 编写 100% 纯只读零写入工具 [`tools/bixi_f2fs_probe.c`](../tools/bixi_f2fs_probe.c)（仅发 `F2FS_IOC_RESIZE_FS` 超界探针 + 读取 `segment_info` 尾部空闲分布），便于后续零风险核验 `bixi` Linux `6.6.118` 对在线无损缩容的支持度。
    - 编写 [`.github/workflows/build-xnu-bixi.yml`](../.github/workflows/build-xnu-bixi.yml)，利用 GitHub Actions `macos-15`（Apple Silicon + Xcode）零 KDK 自动编译 `bixi` XNU `12377.121.6` 内核。
+4. **真机只读无损缩容预检通过（`v0.1.0-f2fs-probe`，零写入）**：
+   - 实机 `Linux 6.6.118-android15` 内核实测：`F2FS_IOC_RESIZE_FS` 返回 **`EINVAL (22)`（原生支持在线缩容）**；
+   - `/data` (`/dev/block/dm-52`) 共 `232.44 GiB`（可用 `201.97 GiB`），F2FS `segment_info` 总段数 `118,655`（最后非空段 `68,160`），**尾部连续纯空段高达 `50,494` 段（`~98.62 GiB`），无需 GC 搬迁即可直接划出双系统分区**；
+   - 确认 `userdata` = `/dev/block/sda34`（4K LBA `3,107,840..64,041,978`，共 `60,934,139` 块），精准位于 256 GB UFS LUN0 (`64,041,984` 块) 最末尾紧贴备 GPT；
+   - SELinux 处于 `Enforcing (1)`，root 终端上下文 `u:r:ksu:s0`，`/dev/block/sda` 标签 `u:object_r:vendor_gpt_block_device:s0`（写 GPT 前需验证或放行 KSU SELinux 写权限）。
