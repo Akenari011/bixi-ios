@@ -258,6 +258,49 @@ def main():
         "kernel-panel-1224x2912",
     )
 
+    # 6. Fix upstream minicrypto mc_ce_arm64.c bugs caught on live bixi boot:
+    #    (a) ID_AA64ISAR0_EL1 bits [19:16] is CRC32, NOT SHA512; FEAT_SHA512 is SHA2 [15:12] >= 2.
+    #    (b) XNU DEVELOPMENT_ARM64_BCM2837 builds with __ARM_NEON enabled; omitting v0..v18 clobbers
+    #        under bare `#ifdef KERNEL` lets Clang hold live SHA-512 loop vars in v1/v2 across inline asm,
+    #        corrupting SHA-384/SHA-512 self-test at mc_provider.c:522.
+    mc_ce_path = os.path.join(k90, "xnu/files/osfmk/minicrypto/mc_ce_arm64.c")
+    with open(mc_ce_path, "r", encoding="utf-8") as f:
+        mc_txt = f.read()
+    mc_changed = False
+    old_sha512_det = (
+        "\tuint64_t sha2_val = (isar0 >> 12) & 0xf;\n"
+        "\tuint64_t sha512_val = (isar0 >> 16) & 0xf;\n"
+        "\tuint64_t rndr_val = (isar0 >> 60) & 0xf;\n\n"
+        "\tmc_ce_caps.has_aes = (aes_val >= 1);\n"
+        "\tmc_ce_caps.has_pmull = (aes_val >= 2);\n"
+        "\tmc_ce_caps.has_sha1 = (sha1_val >= 1);\n"
+        "\tmc_ce_caps.has_sha256 = (sha2_val >= 1);\n"
+        "\tmc_ce_caps.has_sha512 = (sha512_val >= 1);"
+    )
+    new_sha512_det = (
+        "\tuint64_t sha2_val = (isar0 >> 12) & 0xf;\n"
+        "\tuint64_t rndr_val = (isar0 >> 60) & 0xf;\n\n"
+        "\tmc_ce_caps.has_aes = (aes_val >= 1);\n"
+        "\tmc_ce_caps.has_pmull = (aes_val >= 2);\n"
+        "\tmc_ce_caps.has_sha1 = (sha1_val >= 1);\n"
+        "\tmc_ce_caps.has_sha256 = (sha2_val >= 1);\n"
+        "\tmc_ce_caps.has_sha512 = (sha2_val >= 2);"
+    )
+    if new_sha512_det not in mc_txt:
+        if old_sha512_det not in mc_txt:
+            raise RuntimeError("[fix-mc-ce-sha512-detect] Anchor not found in mc_ce_arm64.c")
+        mc_txt = mc_txt.replace(old_sha512_det, new_sha512_det, 1)
+        mc_changed = True
+    if "\n#ifdef KERNEL\n" in mc_txt:
+        mc_txt = mc_txt.replace("\n#ifdef KERNEL\n", "\n#if defined(KERNEL) && !defined(__ARM_NEON)\n")
+        mc_changed = True
+    if mc_changed:
+        with open(mc_ce_path, "w", encoding="utf-8") as f:
+            f.write(mc_txt)
+        print(f"  [PATCHED] fix-mc-ce-neon-clobbers-and-sha512 -> {os.path.relpath(mc_ce_path)}")
+    else:
+        print("  [OK/IDEMPOTENT] fix-mc-ce-neon-clobbers-and-sha512")
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()

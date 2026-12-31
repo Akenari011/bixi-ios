@@ -34,3 +34,11 @@
    - 新增独立 freestanding AArch64 四系统总菜单 [`tools/bixi_boot_menu.c`](../tools/bixi_boot_menu.c)（`BixiBootMenu.efi`, `11.5 KiB`，双通道 UEFI `ConIn` + SM8750 SPMI v7 按键）；
    - 为 `loader-bixi.efi` 集成 [`tools/bixi_esp_ext.inc`](../tools/bixi_esp_ext.inc)（自动从 512 MiB `win_esp` 读取 `bixi-xnu.payload` 至 `0xE5000000` 并落盘 `bixi_xnu_last.log`），同时修复 K90 `ui_flush_splash_fb()` 在 `bixi` `1224×2912` 显存下覆盖 `0xFD400000` 的重叠拷贝问题；
    - 封装 Stage 1 `bootcpu=7 cpus=7 -v` XNU `12377.121.6` 测试载荷，准备首次真机点亮并回收完整内核日志。
+10. **真机首次完整跑通 XNU `12377.121.6` 内核至 `IONVRAM` 并抓回 23,737 B 完整日志（`v0.3.2-stage1-dynmem`）**：
+    - 实机验证修复：`v0.3.1` 停在 `wdt_arm()` 后源于固定地址 `0xE5000000` 盲读与 `PABL-FB` 下 `usb_start()` 重入；升级 UEFI `AllocatePages` 动态安全分配窗口 + 跳过直启 `usb_start()` 后，`loader-bixi.efi` 一次顺畅拉起 `phys window 0x8c0000000 (6 GiB)` 与 `PSCI CPU_ON core 0x10100`；
+    - **Darwin Kernel Version `25.6.0` (`xnu-12377.121.6`) 首次在 MIX Flip 2 (`bixi`) 真机点亮**：顺利跑过 `pmap_startup`（29 ms）、`vm_page_bootstrap`（385,756 free pages）、16 GiB `zones` / `zone_init`、Clutch 调度器、7 核 `processor_init`、`OSLog`、`Firehose`、`KDP`、`IOKit` 与 `IONVRAM`（自动识别新划出的 `darwin_nvram`）；
+    - 在 `STARTUP(EARLY_BOOT, minicrypto_init)` 处命中 `minicrypto: sha384 self-test failed @mc_provider.c:522`，随后 `other_cpu_return_stub` 零卡死收拢 `19,437 B` 内核日志并完整写入 `win_esp:\EFI\bixi-ios\bixi_xnu_last.log` 后安全重启回 Android；
+    - 经 `llvm-objdump` 反汇编 `mach.development.bixi` 中的 `_mc_ce_sha512_compress`，精准定位上游 `mc_ce_arm64.c` 的两处 Bug：
+      1. `ID_AA64ISAR0_EL1` 第 `[19:16]` 位是 `CRC32` 而非 `SHA512`（`FEAT_SHA512` 位于 `SHA2` `[15:12] >= 2`）；
+      2. XNU `DEVELOPMENT_ARM64_BCM2837` 编译时开启了 `__ARM_NEON`，上游用 `#ifdef KERNEL` 省略了内联汇编的 `"v0".."v4"` clobber 声明，导致 Clang 自动向量化将循环变量暂存在 `v1`/`v2` 时被 `ldp q0, q1` / `ldr q2` 踩坏。
+    - 已在 [`tools/apply_bixi_overlay.py`](../tools/apply_bixi_overlay.py) 同步修正两处 Bug（`sha2_val >= 2` 与 `#if defined(KERNEL) && !defined(__ARM_NEON)`），触发 `macos-15` CI 重编 XNU `12377.121.6`。
