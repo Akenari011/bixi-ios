@@ -27,7 +27,7 @@ jobs:
       - name: Install Linux cross-build toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Build static ARM64 bixi-f2fs-probe (100% read-only)
         run: bash tools/build_f2fs_probe.sh out
@@ -65,11 +65,13 @@ jobs:
       - name: Checkout bixi-ios
         uses: actions/checkout@v4
 
-      - name: Verify Xcode & macOS environment
+      - name: Verify Xcode & install GNU make (gmake)
         run: |
           sw_vers
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+          brew install make
+          gmake --version | head -n 1
 
       - name: Clone pinned HackiOS SM8750 baseline (k90-port)
         run: |

@@ -1,6 +1,6 @@
 # bixi-ios — Xiaomi MIX Flip 2 (`bixi`, SM8750) 原生 iOS 移植项目
 
-全球首个面向 **Xiaomi MIX Flip 2（代号 `bixi` / `O8`，型号 `2505APX7BC`，高通骁龙 8 至尊版 `SM8750-AB`）** 的开源裸机原生 iOS 移植工程。
+面向 **Xiaomi MIX Flip 2（代号 `bixi` / `O8`，型号 `2505APX7BC`，高通骁龙 8 至尊版 `SM8750-AB`）** 的开源裸机原生 iOS 移植工程。
 
 > **安全红线与合规声明**
 > - **零专有文件**：本公开仓库与 Release **不含任何 Apple iOS IPSW / DMG / KDK、小米/高通闭源固件、原厂 DXE 二进制或个人单机备份**；所有厂商与系统文件均由使用者从本人合法渠道/本机提取并在本地合成。
