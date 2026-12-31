@@ -99,6 +99,29 @@ bixi_is_direct_launch(void)
 	return 1;
 }
 
+static int
+bixi_alloc_payload_window(void)
+{
+	if (bixi_payload_base != 0) return 1;
+	uint64_t pages = PAYLOAD_RESERVE_SIZE >> 12; /* 129 MiB */
+	uint64_t addr = 0xFFFFFFFFULL;
+	efi_status st = BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, pages, &addr);
+	if (EFI_ERROR(st)) {
+		addr = 0;
+		st = BS->allocate_pages(AllocateAnyPages, EfiLoaderData, pages, &addr);
+	}
+	if (EFI_ERROR(st) || addr == 0) {
+		print("bixi-esp: FATAL allocate_pages(%d MiB) failed: %x\n",
+		      PAYLOAD_RESERVE_SIZE >> 20, st);
+		return 0;
+	}
+	bixi_payload_base = addr;
+	memset((void *)(uintptr_t)bixi_payload_base, 0, 4096);
+	print("bixi-esp: allocated safe %d MiB window at %x (panic=%x)\n",
+	      PAYLOAD_RESERVE_SIZE >> 20, bixi_payload_base, PANIC_LOG_BASE);
+	return 1;
+}
+
 static void
 bixi_esp_load_payload(void)
 {
@@ -107,14 +130,7 @@ bixi_esp_load_payload(void)
 	static const char16 path1[] = u"\\EFI\\bixi-ios\\bixi-xnu.payload";
 	static const char16 path2[] = u"\\bixi-xnu.payload";
 
-	/* Respect an already-staged XNUP payload in RAM (e.g., via USB fastboot or standalone shim). */
-	struct payload_header *existing = (struct payload_header *)PAYLOAD_BASE;
-	if (existing->magic == PAYLOAD_MAGIC && existing->size > 0 &&
-	    existing->size <= PAYLOAD_CONTAINER_MAX - sizeof(*existing)) {
-		print("bixi-esp: reusing pre-staged XNUP payload at %x (%d bytes)\n",
-		      PAYLOAD_BASE, (uint64_t)existing->size);
-		return;
-	}
+	if (!bixi_alloc_payload_window()) return;
 
 	uint64_t nhandles = 0;
 	efi_handle *handles = NULL;
@@ -123,6 +139,7 @@ bixi_esp_load_payload(void)
 		print("bixi-esp: no SimpleFileSystem volumes found\n");
 		return;
 	}
+	print("bixi-esp: scanning %d FAT volumes for bixi-xnu.payload...\n", nhandles);
 
 	for (uint64_t i = 0; i < nhandles; i++) {
 		bixi_efi_sfs *sfs = NULL;
@@ -166,19 +183,9 @@ bixi_esp_load_payload(void)
 			continue;
 		}
 
-		/* Claim PAYLOAD_BASE..PAYLOAD_BASE+PAYLOAD_RESERVE_SIZE so UEFI won't reuse it */
-		uint64_t claim = PAYLOAD_BASE;
-		efi_status ast = BS->allocate_pages(AllocateAddress, EfiLoaderData,
-		    PAYLOAD_RESERVE_SIZE >> 12, &claim);
-		if (EFI_ERROR(ast)) {
-			uint64_t need_pages = (fsize + 4095ULL) >> 12;
-			claim = PAYLOAD_BASE;
-			ast = BS->allocate_pages(AllocateAddress, EfiLoaderData, need_pages, &claim);
-			print("bixi-esp: reserve %x full failed, partial(%d pages)=%x\n",
-			      PAYLOAD_BASE, need_pages, ast);
-		}
-
-		uint8_t *dst = (uint8_t *)PAYLOAD_BASE;
+		print("bixi-esp: reading %d bytes from vol[%d] (%s)...\n",
+		      fsize, i, opened == path1 ? "EFI/bixi-ios" : "root");
+		uint8_t *dst = (uint8_t *)(uintptr_t)PAYLOAD_BASE;
 		uint64_t done = 0;
 		int read_ok = 1;
 		while (done < fsize) {
@@ -192,16 +199,17 @@ bixi_esp_load_payload(void)
 				break;
 			}
 			done += got;
+			if ((done & ((4ULL << 20) - 1)) == 0 && wdt_armed) wdt_pet();
 		}
 		f->close(f);
 		root->close(root);
 
 		if (read_ok && done == fsize) {
 			clean_dcache(PAYLOAD_BASE, PAYLOAD_BASE + fsize);
-			struct payload_header *ph = (struct payload_header *)PAYLOAD_BASE;
+			struct payload_header *ph = (struct payload_header *)(uintptr_t)PAYLOAD_BASE;
 			if (ph->magic == PAYLOAD_MAGIC) {
-				print("bixi-esp: loaded %d bytes from vol[%d] (%s) to %x\n",
-				      fsize, i, opened == path1 ? "EFI/bixi-ios" : "root", PAYLOAD_BASE);
+				print("bixi-esp: OK loaded %d bytes (magic=XNUP) at %x\n",
+				      fsize, PAYLOAD_BASE);
 				break;
 			} else {
 				print("bixi-esp: bad magic %x in file\n", (uint64_t)ph->magic);

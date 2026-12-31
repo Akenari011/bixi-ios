@@ -89,14 +89,34 @@ def main():
         "platform-name-bixi",
     )
 
-    # 2. Safe memory window avoiding HWFence_Shmem (0xD4E00000) & Kernel_Log (0xF3000000)
+    # 2. Safe dynamic memory window via UEFI AllocatePages (avoids any stock ABL TZ/PIL/Kernel_Log carveouts)
     patch_file(
         os.path.join(k90, "xnuloader/loader_01_base_log_dt.inc"),
         [
-            ('#define PAYLOAD_BASE        0xEB700000ULL', '#define PAYLOAD_BASE        0xE5000000ULL'),
-            ('#define PANIC_LOG_BASE      0xF3700000ULL', '#define PANIC_LOG_BASE      0xED000000ULL'),
+            (
+                '#define PAYLOAD_BASE        0xEB700000ULL',
+                'static uint64_t bixi_payload_base;\n#define PAYLOAD_BASE        (bixi_payload_base)',
+            ),
+            (
+                '#define PANIC_LOG_BASE      0xF3700000ULL',
+                '#define PANIC_LOG_BASE      (bixi_payload_base + PAYLOAD_CONTAINER_MAX)',
+            ),
         ],
-        "safe-memory-window-0xE5000000",
+        "safe-dynamic-memory-window",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_04_fault_payload_nvram.inc"),
+        [
+            (
+                '\tstruct payload_header *ph = (struct payload_header *)PAYLOAD_BASE;\n'
+                '\tint bad = 0, ended = 0;',
+                '\tint bad = 0, ended = 0;\n'
+                '\tif (PAYLOAD_BASE == 0) { memset(pi, 0, sizeof(*pi)); pi->cmdline = ""; return 0; }\n'
+                '\tstruct payload_header *ph = (struct payload_header *)(uintptr_t)PAYLOAD_BASE;',
+            ),
+        ],
+        "parse-payload-null-guard",
     )
 
     # 3. Inner OLED fallback geometry (1224x2912) + ESP payload/log extension + direct launch
@@ -139,13 +159,39 @@ def main():
                 '#include "bixi_esp_ext.inc"\n\n/* ------------------------------------------------------------------------ */\n\nefi_status EFIAPI\nefi_main(',
             ),
             (
-                '\tint have_payload = parse_payload(&pi, 0);',
-                '\tbixi_esp_load_payload();\n\tint have_payload = parse_payload(&pi, 0);',
-            ),
-            (
+                '\tscreen_quiet = 1;\n'
+                '\tint have_payload = parse_payload(&pi, 0);\n'
+                '\tmenu_kernel_version(pi.kernel, pi.kernel_size);   /* for the menu footer: unknown without a kernel */\n'
+                '\tblock_start();\n'
+                '\tinspect_storage();\n'
+                '\tmenu_ios_title = menu_read_ios_title();\n'
+                '\tslot_detect();\n'
+                '\tslot_snapshot_start();\n'
+                '\t/* Start USB peripheral before the boot menu so host tools can interrupt or attach at any time. */\n'
+                '\t(void)usb_start();\n'
+                '\tusb_hp_on_usb_started();\n'
                 '\tint menu_choice = nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu();',
-                '\tint menu_choice = (have_payload && bixi_is_direct_launch()) ? MENU_CHOICE_IOS :\n'
-                '\t    (nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu());',
+                '\t/* Keep live loader progress visible on inner OLED during Stage 1 bring-up */\n'
+                '\tscreen_quiet = 0;\n'
+                '\tint direct_launch = bixi_is_direct_launch();\n'
+                '\tprint("[1/5] bixi-stage1: direct_launch=%d\\n", (uint64_t)direct_launch);\n'
+                '\tbixi_esp_load_payload();\n'
+                '\tint have_payload = parse_payload(&pi, 1);\n'
+                '\tprint("[2/5] parse_payload -> have_payload=%d\\n", (uint64_t)have_payload);\n'
+                '\tmenu_kernel_version(pi.kernel, pi.kernel_size);\n'
+                '\tprint("[3/5] block_start & inspect_storage...\\n");\n'
+                '\tblock_start();\n'
+                '\tinspect_storage();\n'
+                '\tprint("[4/5] slot_detect (read-only)...\\n");\n'
+                '\tslot_detect();\n'
+                '\t/* Skip re-initializing QCOM USB device protocol when launched directly from PABL-FB menu */\n'
+                '\tif (!direct_launch) {\n'
+                '\t\t(void)usb_start();\n'
+                '\t\tusb_hp_on_usb_started();\n'
+                '\t}\n'
+                '\tint menu_choice = (have_payload && direct_launch) ? MENU_CHOICE_IOS :\n'
+                '\t    (nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu());\n'
+                '\tprint("[5/5] menu_choice=%d have_payload=%d -> launching XNU\\n", (uint64_t)menu_choice, (uint64_t)have_payload);',
             ),
             (
                 '\t\tkernel_return_intent = 0;\n'
