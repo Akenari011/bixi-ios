@@ -99,7 +99,26 @@ def main():
         "safe-memory-window-0xE5000000",
     )
 
-    # 3. Inner OLED fallback geometry (1224x2912)
+    # 3. Inner OLED fallback geometry (1224x2912) + ESP payload/log extension + direct launch
+    shutil.copy2(os.path.join(ROOT, "tools/bixi_esp_ext.inc"),
+                 os.path.join(k90, "xnuloader/bixi_esp_ext.inc"))
+
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_06a_screen_ui.inc"),
+        [
+            (
+                '\t\tuint64_t bytes = (uint64_t)SCREEN.height * SCREEN.stride;\n'
+                '\t\tclean_dcache(SCREEN.base, SCREEN.base + bytes);\n'
+                '\t\tmemcpy((void *)(uintptr_t)0xfd400000ULL, (const void *)(uintptr_t)SCREEN.base, bytes);\n'
+                '\t\tclean_dcache(0xfd400000ULL, 0xfd400000ULL + bytes);',
+                '\t\tuint64_t bytes = (uint64_t)SCREEN.height * SCREEN.stride;\n'
+                '\t\t/* bixi 1224x2912x4 = 0xD98C00 bytes overlaps 0xFD400000; GOP scans 0xFC800000 directly */\n'
+                '\t\tclean_dcache(SCREEN.base, SCREEN.base + bytes);',
+            ),
+        ],
+        "fix-bixi-fb-overlap-0xfd400000",
+    )
+
     patch_file(
         os.path.join(k90, "xnuloader/loader_06_usb_entry.inc"),
         [
@@ -107,8 +126,39 @@ def main():
                 '\t\tSCREEN.width = 1156;\n\t\tSCREEN.height = 2510;\n\t\tSCREEN.stride = 1156 * 4;',
                 '\t\tSCREEN.width = 1224;\n\t\tSCREEN.height = 2912;\n\t\tSCREEN.stride = 1224 * 4;',
             ),
+            (
+                '/* ------------------------------------------------------------------------ */\n\nefi_status EFIAPI\nefi_main(',
+                '#include "bixi_esp_ext.inc"\n\n/* ------------------------------------------------------------------------ */\n\nefi_status EFIAPI\nefi_main(',
+            ),
+            (
+                '\tint have_payload = parse_payload(&pi, 0);',
+                '\tbixi_esp_load_payload();\n\tint have_payload = parse_payload(&pi, 0);',
+            ),
+            (
+                '\tint menu_choice = nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu();',
+                '\tint menu_choice = (have_payload && bixi_is_direct_launch()) ? MENU_CHOICE_IOS :\n'
+                '\t    (nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu());',
+            ),
+            (
+                '\t\tkernel_return_intent = 0;\n'
+                '\t\trun_kernel(0, 0);',
+                '\t\tkernel_return_intent = 0;\n'
+                '\t\trun_kernel(0, 0);\n'
+                '\t\tbixi_esp_save_log(staged_data, staged_len);',
+            ),
+            (
+                '\t\tif (!usb_connected) {\n'
+                '\t\t\tprint("boot fallback: no computer on USB: restarting\\n");\n'
+                '\t\t\treboot();\n'
+                '\t\t}',
+                '\t\tif (!usb_connected) {\n'
+                '\t\t\tprint("boot fallback: holding screen 6s then rebooting to Android\\n");\n'
+                '\t\t\tBS->stall(6000000);\n'
+                '\t\t\treboot();\n'
+                '\t\t}',
+            ),
         ],
-        "inner-oled-1224x2912",
+        "inner-oled-and-esp-loader",
     )
 
     # 4. Hard anti-brick guard: BIXI_DISABLE_SLOT_WRITE (never write UFS LUN4 / GPT slot attrs)
@@ -157,7 +207,7 @@ def main():
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage0"
+        env["LOADER_VERSION"] = "bixi-stage1"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")

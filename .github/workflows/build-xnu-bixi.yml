@@ -32,6 +32,9 @@ jobs:
       - name: Build static ARM64 Android tools (f2fs-probe & gpt-carve)
         run: bash tools/build_tools.sh out
 
+      - name: Build freestanding AArch64 UEFI BixiBootMenu.efi
+        run: bash tools/build_boot_menu.sh out
+
       - name: Clone pinned HackiOS SM8750 baseline (k90-port)
         run: |
           source config/bixi.conf
@@ -45,13 +48,14 @@ jobs:
 
       - name: Record SHA-256 checksums
         run: |
-          sha256sum out/loader-bixi.efi out/bixi-f2fs-probe-arm64 out/bixi-gpt-carve-arm64 | tee out/SHA256SUMS.txt
+          sha256sum out/BixiBootMenu.efi out/loader-bixi.efi out/bixi-f2fs-probe-arm64 out/bixi-gpt-carve-arm64 | tee out/SHA256SUMS.txt
 
       - name: Upload Stage 0/1 loader & Android tools artifacts
         uses: actions/upload-artifact@v4
         with:
           name: bixi-ios-loader-and-tools
           path: |
+            out/BixiBootMenu.efi
             out/loader-bixi.efi
             out/bixi-f2fs-probe-arm64
             out/bixi-gpt-carve-arm64

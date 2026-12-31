@@ -26,3 +26,11 @@
    - 零外部依赖静态 ARM64 可执行程序，默认 `--dry-run` 纯只读；支持 `quad-136`（Win 48G + iOS 44G + macOS 44G，Android 保留 `~96.45 GiB`）、`quad-128`、`quad-120`、`triple-96` 及自定义配比；
    - 严格对照 Linux 6.6 `fs/f2fs/gc.c` `f2fs_resize_fs()` 与 `update_sb_metadata()` 语义设计五道门控（写前 `O_RDWR` + `BLKROGET` 预检、原厂 GPT 落盘备份、`F2FS_IOC_RESIZE_FS` 含 `EAGAIN` 重试 + `statvfs`/`segment_info`/`O_DIRECT` superblock 三重核验、动态备表 `entries_lba` 原子写入与全段回读比对及失败自动回滚）；
    - 已在宿主机使用实机原厂主/备 GPT 与 F2FS superblock 副本离线演练 `quad-136` 与 `triple-96`，经独立上游 GPT 校验器双盲交叉核验 100% 通过。
+8. **真机无损四系统在线缩容与 GPT 切分一次通过（`quad-136`，零数据丢失）**：
+   - 使用 `v0.2.0-multiboot-carve` 实机放行 `ksud sepolicy patch` 后执行 `--preset quad-136 --allow-relocate --apply --confirm-backup`：
+     - `F2FS_IOC_RESIZE_FS` 在线迁移 `3,340.86 MiB` 温数据返回 `0`，`block_count=25,282,555`、`segs_main=49,023` 与新 `sda34` 零块差值；
+     - 重启回原厂 HyperOS 后 `/data` 完整保留 `96 GiB`（30 GiB 用户数据完好，BL 解锁与 AVB 状态未受任何影响），新增 `win_esp (sda35)`、`darwin (sda36)`、`darwin_var (sda37)`、`win_os (sda38)`、`macos (sda39)`、`darwin_nvram (sda40)` 6 个分区全部识别上线。
+9. **Stage 1 四系统 UEFI 引导菜单与 PC-Free XNU 载荷套件就绪（`v0.3.0-stage1-xnu-boot`）**：
+   - 新增独立 freestanding AArch64 四系统总菜单 [`tools/bixi_boot_menu.c`](../tools/bixi_boot_menu.c)（`BixiBootMenu.efi`, `11.5 KiB`，双通道 UEFI `ConIn` + SM8750 SPMI v7 按键）；
+   - 为 `loader-bixi.efi` 集成 [`tools/bixi_esp_ext.inc`](../tools/bixi_esp_ext.inc)（自动从 512 MiB `win_esp` 读取 `bixi-xnu.payload` 至 `0xE5000000` 并落盘 `bixi_xnu_last.log`），同时修复 K90 `ui_flush_splash_fb()` 在 `bixi` `1224×2912` 显存下覆盖 `0xFD400000` 的重叠拷贝问题；
+   - 封装 Stage 1 `bootcpu=7 cpus=7 -v` XNU `12377.121.6` 测试载荷，准备首次真机点亮并回收完整内核日志。
