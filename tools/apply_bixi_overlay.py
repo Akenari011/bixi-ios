@@ -2970,12 +2970,27 @@ def main():
         "bixi-ipa-power-not-submitted-reset",
     )
 
-    # 32. Stage 4.1: Append a compact 1-line radio/DMS/IPA status summary to annibale_bb_report()
-    #     so every periodic 10s snapshot reports SIM1/SIM2 NAS reg/RAT, DMS mode/ack/seen, SSR stops,
-    #     and IPA readiness even if userspace bluetoothd scans fill the console ring.
+    # 32. Stage 4.2: Append compact persistent radio/QTEE/qteels/IPA/MPSS-crash diagnostics to
+    #     annibale_bb_report() so every periodic snapshot exposes SIM1/SIM2 NAS reg/RAT, DMS,
+    #     ufs_native state, QTEE CPFM/RPMB/FS counts, qteels status, IPA bringup stage/stop, and
+    #     last SMEM 421 crash string even when userspace bluetoothd scans wrap the console ring.
     patch_file(
         os.path.join(k90, "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp"),
         [
+            (
+                'bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);\n'
+                'bool annibale_ipa_data_ready(void);\n'
+                '}',
+                'bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);\n'
+                'bool annibale_ipa_data_ready(void);\n'
+                'bool annibale_ufs_native_active(void);\n'
+                'void annibale_qtee_get_diag(int *ready, uint64_t *calls, uint64_t *ok, uint64_t *err,\n'
+                '    uint64_t *rpmb_ops, uint64_t *fs_ops, uint64_t *time_ops, int32_t *last_res);\n'
+                'void annibale_qteels_get_diag(uint32_t *reqs, uint32_t *ok, int *last_rc, uint32_t *last_st);\n'
+                'void annibale_ipa_get_diag(int *stage, int *stop, int *dpm_open, int *qmi_ready);\n'
+                'void annibale_modem_last_crash_str(char *out, size_t cap, uint32_t *seq_out);\n'
+                '}',
+            ),
             (
                 '\t\tIOLog("annibale-bb: shared port svc 0x%x sub %u %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "\n'
                 '\t\t    "given up %u\\n", bbq_mux_service(m), bbq_mux_sub(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting,\n'
@@ -2991,17 +3006,607 @@ def main():
                 '\t    bb_serving[1].known ? (int)bb_serving[1].reg : -1, bb_serving[1].rat,\n'
                 '\t    bb_dms_mode, bb_dms.ack, bb_dms.seen, bb_dms_sets, bb_mpss_stops,\n'
                 '\t    annibale_ipa_data_ready() ? 1 : 0);\n'
-                '\tIOLockUnlock(bb_lock);',
+                '\tIOLockUnlock(bb_lock);\n'
+                '\t{\n'
+                '\t\tint q_rdy = 0, ql_rc = 0, ipa_st = 0, ipa_stop = 0, ipa_dpm = 0, ipa_qmi = 0;\n'
+                '\t\tint32_t q_last = 0;\n'
+                '\t\tuint64_t q_calls = 0, q_ok = 0, q_err = 0, q_rpmb = 0, q_fs = 0, q_time = 0;\n'
+                '\t\tuint32_t ql_req = 0, ql_ok = 0, ql_st = 0, cseq = 0;\n'
+                '\t\tchar crash_buf[160] = { 0 };\n'
+                '\t\tannibale_qtee_get_diag(&q_rdy, &q_calls, &q_ok, &q_err, &q_rpmb, &q_fs, &q_time, &q_last);\n'
+                '\t\tannibale_qteels_get_diag(&ql_req, &ql_ok, &ql_rc, &ql_st);\n'
+                '\t\tannibale_ipa_get_diag(&ipa_st, &ipa_stop, &ipa_dpm, &ipa_qmi);\n'
+                '\t\tannibale_modem_last_crash_str(crash_buf, sizeof(crash_buf), &cseq);\n'
+                '\t\tIOLog("annibale-bb: diag ufs_native=%d qtee(rdy=%d pfm=%llu/%llu/%llu res=%d rpmb=%llu fs=%llu time=%llu) "\n'
+                '\t\t    "qteels(req=%u ok=%u rc=%d st=%u) ipa(st=%d stop=%d dpm=%d qmi=%d)\\n",\n'
+                '\t\t    annibale_ufs_native_active() ? 1 : 0, q_rdy,\n'
+                '\t\t    (unsigned long long)q_calls, (unsigned long long)q_ok, (unsigned long long)q_err,\n'
+                '\t\t    (int)q_last, (unsigned long long)q_rpmb, (unsigned long long)q_fs, (unsigned long long)q_time,\n'
+                '\t\t    ql_req, ql_ok, ql_rc, ql_st, ipa_st, ipa_stop, ipa_dpm, ipa_qmi);\n'
+                '\t\tif (cseq != 0 || crash_buf[0] != \'\\0\') {\n'
+                '\t\t\tIOLog("annibale-bb: last_mpss_crash(#%u): %s\\n", cseq, crash_buf[0] ? crash_buf : "<empty>");\n'
+                '\t\t}\n'
+                '\t}',
             ),
         ],
-        "bixi-bb-report-radio-summary",
+        "bixi-bb-report-radio-and-qtee-diag",
+    )
+
+    # 33. Stage 4.2: Prime UFSHC UEFI slot 0 with a real SCSI READ(10) right after flush_log()
+    #     and before handing off to XNU. On bixi, bixi_esp_save_preboot_log() writes + flushes
+    #     darwin_nvram leaving CDB 0x35 (SYNCHRONIZE CACHE) in UEFI slot 0, which caused
+    #     annibale_ufshc.c hc_uefi_slot0() to reject ufs_native=1 -> UFS W-LUN 0xC4 RPMB returned
+    #     ENXIO -> QTEE CPFM / qteels Smart Transmit license check failed -> MPSS crashed (stops=1).
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_05_layout_run_kernel.inc"),
+        [
+            (
+                'static void ui_boot_progress(int pct, const char *stage, const char *klog, uint32_t klog_len);',
+                'static void ui_boot_progress(int pct, const char *stage, const char *klog, uint32_t klog_len);\n'
+                'static void bixi_ufs_prime_slot0_read(int quiet);',
+            ),
+            (
+                '\tflush_log();\n'
+                '\t/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */',
+                '\tflush_log();\n'
+                '\tbixi_ufs_prime_slot0_read(0);\n'
+                '\t/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */',
+            ),
+        ],
+        "bixi-loader-prime-ufs-slot0-read",
+    )
+
+    # 34. Stage 4.2: Seed /persist/rfs/msm/mpss read-only into QTEE VFS and expose it as a
+    #     read-only fallback seed for annibale_tftp.inc /readwrite/<rel> requests (matching
+    #     tqftpserv-stock on bixi Denial, without ever writing stock persist), plus raise
+    #     TFTP_FILES from 16 to 64 and expose QTEE diagnostic counters.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_qtee_fs.inc"),
+        [
+            (
+                '\tuint32_t qtifp_ino = qtee_ext4_lookup_child(&sb, 2u, "qti_fp");\n'
+                '\tif (qtifp_ino != 0) {\n'
+                '\t\tqtee_ext4_import_dir(&sb, qtifp_ino, "/persist/qti_fp", 0, &imported);\n'
+                '\t}\n'
+                '\tprintf("qtee: seeded VFS from persist ext4: %u files (%zu bytes)\\n", imported, qtee_vfs_total_bytes);',
+                '\tuint32_t qtifp_ino = qtee_ext4_lookup_child(&sb, 2u, "qti_fp");\n'
+                '\tif (qtifp_ino != 0) {\n'
+                '\t\tqtee_ext4_import_dir(&sb, qtifp_ino, "/persist/qti_fp", 0, &imported);\n'
+                '\t}\n'
+                '\tuint32_t rfs_ino = qtee_ext4_lookup_child(&sb, 2u, "rfs");\n'
+                '\tuint32_t rfs_msm_ino = rfs_ino ? qtee_ext4_lookup_child(&sb, rfs_ino, "msm") : 0;\n'
+                '\tuint32_t rfs_mpss_ino = rfs_msm_ino ? qtee_ext4_lookup_child(&sb, rfs_msm_ino, "mpss") : 0;\n'
+                '\tif (rfs_mpss_ino != 0) {\n'
+                '\t\tuint32_t before_rfs = imported;\n'
+                '\t\tqtee_ext4_import_dir(&sb, rfs_mpss_ino, "/persist/rfs/msm/mpss", 0, &imported);\n'
+                '\t\tprintf("qtee: seeded persist/rfs/msm/mpss: %u files\\n", imported - before_rfs);\n'
+                '\t}\n'
+                '\tprintf("qtee: seeded VFS from persist ext4: %u files (%zu bytes)\\n", imported, qtee_vfs_total_bytes);',
+            ),
+        ],
+        "bixi-qtee-seed-persist-rfs-mpss",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_qtee.h"),
+        [
+            (
+                '/* Returns true when all 4 /persist/fingerprint/meta/bge_00000{0,1,2,3}00.dat matrices exist in QTEE VFS. */\n'
+                'bool annibale_qtee_vfs_has_bge_bins(void);',
+                '/* Returns true when all 4 /persist/fingerprint/meta/bge_00000{0,1,2,3}00.dat matrices exist in QTEE VFS. */\n'
+                'bool annibale_qtee_vfs_has_bge_bins(void);\n'
+                '\n'
+                '/* Copy a read-only file from the seeded persist VFS into a kalloc_data() buffer for TFTP /readwrite seeding. */\n'
+                'bool annibale_qtee_persist_file_copy(const char *vfs_path, uint8_t **data_out, uint32_t *size_out);\n'
+                '\n'
+                '/* Export compact QTEE/CPFM/RPMB/FS counters for persistent baseband diagnostics. */\n'
+                'void annibale_qtee_get_diag(int *ready, uint64_t *calls, uint64_t *ok, uint64_t *err,\n'
+                '    uint64_t *rpmb_ops, uint64_t *fs_ops, uint64_t *time_ops, int32_t *last_res);',
+            ),
+        ],
+        "bixi-qtee-h-persist-copy-and-diag",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_qtee.c"),
+        [
+            (
+                'static uint64_t qtee_pfm_calls;\n'
+                'static uint64_t qtee_pfm_ok;\n'
+                'static uint64_t qtee_pfm_err;',
+                'static uint64_t qtee_pfm_calls;\n'
+                'static uint64_t qtee_pfm_ok;\n'
+                'static uint64_t qtee_pfm_err;\n'
+                'static int32_t qtee_last_pfm_res;',
+            ),
+            (
+                '\t\tif (e == 0 && res == QTEE_OBJ_OK) {\n'
+                '\t\t\t*resp_len_out = bo.out_len;\n'
+                '\t\t\tqtee_pfm_ok++;\n'
+                '\t\t\tlck_mtx_unlock(&qtee_lock);\n'
+                '\t\t\treturn 0;\n'
+                '\t\t}',
+                '\t\tif (e == 0 && res == QTEE_OBJ_OK) {\n'
+                '\t\t\t*resp_len_out = bo.out_len;\n'
+                '\t\t\tqtee_pfm_ok++;\n'
+                '\t\t\tqtee_last_pfm_res = 0;\n'
+                '\t\t\tlck_mtx_unlock(&qtee_lock);\n'
+                '\t\t\treturn 0;\n'
+                '\t\t}',
+            ),
+            (
+                '\tqtee_pfm_err++;\n'
+                '\tprintf("qtee: CPFM op=%u failed (e=%d res=%d rpmb_ops=%llu fs_ops=%llu time_ops=%llu)\\n",',
+                '\tqtee_pfm_err++;\n'
+                '\tqtee_last_pfm_res = (e != 0) ? -e : (res != 0 ? res : -EIO);\n'
+                '\tprintf("qtee: CPFM op=%u failed (e=%d res=%d rpmb_ops=%llu fs_ops=%llu time_ops=%llu)\\n",',
+            ),
+            (
+                '\tlck_mtx_unlock(&qtee_lock);\n'
+                '\treturn ok;\n'
+                '}\n'
+                '\n'
+                '#include "annibale_qtee_compat.inc"',
+                '\tlck_mtx_unlock(&qtee_lock);\n'
+                '\treturn ok;\n'
+                '}\n'
+                '\n'
+                'bool\n'
+                'annibale_qtee_persist_file_copy(const char *vfs_path, uint8_t **data_out, uint32_t *size_out)\n'
+                '{\n'
+                '\tchar norm[QTEE_VFS_PATH_MAX];\n'
+                '\tbool found = false;\n'
+                '\tif (vfs_path == NULL || data_out == NULL || size_out == NULL) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\t*data_out = NULL;\n'
+                '\t*size_out = 0;\n'
+                '\tqtee_vfs_norm_path(vfs_path, norm, sizeof(norm));\n'
+                '\tlck_mtx_lock(&qtee_lock);\n'
+                '\tif (!qtee_vfs_seeded) {\n'
+                '\t\tqtee_vfs_seed_from_persist();\n'
+                '\t}\n'
+                '\tint idx = qtee_vfs_find(norm);\n'
+                '\tif (idx >= 0 && !qtee_vfs_nodes[idx].is_dir && qtee_vfs_nodes[idx].size <= (1024u * 1024u)) {\n'
+                '\t\tsize_t sz = qtee_vfs_nodes[idx].size;\n'
+                '\t\tif (sz == 0) {\n'
+                '\t\t\tfound = true;\n'
+                '\t\t} else if (qtee_vfs_nodes[idx].data != NULL) {\n'
+                '\t\t\tuint8_t *copy = kalloc_data(sz, Z_WAITOK);\n'
+                '\t\t\tif (copy != NULL) {\n'
+                '\t\t\t\tmemcpy(copy, qtee_vfs_nodes[idx].data, sz);\n'
+                '\t\t\t\t*data_out = copy;\n'
+                '\t\t\t\t*size_out = (uint32_t)sz;\n'
+                '\t\t\t\tfound = true;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tlck_mtx_unlock(&qtee_lock);\n'
+                '\treturn found;\n'
+                '}\n'
+                '\n'
+                'void\n'
+                'annibale_qtee_get_diag(int *ready, uint64_t *calls, uint64_t *ok, uint64_t *err,\n'
+                '    uint64_t *rpmb_ops, uint64_t *fs_ops, uint64_t *time_ops, int32_t *last_res)\n'
+                '{\n'
+                '\tif (ready != NULL) *ready = qtee_ready_flag;\n'
+                '\tif (calls != NULL) *calls = qtee_pfm_calls;\n'
+                '\tif (ok != NULL) *ok = qtee_pfm_ok;\n'
+                '\tif (err != NULL) *err = qtee_pfm_err;\n'
+                '\tif (rpmb_ops != NULL) *rpmb_ops = qtee_rpmb_ops;\n'
+                '\tif (fs_ops != NULL) *fs_ops = qtee_fs_ops;\n'
+                '\tif (time_ops != NULL) *time_ops = qtee_time_ops;\n'
+                '\tif (last_res != NULL) *last_res = qtee_last_pfm_res;\n'
+                '}\n'
+                '\n'
+                '#include "annibale_qtee_compat.inc"',
+            ),
+        ],
+        "bixi-qtee-persist-copy-and-diag",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_tftp.inc"),
+        [
+            (
+                '#define TFTP_FILES                      16u',
+                '#define TFTP_FILES                      64u',
+            ),
+            (
+                'static struct tftp_file *\n'
+                'tftp_file_named(const char *name, bool create)',
+                '#ifndef ANNIBALE_TFTP_HOST_TEST\n'
+                'extern bool annibale_qtee_persist_file_copy(const char *vfs_path, uint8_t **data_out, uint32_t *size_out);\n'
+                '#endif\n'
+                '\n'
+                'static struct tftp_file *\n'
+                'tftp_file_named(const char *name, bool create)',
+            ),
+            (
+                '\twritable = tftp_is_writable_path(name);\n'
+                '\treadonly = opcode == TFTP_RRQ && tftp_is_readonly_path(name);\n'
+                '\tif (writable) {\n'
+                '\t\tfile = tftp_file_named(name, opcode == TFTP_WRQ);\n'
+                '\t}\n'
+                '\tif (file == NULL && readonly) {',
+                '\twritable = tftp_is_writable_path(name);\n'
+                '\treadonly = opcode == TFTP_RRQ && tftp_is_readonly_path(name);\n'
+                '\tif (writable) {\n'
+                '\t\tfile = tftp_file_named(name, opcode == TFTP_WRQ);\n'
+                '#ifndef ANNIBALE_TFTP_HOST_TEST\n'
+                '\t\tif (file == NULL && opcode == TFTP_RRQ && tftp_may_unlink(name)) {\n'
+                '\t\t\tchar ppath[256];\n'
+                '\t\t\tuint8_t *pbuf = NULL;\n'
+                '\t\t\tuint32_t psz = 0;\n'
+                '\t\t\tint pn = snprintf(ppath, sizeof(ppath), "/persist/rfs/msm/mpss/%s", name + 11);\n'
+                '\t\t\tif (pn > 0 && (size_t)pn < sizeof(ppath) &&\n'
+                '\t\t\t    annibale_qtee_persist_file_copy(ppath, &pbuf, &psz)) {\n'
+                '\t\t\t\tstruct tftp_file *seeded = tftp_file_named(name, true);\n'
+                '\t\t\t\tif (seeded != NULL) {\n'
+                '\t\t\t\t\tseeded->data = (psz == 0) ? __DECONST(uint8_t *, "") : pbuf;\n'
+                '\t\t\t\t\tseeded->size = psz;\n'
+                '\t\t\t\t\tseeded->room = psz;\n'
+                '\t\t\t\t\tseeded->borrowed = (psz == 0);\n'
+                '\t\t\t\t\tseeded->node = node;\n'
+                '\t\t\t\t\tfile = seeded;\n'
+                '\t\t\t\t\tprintf("annibale-tftp: seeded %s from %s (%u B)\\n", name, ppath, psz);\n'
+                '\t\t\t\t} else if (pbuf != NULL && psz > 0) {\n'
+                '\t\t\t\t\tkfree_data(pbuf, psz);\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '#endif\n'
+                '\t}\n'
+                '\tif (file == NULL && readonly) {',
+            ),
+        ],
+        "bixi-tftp-persist-mpss-seed",
+    )
+
+    # 35. Stage 4.2: Export persistent MPSS crash reason (SMEM 421), qteels counters, and IPA
+    #     bringup stage/stop/dpm/qmi status so annibale_bb_report() surfaces them reliably.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_modem_boot.inc"),
+        [
+            (
+                'static void\n'
+                'modem_log_crash_reason(void)\n'
+                '{\n'
+                '\tuint32_t sz = 0, at = smem_find_mpss_item(ITEM_MPSS_CRASH_REASON, &sz);\n'
+                '\tchar raw[256] = { 0 }, clean[256] = { 0 };\n'
+                '\tuint32_t len;\n'
+                '\n'
+                '\tif (at == 0 || sz == 0) {\n'
+                '\t\tat = smem_find_item_in_partition(SMEM_HOST_GLOBAL, SMEM_HOST_GLOBAL, ITEM_MPSS_CRASH_REASON, &sz);\n'
+                '\t}\n'
+                '\tif (at == 0 || sz == 0) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tlen = sz < sizeof(raw) - 1 ? sz : (uint32_t)(sizeof(raw) - 1);\n'
+                '\tsmem_read_bytes(at, raw, len);\n'
+                '\tmodem_sanitize_crash_str(raw, len, clean, sizeof(clean));\n'
+                '\tif (clean[0] != \'\\0\') {\n'
+                '\t\tprintf("annibale-modem: MPSS crash reason (SMEM 421): %s\\n", clean);\n'
+                '\t}\n'
+                '}',
+                'static char bixi_last_crash_reason[160];\n'
+                'static uint32_t bixi_crash_reason_seq;\n'
+                '\n'
+                'void annibale_modem_last_crash_str(char *out, size_t cap, uint32_t *seq_out);\n'
+                'void\n'
+                'annibale_modem_last_crash_str(char *out, size_t cap, uint32_t *seq_out)\n'
+                '{\n'
+                '\tif (seq_out != NULL) {\n'
+                '\t\t*seq_out = __atomic_load_n(&bixi_crash_reason_seq, __ATOMIC_ACQUIRE);\n'
+                '\t}\n'
+                '\tif (out != NULL && cap > 0) {\n'
+                '\t\tstrlcpy(out, bixi_last_crash_reason, cap);\n'
+                '\t}\n'
+                '}\n'
+                '\n'
+                'static void\n'
+                'modem_log_crash_reason(void)\n'
+                '{\n'
+                '\tuint32_t sz = 0, at = smem_find_mpss_item(ITEM_MPSS_CRASH_REASON, &sz);\n'
+                '\tchar raw[256] = { 0 }, clean[256] = { 0 };\n'
+                '\tuint32_t len;\n'
+                '\n'
+                '\tif (at == 0 || sz == 0) {\n'
+                '\t\tat = smem_find_item_in_partition(SMEM_HOST_GLOBAL, SMEM_HOST_GLOBAL, ITEM_MPSS_CRASH_REASON, &sz);\n'
+                '\t}\n'
+                '\tif (at == 0 || sz == 0) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tlen = sz < sizeof(raw) - 1 ? sz : (uint32_t)(sizeof(raw) - 1);\n'
+                '\tsmem_read_bytes(at, raw, len);\n'
+                '\tmodem_sanitize_crash_str(raw, len, clean, sizeof(clean));\n'
+                '\tif (clean[0] != \'\\0\') {\n'
+                '\t\tstrlcpy(bixi_last_crash_reason, clean, sizeof(bixi_last_crash_reason));\n'
+                '\t\t__atomic_add_fetch(&bixi_crash_reason_seq, 1u, __ATOMIC_RELEASE);\n'
+                '\t\tprintf("annibale-modem: MPSS crash reason (SMEM 421): %s\\n", clean);\n'
+                '\t}\n'
+                '}',
+            ),
+        ],
+        "bixi-modem-persist-crash-reason",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_modem_qteels.inc"),
+        [
+            (
+                'static uint16_t svc_qteels_ind_txn = 1u;',
+                'static uint16_t svc_qteels_ind_txn = 1u;\n'
+                'static uint32_t svc_qteels_reqs, svc_qteels_ok, svc_qteels_last_st;\n'
+                'static int svc_qteels_last_rc;\n'
+                '\n'
+                'void annibale_qteels_get_diag(uint32_t *reqs, uint32_t *ok, int *last_rc, uint32_t *last_st);\n'
+                'void\n'
+                'annibale_qteels_get_diag(uint32_t *reqs, uint32_t *ok, int *last_rc, uint32_t *last_st)\n'
+                '{\n'
+                '\tif (reqs != NULL) *reqs = svc_qteels_reqs;\n'
+                '\tif (ok != NULL) *ok = svc_qteels_ok;\n'
+                '\tif (last_rc != NULL) *last_rc = svc_qteels_last_rc;\n'
+                '\tif (last_st != NULL) *last_st = svc_qteels_last_st;\n'
+                '}',
+            ),
+            (
+                '\t\tint send_err = svc_qteels_send_ind(item.from_node, item.from_port, ind_status,\n'
+                '\t\t    item.transaction_id, item.is_secure, resp_buf, resp_len);\n'
+                '\t\tprintf("annibale-modem: qteels txn=%u sec=%u req=%uB -> rc=%d status=%u resp=%zuB send_err=%d\\n",',
+                '\t\tsvc_qteels_reqs++;\n'
+                '\t\tif (rc == 0) {\n'
+                '\t\t\tsvc_qteels_ok++;\n'
+                '\t\t}\n'
+                '\t\tsvc_qteels_last_rc = rc;\n'
+                '\t\tsvc_qteels_last_st = ind_status;\n'
+                '\t\tint send_err = svc_qteels_send_ind(item.from_node, item.from_port, ind_status,\n'
+                '\t\t    item.transaction_id, item.is_secure, resp_buf, resp_len);\n'
+                '\t\tprintf("annibale-modem: qteels txn=%u sec=%u req=%uB -> rc=%d status=%u resp=%zuB send_err=%d\\n",',
+            ),
+        ],
+        "bixi-qteels-diag-export",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_ipa_data.inc"),
+        [
+            (
+                'bool\n'
+                'annibale_ipa_data_ready(void)\n'
+                '{\n'
+                '\treturn __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE);\n'
+                '}',
+                'bool\n'
+                'annibale_ipa_data_ready(void)\n'
+                '{\n'
+                '\treturn __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE);\n'
+                '}\n'
+                '\n'
+                'void annibale_ipa_get_diag(int *stage, int *stop, int *dpm_open, int *qmi_ready);\n'
+                'void\n'
+                'annibale_ipa_get_diag(int *stage, int *stop, int *dpm_open, int *qmi_ready)\n'
+                '{\n'
+                '\tif (stage != NULL) *stage = (int)ipa_bringup_state.stage;\n'
+                '\tif (stop != NULL) *stop = (int)ipa_bringup_state.stop;\n'
+                '\tif (dpm_open != NULL) *dpm_open = ipa_bringup_state.dpm_opened ? 1 : 0;\n'
+                '\tif (qmi_ready != NULL) *qmi_ready = ipa_bringup_state.qmi_ready ? 1 : 0;\n'
+                '}',
+            ),
+        ],
+        "bixi-ipa-diag-export",
+    )
+
+    # 36. Stage 4.2: Keep darwin_nvram +24 MiB BIXILOG1 live blackbox updating while ufs_native=1
+    #     owns the UFS host controller (when Core 0 watch pauses its UEFI BlockIo flushes to avoid
+    #     register contention). Strictly bounded to darwin_nvram [+24 MiB, +26 MiB) through XNU's
+    #     existing hardware-whitelisted ufs_write() path, plus export annibale_ufs_native_active().
+    patch_file(
+        os.path.join(k90, "xnu/files/osfmk/arm64/loader_return.c"),
+        [
+            (
+                '/* Oldest first: the head, a note about what was dropped, then the ring from its oldest character. */\n'
+                'static void\n'
+                'loader_log_linearize(void)',
+                'uint32_t loader_log_snapshot(char *dst, uint32_t cap, uint32_t *seq_inout);\n'
+                '\n'
+                '/*\n'
+                ' * Non-destructive linearized copy of loader_log for the bixi darwin_nvram +24 MiB\n'
+                ' * blackbox snapshot thread while ufs_native=1 owns the UFS host controller.\n'
+                ' */\n'
+                'uint32_t\n'
+                'loader_log_snapshot(char *dst, uint32_t cap, uint32_t *seq_inout)\n'
+                '{\n'
+                '\tstatic const char note[] = "\\n\\n[... bixi xnu blackbox middle dropped ...]\\n\\n";\n'
+                '\tuint64_t daif;\n'
+                '\tbool locked;\n'
+                '\tuint32_t len, ring_at, seq;\n'
+                '\tbool wrapped, linear;\n'
+                '\n'
+                '\tif (dst == NULL || cap < 64u) {\n'
+                '\t\treturn 0;\n'
+                '\t}\n'
+                '\tdaif = __builtin_arm_rsr64("DAIF");\n'
+                '\t__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);\n'
+                '\tlocked = loader_log_acquire();\n'
+                '\tlen = loader_log_len;\n'
+                '\tring_at = loader_log_ring_at;\n'
+                '\twrapped = loader_log_wrapped;\n'
+                '\tlinear = loader_log_linear;\n'
+                '\tif (locked) {\n'
+                '\t\tos_atomic_store(&loader_log_lock, 0, release);\n'
+                '\t}\n'
+                '\t__builtin_arm_wsr64("DAIF", daif);\n'
+                '\n'
+                '\tif (len == 0) {\n'
+                '\t\treturn 0;\n'
+                '\t}\n'
+                '\tif (len > LOADER_LOG_SIZE) {\n'
+                '\t\tlen = LOADER_LOG_SIZE;\n'
+                '\t}\n'
+                '\tif (ring_at >= LOADER_LOG_RING) {\n'
+                '\t\tring_at = 0;\n'
+                '\t}\n'
+                '\tseq = (len << 1) ^ (ring_at * 131u) ^ (wrapped ? 0x80000000u : 0u);\n'
+                '\tif (seq_inout != NULL && *seq_inout == seq) {\n'
+                '\t\treturn 0;\n'
+                '\t}\n'
+                '\tif (seq_inout != NULL) {\n'
+                '\t\t*seq_inout = seq;\n'
+                '\t}\n'
+                '\tif (!wrapped || linear) {\n'
+                '\t\tuint32_t take = len < cap ? len : cap;\n'
+                '\t\t__builtin_memcpy(dst, loader_log, take);\n'
+                '\t\treturn take;\n'
+                '\t}\n'
+                '\tuint32_t out = 0;\n'
+                '\tuint32_t head_n = LOADER_LOG_HEAD < cap ? LOADER_LOG_HEAD : cap;\n'
+                '\t__builtin_memcpy(dst + out, loader_log, head_n);\n'
+                '\tout += head_n;\n'
+                '\tuint32_t note_n = (uint32_t)(sizeof(note) - 1u);\n'
+                '\tif (out + note_n < cap) {\n'
+                '\t\t__builtin_memcpy(dst + out, note, note_n);\n'
+                '\t\tout += note_n;\n'
+                '\t}\n'
+                '\tconst char *ring = loader_log + LOADER_LOG_HEAD;\n'
+                '\tuint32_t tail1 = LOADER_LOG_RING - ring_at;\n'
+                '\tif (tail1 > cap - out) {\n'
+                '\t\ttail1 = cap - out;\n'
+                '\t}\n'
+                '\tif (tail1 > 0) {\n'
+                '\t\t__builtin_memcpy(dst + out, ring + ring_at, tail1);\n'
+                '\t\tout += tail1;\n'
+                '\t}\n'
+                '\tuint32_t tail2 = ring_at;\n'
+                '\tif (tail2 > cap - out) {\n'
+                '\t\ttail2 = cap - out;\n'
+                '\t}\n'
+                '\tif (tail2 > 0) {\n'
+                '\t\t__builtin_memcpy(dst + out, ring, tail2);\n'
+                '\t\tout += tail2;\n'
+                '\t}\n'
+                '\treturn out;\n'
+                '}\n'
+                '\n'
+                '/* Oldest first: the head, a note about what was dropped, then the ring from its oldest character. */\n'
+                'static void\n'
+                'loader_log_linearize(void)',
+            ),
+        ],
+        "bixi-xnu-loader-log-snapshot",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_nvram.inc"),
+        [
+            (
+                'SYSCTL_PROC(_kern_annibale, OID_AUTO, fastboot_next, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,\n'
+                '    0, 0, sysctl_var_fastboot_next, "I",\n'
+                '    "One-shot darwin_nvram ANNFAST1 latch for next-boot xnuloader Fastboot idle");',
+                'SYSCTL_PROC(_kern_annibale, OID_AUTO, fastboot_next, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,\n'
+                '    0, 0, sysctl_var_fastboot_next, "I",\n'
+                '    "One-shot darwin_nvram ANNFAST1 latch for next-boot xnuloader Fastboot idle");\n'
+                '\n'
+                '#define BIXI_BLACKBOX_AT    (24ULL << 20)\n'
+                '#define BIXI_BLACKBOX_CAP   (2ULL << 20)\n'
+                '\n'
+                'extern uint32_t loader_log_snapshot(char *dst, uint32_t cap, uint32_t *seq_inout);\n'
+                'static bool bixi_blackbox_started;\n'
+                '\n'
+                'static void\n'
+                'bixi_blackbox_thread(__unused void *arg, __unused wait_result_t wr)\n'
+                '{\n'
+                '\tuint8_t *buf = kalloc_data(BIXI_BLACKBOX_CAP, Z_WAITOK);\n'
+                '\tuint32_t last_seq = 0;\n'
+                '\tunsigned ticks = 0;\n'
+                '\tif (buf == NULL) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tfor (;;) {\n'
+                '\t\tIOSleep(ticks < 20u ? 1500u : 3000u);\n'
+                '\t\tticks++;\n'
+                '\t\tif (!ufs_native_on || ufs_dead || !ufshc_available() || ufs_darwin_nvram_part < 0) {\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tuint32_t part = (uint32_t)ufs_darwin_nvram_part;\n'
+                '\t\tif (ufs_part_bytes(part) < BIXI_BLACKBOX_AT + BIXI_BLACKBOX_CAP) {\n'
+                '\t\t\tbreak;\n'
+                '\t\t}\n'
+                '\t\tuint32_t n = loader_log_snapshot((char *)buf + 16, (uint32_t)(BIXI_BLACKBOX_CAP - 16ULL), &last_seq);\n'
+                '\t\tif (n == 0) {\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tuint64_t out_len = (uint64_t)n;\n'
+                '\t\tuint64_t aligned = (16ULL + out_len + 4095ULL) & ~4095ULL;\n'
+                '\t\tif (aligned > BIXI_BLACKBOX_CAP) {\n'
+                '\t\t\taligned = BIXI_BLACKBOX_CAP;\n'
+                '\t\t\tout_len = BIXI_BLACKBOX_CAP - 16ULL;\n'
+                '\t\t}\n'
+                '\t\tmemcpy(buf, "BIXILOG1", 8);\n'
+                '\t\tmemcpy(buf + 8, &out_len, 8);\n'
+                '\t\tif (aligned > 16ULL + out_len) {\n'
+                '\t\t\tbzero(buf + 16ULL + out_len, (size_t)(aligned - 16ULL - out_len));\n'
+                '\t\t}\n'
+                '\t\tif (ufs_write(part, BIXI_BLACKBOX_AT, buf, aligned) == 0) {\n'
+                '\t\t\t(void)annibale_nvram_flush();\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tkfree_data(buf, BIXI_BLACKBOX_CAP);\n'
+                '}\n'
+                '\n'
+                'static void\n'
+                'bixi_blackbox_start(void)\n'
+                '{\n'
+                '\tthread_t th = THREAD_NULL;\n'
+                '\tif (bixi_blackbox_started || !ufs_native_on || ufs_darwin_nvram_part < 0 ||\n'
+                '\t    ufs_part_bytes((uint32_t)ufs_darwin_nvram_part) < BIXI_BLACKBOX_AT + BIXI_BLACKBOX_CAP) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tif (kernel_thread_start(bixi_blackbox_thread, NULL, &th) == KERN_SUCCESS) {\n'
+                '\t\tbixi_blackbox_started = true;\n'
+                '\t\tthread_deallocate(th);\n'
+                '\t\tprintf("ufs: bixi native blackbox snapshot enabled at darwin_nvram +24MiB\\n");\n'
+                '\t}\n'
+                '}',
+            ),
+        ],
+        "bixi-nvram-native-blackbox-thread",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_ufs.c"),
+        [
+            (
+                'bool\n'
+                'annibale_ufs_dev(dev_t dev)',
+                'bool annibale_ufs_native_active(void);\n'
+                'bool\n'
+                'annibale_ufs_native_active(void)\n'
+                '{\n'
+                '\treturn ufs_native_on;\n'
+                '}\n'
+                '\n'
+                'bool\n'
+                'annibale_ufs_dev(dev_t dev)',
+            ),
+            (
+                '\t\t\tufs_native_on = true;\n'
+                '\t\t\tufs_native_writable(ufs_darwin_var_part);\n'
+                '\t\t\tufs_native_writable(ufs_darwin_nvram_part);',
+                '\t\t\tufs_native_on = true;\n'
+                '\t\t\tufs_native_writable(ufs_darwin_var_part);\n'
+                '\t\t\tufs_native_writable(ufs_darwin_nvram_part);\n'
+                '\t\t\tbixi_blackbox_start();',
+            ),
+        ],
+        "bixi-ufs-export-native-and-blackbox",
     )
 
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage4.1"
+        env["LOADER_VERSION"] = "bixi-stage4.2"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")

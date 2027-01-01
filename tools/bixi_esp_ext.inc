@@ -270,6 +270,7 @@ bixi_esp_load_payload(void)
 
 #define BIXI_LOG_IO_CAP  (2048u << 10)
 static uint8_t bixi_log_io_buf[BIXI_LOG_IO_CAP] __attribute__((aligned(0x2000)));
+static uint8_t bixi_slot0_read_buf[8192] __attribute__((aligned(0x1000)));
 
 static efi_block_io *bixi_nvram_bio = NULL;
 static uint64_t bixi_watch_start_ticks = 0;
@@ -286,6 +287,35 @@ bixi_nvram_cache_bio(void)
 	}
 }
 
+/*
+ * Issue a single 1-block SCSI READ(10) via UEFI BlockIo so UFSHC slot 0 holds
+ * CDB 0x28 (READ(10)) instead of CDB 0x35 (SYNCHRONIZE CACHE) left behind by
+ * write_blocks()/flush_blocks(). XNU's annibale_ufshc.c hc_uefi_slot0() checks
+ * slot 0 before enabling native 32-slot UFS 4.0 and W-LUN 0xC4 RPMB (needed by
+ * QTEE CPFM / qteels for SM8750 MPSS Smart Transmit license verification).
+ */
+static void
+bixi_ufs_prime_slot0_read(int quiet)
+{
+	if (BS == NULL || firmware_fault || !hc_is_uefis_while_running()) return;
+	bixi_nvram_cache_bio();
+	efi_block_io *bio = bixi_nvram_bio;
+	if (bio == NULL) {
+		static const char16 darwin_name[] = u"darwin";
+		bio = find_partition_named(darwin_name, sizeof(darwin_name) / sizeof(darwin_name[0]));
+	}
+	if (bio == NULL || bio->media == NULL) return;
+	uint64_t bs = bio->media->block_size;
+	if (bs < 512ULL || bs > sizeof(bixi_slot0_read_buf)) return;
+
+	flush_dcache((uint64_t)(uintptr_t)bixi_slot0_read_buf,
+	             (uint64_t)(uintptr_t)bixi_slot0_read_buf + bs);
+	efi_status rs = bio->read_blocks(bio, bio->media->media_id, 0, bs, bixi_slot0_read_buf);
+	if (!quiet) {
+		print("bixi-ufs: primed UEFI slot0 READ(10) LBA 0 (bs=%d status=%x)\n", bs, rs);
+	}
+}
+
 static void
 bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
 {
@@ -299,7 +329,7 @@ bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
 	 * Write at +24 MiB inside 32 MiB darwin_nvram:
 	 *   +0 .. +16 MiB : CHRP NVRAM banks + fastboot latch
 	 *   +16 .. +24 MiB: XNU native KLOG panic log (annibale_nvram.inc)
-	 *   +24 .. +32 MiB: Core 0 live BIXILOG1 blackbox (never overlaps XNU KLOG)
+	 *   +24 .. +32 MiB: Core 0 / XNU live BIXILOG1 blackbox (never overlaps XNU KLOG)
 	 * Uses dedicated bixi_log_io_buf so shared block_buffer (ufs=2) is never touched.
 	 */
 	uint64_t start_lba = (24ULL << 20) / bs;
@@ -326,6 +356,7 @@ bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
 		efi_status ws = bio->write_blocks(bio, bio->media->media_id, start_lba, aligned, bixi_log_io_buf);
 		if (!EFI_ERROR(ws)) {
 			bio->flush_blocks(bio);
+			bixi_ufs_prime_slot0_read(1);
 			if (!quiet) {
 				print("bixi-log: raw blackbox saved %d bytes (head+tail) to darwin_nvram +24MiB\n", out_len);
 			}
@@ -348,6 +379,7 @@ bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
 	efi_status ws = bio->write_blocks(bio, bio->media->media_id, start_lba, aligned, bixi_log_io_buf);
 	if (!EFI_ERROR(ws)) {
 		bio->flush_blocks(bio);
+		bixi_ufs_prime_slot0_read(1);
 		if (!quiet) {
 			print("bixi-log: raw blackbox saved %d bytes to darwin_nvram +24MiB\n", out_len);
 		}
@@ -525,6 +557,8 @@ bixi_esp_save_preboot_log(void)
 	bixi_esp_save_file(pre_path, staged_data, staged_len);
 	/* Seed raw blackbox with current preboot header so even an instant reset updates it */
 	bixi_nvram_save_raw_log(staged_data, staged_len, 1);
+	/* Ensure UFSHC UEFI slot 0 holds READ(10) rather than SYNCHRONIZE CACHE(10) before XNU probes ufs_native */
+	bixi_ufs_prime_slot0_read(0);
 }
 
 #endif /* BIXI_ESP_EXT_INC */

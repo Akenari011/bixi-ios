@@ -2141,6 +2141,280 @@ int main(void) {
     return header + "\n" + menu_c[start:end] + "\n" + main_c
 
 
+def build_ufs_slot0_prime_test_source(k90: Path) -> str:
+    return r'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define EFIAPI
+typedef uint64_t efi_status;
+typedef void *efi_handle;
+typedef uint16_t char16;
+typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } efi_guid;
+#define EFI_ERROR(s) (((int64_t)(s)) < 0)
+
+struct efi_time { uint16_t y; uint8_t mo, d, h, m, s, p1; uint32_t ns; int16_t tz; uint8_t dl, p2; };
+typedef struct {
+    uint32_t type; uint32_t pad; uint64_t phys_start, virt_start, pages, attr;
+} efi_memory_descriptor;
+#define EfiConventionalMemory 7
+#define EfiLoaderData 2
+#define AllocateAddress 2
+#define AllocateAnyPages 0
+#define AllocateMaxAddress 1
+#define ByProtocol 2
+
+typedef struct {
+    uint32_t media_id; uint8_t removable, present, logical, ro, write_cache;
+    uint32_t block_size, io_align; uint64_t last_block;
+} efi_block_io_media;
+
+typedef struct efi_block_io {
+    uint64_t rev;
+    efi_block_io_media *media;
+    efi_status (*reset)(struct efi_block_io *, uint8_t);
+    efi_status (*read_blocks)(struct efi_block_io *, uint32_t, uint64_t, uint64_t, void *);
+    efi_status (*write_blocks)(struct efi_block_io *, uint32_t, uint64_t, uint64_t, void *);
+    efi_status (*flush_blocks)(struct efi_block_io *);
+} efi_block_io;
+
+struct efi_bs {
+    efi_status (*handle_protocol)(efi_handle, const efi_guid *, void **);
+    efi_status (*get_memory_map)(uint64_t *, void *, uint64_t *, uint64_t *, uint32_t *);
+    efi_status (*allocate_pages)(int, int, uint64_t, uint64_t *);
+    efi_status (*locate_handle_buffer)(int, const efi_guid *, void *, uint64_t *, efi_handle **);
+    efi_status (*free_pool)(void *);
+};
+typedef struct { int unused; } efi_system_table;
+
+struct payload_header { uint32_t magic; };
+#define PAYLOAD_MAGIC 0x50554e58u
+#define PAYLOAD_RESERVE_SIZE (129ULL << 20)
+#define PAYLOAD_CONTAINER_MAX (128ULL << 20)
+static uint64_t bixi_payload_base = 0;
+#define PAYLOAD_BASE bixi_payload_base
+#define PANIC_LOG_BASE (bixi_payload_base + PAYLOAD_CONTAINER_MAX)
+
+struct kernel_live {
+    uint64_t log, log_len, log_ring_at, log_wrapped, log_head, log_ring;
+};
+
+static struct efi_bs mock_bs_inst;
+static struct efi_bs *BS = &mock_bs_inst;
+static efi_handle IMAGE = NULL;
+static int firmware_fault = 0;
+static int wdt_armed = 0;
+static int mock_uefi_owns_hc = 1;
+static char staged_data[4096] = "loader preboot line\n";
+static uint64_t staged_len = 20;
+
+static void wdt_pet(void) {}
+static void print(const char *fmt, ...) { (void)fmt; }
+static void clean_dcache(uint64_t a, uint64_t b) { (void)a; (void)b; }
+static void flush_dcache(uint64_t a, uint64_t b) { (void)a; (void)b; }
+static void compose_logs(const char *k, uint64_t l) { (void)k; (void)l; }
+static void compose_live_log(const struct kernel_live *live, uint64_t slide) { (void)live; (void)slide; }
+static int hc_is_uefis_while_running(void) { return mock_uefi_owns_hc; }
+#define READ_SYSREG(x) (0ULL)
+
+enum { OP_NONE = 0, OP_READ = 1, OP_WRITE = 2, OP_FLUSH = 3 };
+static int op_log[32];
+static uint64_t op_lba[32];
+static uint64_t op_sz[32];
+static int op_cnt = 0;
+
+static efi_status mock_read_blocks(efi_block_io *self, uint32_t mid, uint64_t lba, uint64_t sz, void *buf) {
+    (void)self; (void)mid;
+    assert(op_cnt < 32);
+    op_log[op_cnt] = OP_READ;
+    op_lba[op_cnt] = lba;
+    op_sz[op_cnt] = sz;
+    op_cnt++;
+    memset(buf, 0x5a, (size_t)sz);
+    return 0;
+}
+static efi_status mock_write_blocks(efi_block_io *self, uint32_t mid, uint64_t lba, uint64_t sz, void *buf) {
+    (void)self; (void)mid; (void)buf;
+    assert(op_cnt < 32);
+    op_log[op_cnt] = OP_WRITE;
+    op_lba[op_cnt] = lba;
+    op_sz[op_cnt] = sz;
+    op_cnt++;
+    return 0;
+}
+static efi_status mock_flush_blocks(efi_block_io *self) {
+    (void)self;
+    assert(op_cnt < 32);
+    op_log[op_cnt] = OP_FLUSH;
+    op_lba[op_cnt] = 0;
+    op_sz[op_cnt] = 0;
+    op_cnt++;
+    return 0;
+}
+
+static efi_block_io_media mock_media = { .media_id = 1, .present = 1, .block_size = 4096, .last_block = 8191 };
+static efi_block_io mock_nvram_bio = {
+    .rev = 1, .media = &mock_media,
+    .read_blocks = mock_read_blocks, .write_blocks = mock_write_blocks, .flush_blocks = mock_flush_blocks,
+};
+static efi_block_io *find_partition_named(const char16 *name, uint64_t len) {
+    (void)name; (void)len;
+    return &mock_nvram_bio;
+}
+static efi_status stub_locate(int t, const efi_guid *g, void *k, uint64_t *n, efi_handle **h) {
+    (void)t; (void)g; (void)k; *n = 0; *h = NULL; return 1;
+}
+static efi_status stub_handle(efi_handle h, const efi_guid *g, void **out) {
+    (void)h; (void)g; *out = NULL; return 1;
+}
+static efi_status stub_free(void *p) { (void)p; return 0; }
+
+#include "bixi_esp_ext.inc"
+
+int main(void) {
+    mock_bs_inst.locate_handle_buffer = stub_locate;
+    mock_bs_inst.handle_protocol = stub_handle;
+    mock_bs_inst.free_pool = stub_free;
+
+    /* 1. Raw blackbox write must follow WRITE -> FLUSH -> READ(LBA 0, 4096) so slot 0 holds CDB 0x28 */
+    op_cnt = 0;
+    mock_uefi_owns_hc = 1;
+    bixi_nvram_save_raw_log(staged_data, staged_len, 1);
+    assert(op_cnt == 3);
+    assert(op_log[0] == OP_WRITE && op_lba[0] == (24ULL << 20) / 4096ULL);
+    assert(op_log[1] == OP_FLUSH);
+    assert(op_log[2] == OP_READ && op_lba[2] == 0ULL && op_sz[2] == 4096ULL);
+
+    /* 2. Preboot log save must also leave UEFI slot 0 primed with READ(10) LBA 0 */
+    op_cnt = 0;
+    bixi_esp_save_preboot_log();
+    assert(op_cnt >= 3);
+    assert(op_log[op_cnt - 1] == OP_READ && op_lba[op_cnt - 1] == 0ULL && op_sz[op_cnt - 1] == 4096ULL);
+
+    /* 3. When XNU ufs_native=1 owns UFSHC (hc_is_uefis_while_running==0), prime must be a no-op */
+    op_cnt = 0;
+    mock_uefi_owns_hc = 0;
+    bixi_ufs_prime_slot0_read(1);
+    assert(op_cnt == 0);
+
+    printf("[PASS] bixi UFS UEFI slot0 READ(10) prime after write/flush & native-owner guard\n");
+    return 0;
+}
+'''
+
+
+def build_loader_log_snapshot_test_source(k90: Path) -> str:
+    lr_c = (k90 / "xnu/files/osfmk/arm64/loader_return.c").read_text(encoding="utf-8")
+    start = lr_c.index("uint32_t loader_log_snapshot(")
+    end = lr_c.index("/* Oldest first: the head, a note about what was dropped", start)
+    fn_code = lr_c[start:end]
+    # Replace ARM64 sysreg / atomic calls with portable host stubs while keeping exact function body.
+    header = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define LOADER_LOG_HEAD 32u
+#define LOADER_LOG_RING 64u
+#define LOADER_LOG_SIZE (LOADER_LOG_HEAD + LOADER_LOG_RING + 32u)
+#define DAIFSC_IRQF 0u
+#define DAIFSC_FIQF 0u
+#define __builtin_arm_rsr64(x) (0ULL)
+#define __builtin_arm_wsr(x, v) ((void)(v))
+#define __builtin_arm_wsr64(x, v) ((void)(v))
+#define os_atomic_store(p, v, ord) do { *(p) = (v); } while (0)
+
+static char loader_log[LOADER_LOG_SIZE];
+static uint32_t loader_log_len;
+static uint32_t loader_log_ring_at;
+static bool loader_log_wrapped;
+static bool loader_log_linear;
+static uint32_t loader_log_lock;
+static bool loader_log_acquire(void) { loader_log_lock = 1; return true; }
+'''
+    main_c = r'''
+int main(void) {
+    char dst[512];
+    uint32_t seq = 0;
+
+    /* 1. Empty log -> returns 0 */
+    memset(loader_log, 0, sizeof(loader_log));
+    loader_log_len = 0; loader_log_ring_at = 0; loader_log_wrapped = false; loader_log_linear = false;
+    assert(loader_log_snapshot(dst, sizeof(dst), &seq) == 0);
+
+    /* 2. Unwrapped log -> exact copy & deduplication on unchanged seq */
+    memcpy(loader_log, "HELLO_BIXI_XNU_LOG", 18);
+    loader_log_len = 18;
+    uint32_t n = loader_log_snapshot(dst, sizeof(dst), &seq);
+    assert(n == 18 && memcmp(dst, "HELLO_BIXI_XNU_LOG", 18) == 0);
+    assert(loader_log_snapshot(dst, sizeof(dst), &seq) == 0);
+
+    /* 3. Wrapped ring with ring_at=20: head(32) + note + ring[20..64] + ring[0..20] */
+    for (uint32_t i = 0; i < LOADER_LOG_HEAD; i++) loader_log[i] = 'H';
+    for (uint32_t i = 0; i < 20; i++) loader_log[LOADER_LOG_HEAD + i] = 'N'; /* newest */
+    for (uint32_t i = 20; i < LOADER_LOG_RING; i++) loader_log[LOADER_LOG_HEAD + i] = 'O'; /* oldest */
+    loader_log_len = LOADER_LOG_HEAD + LOADER_LOG_RING;
+    loader_log_ring_at = 20;
+    loader_log_wrapped = true;
+    loader_log_linear = false;
+    n = loader_log_snapshot(dst, sizeof(dst), &seq);
+    static const char note[] = "\n\n[... bixi xnu blackbox middle dropped ...]\n\n";
+    uint32_t note_n = (uint32_t)(sizeof(note) - 1u);
+    assert(n == LOADER_LOG_HEAD + note_n + LOADER_LOG_RING);
+    assert(memcmp(dst, loader_log, LOADER_LOG_HEAD) == 0);
+    assert(memcmp(dst + LOADER_LOG_HEAD, note, note_n) == 0);
+    for (uint32_t i = 0; i < 44; i++) assert(dst[LOADER_LOG_HEAD + note_n + i] == 'O');
+    for (uint32_t i = 0; i < 20; i++) assert(dst[LOADER_LOG_HEAD + note_n + 44 + i] == 'N');
+    assert(loader_log_snapshot(dst, sizeof(dst), &seq) == 0);
+
+    /* 4. Tight cap boundary (cap=80): never overflows */
+    uint32_t seq2 = 0;
+    memset(dst, 0xcc, sizeof(dst));
+    n = loader_log_snapshot(dst, 80, &seq2);
+    assert(n <= 80);
+    assert((uint8_t)dst[80] == 0xcc);
+
+    /* 5. Tiny cap (<64) safely returns 0 */
+    assert(loader_log_snapshot(dst, 16, &seq2) == 0);
+
+    printf("[PASS] bixi XNU loader_log_snapshot() linearization, dedup & cap-bound safety\n");
+    return 0;
+}
+'''
+    return header + "\n" + fn_code + "\n" + main_c
+
+
+def verify_stage4_2_overlay(k90: Path) -> None:
+    run_kern = (k90 / "xnuloader/loader_05_layout_run_kernel.inc").read_text(encoding="utf-8")
+    assert "bixi_ufs_prime_slot0_read(0);" in run_kern, "run_kernel must prime UEFI slot0 READ(10)"
+
+    qtee_fs = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee_fs.inc").read_text(encoding="utf-8")
+    assert '"/persist/rfs/msm/mpss"' in qtee_fs, "QTEE persist seed must include /persist/rfs/msm/mpss"
+
+    tftp = (k90 / "xnu/files/bsd/dev/annibale/annibale_tftp.inc").read_text(encoding="utf-8")
+    assert "TFTP_FILES                      64u" in tftp, "TFTP_FILES must be raised to 64"
+    assert "annibale_qtee_persist_file_copy(" in tftp, "TFTP /readwrite must seed from persist/rfs/msm/mpss"
+
+    bb = (k90 / "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp").read_text(encoding="utf-8")
+    assert "annibale-bb: diag ufs_native=%d" in bb, "annibale_bb_report must print persistent QTEE/qteels/IPA diag"
+    assert "annibale-bb: last_mpss_crash(#%u)" in bb, "annibale_bb_report must print persistent SMEM 421 crash string"
+
+    ufs = (k90 / "xnu/files/bsd/dev/annibale/annibale_ufs.c").read_text(encoding="utf-8")
+    assert "bixi_blackbox_start();" in ufs, "annibale_ufs_init must start native blackbox when ufs_native_on"
+
+    nvram = (k90 / "xnu/files/bsd/dev/annibale/annibale_nvram.inc").read_text(encoding="utf-8")
+    assert "#define BIXI_BLACKBOX_AT    (24ULL << 20)" in nvram, "native blackbox must stay at darwin_nvram +24MiB"
+    assert "#define BIXI_BLACKBOX_CAP   (2ULL << 20)" in nvram, "native blackbox must cap at 2MiB"
+
+    print("[PASS] bixi Stage 4.2 overlay wiring (UFS slot0 prime, persist TFTP seed, native blackbox, BB/QTEE diag)")
+
+
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
@@ -2198,7 +2472,10 @@ def main() -> None:
         compile_and_run(build_ufs_fat_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_ufs_slot_b_fat", td, extra_inc=stub_dir)
         compile_and_run(build_rpmh_ipa_icc_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_rpmh_ipa_icc", td, extra_inc=stub_dir)
         compile_and_run(build_boot_menu_input_test_source(), Path(__file__).resolve().parent, "test_boot_menu_input", td)
+        compile_and_run(build_ufs_slot0_prime_test_source(k90), k90 / "xnuloader", "test_ufs_slot0_prime", td)
+        compile_and_run(build_loader_log_snapshot_test_source(k90), k90 / "xnu/files/osfmk/arm64", "test_loader_log_snapshot", td)
         verify_wcn7860_overlay(k90)
+        verify_stage4_2_overlay(k90)
 
 
 if __name__ == "__main__":
