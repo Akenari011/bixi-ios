@@ -486,7 +486,7 @@ def main():
     )
     print("  [INSTALLED] bixi-s3910-touch -> xnu/files/bsd/dev/annibale/annibale_goodix.c")
 
-    # 9. Safe bixi kernel boot defaults (1224x2910 native aspect, WCN7860 Wi-Fi 7 defaults; disable K90-only mesa/sensors/BT)
+    # 9. Safe bixi kernel boot defaults (1224x2910 native aspect, WCN7860 Wi-Fi 7 + BT 5.4; disable K90-only mesa/sensors)
     patch_file(
         os.path.join(k90, "xnu/files/pexpert/gen/annibale_boot_defaults.h"),
         [
@@ -506,7 +506,7 @@ def main():
                 '\t"pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 " \\\n'
                 '\t"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 " \\\n'
                 '\t"ufs_native_auto_hibern8=2 " \\\n'
-                '\t"battery=1 hv_haptic=4 mesa=0"',
+                '\t"battery=1 hv_haptic=4 bt=4 mesa=0"',
             ),
         ],
         "bixi-safe-boot-defaults",
@@ -1070,11 +1070,150 @@ def main():
     )
     print("  [INSTALLED] 0015-bixi-wcn7860.patch -> wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch")
 
+    # 20. WCN7860 Bluetooth (gngbtfwXX.mbn ELF_TYPE_PATCH + gngbtnvXX.bYY/.bin + gngbtfwXX.ver)
+    #     Mirrors mainline Linux drivers/bluetooth/btqca.c QCA_WCN7860 while keeping K90 hmt* fallback intact.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_bt_hci.c"),
+        [
+            (
+                'static struct {\n'
+                '\tuint32_t product, soc;\n'
+                '\tuint16_t patch, rom, board;\n'
+                '\tuint8_t rom_ver;\n'
+                '} chip;',
+                'static struct {\n'
+                '\tuint32_t product, soc;\n'
+                '\tuint16_t patch, rom, board;\n'
+                '\tuint8_t rom_ver;\n'
+                '} chip;\n'
+                'static bool bt_use_gng;',
+            ),
+            (
+                '\t\tif (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 12) {\n'
+                '\t\t\tuint32_t baud = annibale_bt_uart_get_baud();\n'
+                '\t\t\tuint8_t code = baud == BT_BAUD_HIGH ? QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200;\n'
+                '\t\t\tbt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x %02x: in-band sleep, %u baud\\n", data[d],\n'
+                '\t\t\t    data[d + 1], data[d] | 0x80, code, baud);\n'
+                '\t\t\tedit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] | 0x80) };\n'
+                '\t\t\tedit[(*count)++] = (struct edit){ d + 1, code };\n'
+                '\t\t\thci = true;\n'
+                '\t\t} else if (id == NVM_TAG_DEEP_SLEEP && len >= 1 && *count + 1 <= 12) {\n'
+                '\t\t\tbt_say("bt: nvm: tag 27 (deep sleep) %02x -> %02x\\n", data[d], data[d] | 1);\n'
+                '\t\t\tedit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] | 1) };\n'
+                '\t\t}',
+                '\t\tif (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 12) {\n'
+                '\t\t\tuint32_t baud = annibale_bt_uart_get_baud(), no_ibs = 0;\n'
+                '\t\t\t(void)PE_parse_boot_argn("bt_no_ibs", &no_ibs, sizeof(no_ibs));\n'
+                '\t\t\tuint8_t flags = no_ibs ? (uint8_t)(data[d] & ~0x80u) : (uint8_t)(data[d] | 0x80u);\n'
+                '\t\t\tuint8_t code = baud == BT_BAUD_HIGH ? QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200;\n'
+                '\t\t\tbt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x %02x: %s, %u baud\\n", data[d],\n'
+                '\t\t\t    data[d + 1], flags, code, no_ibs ? "no-ibs" : "in-band sleep", baud);\n'
+                '\t\t\tedit[(*count)++] = (struct edit){ d, flags };\n'
+                '\t\t\tedit[(*count)++] = (struct edit){ d + 1, code };\n'
+                '\t\t\thci = true;\n'
+                '\t\t} else if (id == NVM_TAG_DEEP_SLEEP && len >= 1 && *count + 1 <= 12) {\n'
+                '\t\t\tuint32_t no_ibs = 0;\n'
+                '\t\t\t(void)PE_parse_boot_argn("bt_no_ibs", &no_ibs, sizeof(no_ibs));\n'
+                '\t\t\tuint8_t ds = no_ibs ? (uint8_t)(data[d] & ~1u) : (uint8_t)(data[d] | 1u);\n'
+                '\t\t\tbt_say("bt: nvm: tag 27 (deep sleep) %02x -> %02x\\n", data[d], ds);\n'
+                '\t\t\tedit[(*count)++] = (struct edit){ d, ds };\n'
+                '\t\t}',
+            ),
+            (
+                '\tif (nvm) {\n'
+                '\t\tif (!nvm_edits(data, size, edit, &edits)) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t} else {\n'
+                '\t\tif (data[0] != 1) {\n'
+                '\t\t\tbt_say("bt: stop: %s: TLV type %u, not a patch (1)\\n", name, data[0]);\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\tmode = data[14];\n'
+                '\t}\n'
+                '\tbt_say("bt: %s: sending %u bytes in %u pieces, %s\\n", name, size, (size + EDL_SEGMENT - 1) / EDL_SEGMENT,\n'
+                '\t    nvm || mode == 0 ? "waiting for a reply per piece" : "no per-piece reply expected");\n'
+                '\tcmd[0] = EDL_PATCH_TLV;\n'
+                '\t__atomic_store_n(&bt_piece, 0, __ATOMIC_RELAXED);\n'
+                '\twhile (sent < size) {\n'
+                '\t\tuint32_t piece = size - sent < EDL_SEGMENT ? size - sent : EDL_SEGMENT, n;\n'
+                '\t\tbool answer = nvm || mode == 0;',
+                '\tbool is_elf = false;\n'
+                '\tif (nvm) {\n'
+                '\t\tif (!nvm_edits(data, size, edit, &edits)) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t} else if (data[0] == 0x7f && data[1] == \'E\' && data[2] == \'L\' && data[3] == \'F\') {\n'
+                '\t\t/* WCN7860 ELF_TYPE_PATCH (gngbtfwXX.mbn): skip per-piece reply, ack last piece (btqca.c) */\n'
+                '\t\tis_elf = true;\n'
+                '\t\tmode = 3;\n'
+                '\t} else {\n'
+                '\t\tif (data[0] != 1) {\n'
+                '\t\t\tbt_say("bt: stop: %s: TLV type %u, not a patch (1)\\n", name, data[0]);\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\tmode = data[14];\n'
+                '\t}\n'
+                '\tbt_say("bt: %s: sending %u bytes in %u pieces, %s\\n", name, size, (size + EDL_SEGMENT - 1) / EDL_SEGMENT,\n'
+                '\t    nvm || mode == 0 ? "waiting for a reply per piece" :\n'
+                '\t    (is_elf ? "ELF/MBN stream, reply on last piece" : "no per-piece reply expected"));\n'
+                '\tcmd[0] = EDL_PATCH_TLV;\n'
+                '\t__atomic_store_n(&bt_piece, 0, __ATOMIC_RELAXED);\n'
+                '\twhile (sent < size) {\n'
+                '\t\tuint32_t piece = size - sent < EDL_SEGMENT ? size - sent : EDL_SEGMENT, n;\n'
+                '\t\tbool answer = nvm || mode == 0 || (is_elf && (sent + piece) >= size);',
+            ),
+            (
+                '\tif (!nvm && mode != 0) {',
+                '\tif (!nvm && mode != 0 && !is_elf) {',
+            ),
+            (
+                '\tif (chip.board != 0) {\n'
+                '\t\tsnprintf(names[count++], sizeof(names[0]), (chip.board & 0xff00) ? "hmtnv%02x.b%x" : "hmtnv%02x.b%02x",\n'
+                '\t\t    chip.rom_ver, chip.board);\n'
+                '\t\tsnprintf(names[count], sizeof(names[0]), "hmtnv%02x.b%04x", chip.rom_ver, chip.board);\n'
+                '\t\tcount += strcmp(names[count], names[0]) != 0;\n'
+                '\t}\n'
+                '\tsnprintf(names[count++], sizeof(names[0]), "hmtnv%02x.bin", chip.rom_ver);',
+                '\tconst char *stem = bt_use_gng ? "gngbtnv" : "hmtnv";\n'
+                '\tif (chip.board != 0 && chip.board != 0xffffu) {\n'
+                '\t\tsnprintf(names[count++], sizeof(names[0]), (chip.board & 0xff00) ? "%s%02x.b%x" : "%s%02x.b%02x",\n'
+                '\t\t    stem, chip.rom_ver, chip.board);\n'
+                '\t\tsnprintf(names[count], sizeof(names[0]), "%s%02x.b%04x", stem, chip.rom_ver, chip.board);\n'
+                '\t\tcount += strcmp(names[count], names[0]) != 0;\n'
+                '\t}\n'
+                '\tsnprintf(names[count++], sizeof(names[0]), "%s%02x.bin", stem, chip.rom_ver);',
+            ),
+            (
+                '\tsnprintf(name, sizeof(name), "hmtbtfw%02x.ver", chip.rom_ver);',
+                '\tsnprintf(name, sizeof(name), "%s%02x.ver", bt_use_gng ? "gngbtfw" : "hmtbtfw", chip.rom_ver);',
+            ),
+            (
+                '\tsnprintf(patch, sizeof(patch), "hmtbtfw%02x.tlv", chip.rom_ver);\n'
+                '\tif (!download(patch, false)) {\n'
+                '\t\treturn;\n'
+                '\t}',
+                '\tsnprintf(patch, sizeof(patch), "gngbtfw%02x.mbn", chip.rom_ver);\n'
+                '\tuint64_t patch_sz = 0;\n'
+                '\tif (annibale_image_file("fw", patch, &patch_sz, NULL) != NULL) {\n'
+                '\t\tbt_use_gng = true;\n'
+                '\t} else {\n'
+                '\t\tbt_use_gng = false;\n'
+                '\t\tsnprintf(patch, sizeof(patch), "hmtbtfw%02x.tlv", chip.rom_ver);\n'
+                '\t}\n'
+                '\tif (!download(patch, false)) {\n'
+                '\t\treturn;\n'
+                '\t}',
+            ),
+        ],
+        "bixi-wcn7860-bt-hci",
+    )
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage2.1"
+        env["LOADER_VERSION"] = "bixi-stage2.2"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")

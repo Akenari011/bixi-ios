@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.5.3-stage3-wifi7-island}"
+BIXI_TAG="${BIXI_TAG:-v0.5.4-stage3-wifi7-bt}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -33,12 +33,14 @@ ESP_MNT="/data/local/tmp/m_win_esp"
 KEEP_IPSW=0
 NO_GPU=0
 NO_WIFI=0
+NO_BT=0
 UPGRADE_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         --keep-ipsw) KEEP_IPSW=1 ;;
         --no-gpu)    NO_GPU=1 ;;
         --no-wifi)   NO_WIFI=1 ;;
+        --no-bt)     NO_BT=1 ;;
         --upgrade)   UPGRADE_ONLY=1 ;;
         *) echo "Unknown arg: $arg"; exit 1 ;;
     esac
@@ -147,9 +149,9 @@ else
 fi
 
 # -------------------------------------------------------------------------
-# [Step 2/6] Fetch bixi Stage 2 kernel/loader & upstream v0.3.15 OSS skeleton
+# [Step 2/6] Fetch bixi Stage 3 kernel/loader & upstream v0.3.15 OSS skeleton
 # -------------------------------------------------------------------------
-echo "[Step 2/6] Downloading bixi Stage 2 kernel, loader, assembler & v0.3.15 OSS skeleton..."
+echo "[Step 2/6] Downloading bixi Stage 3 kernel, loader, assembler & v0.3.15 OSS skeleton..."
 curl -fL# "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
 curl -fL# "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
 curl -fL# "${BIXI_BASE_URL}/mach.development.bixi"  -o "${WORK}/mach.development.bixi"
@@ -165,13 +167,18 @@ else
 fi
 
 # -------------------------------------------------------------------------
-# Build CMDLINE (native 1224x2910 aspect + centered Dynamic Island + WCN7860 Wi-Fi 7)
+# Build CMDLINE (native 1224x2910 aspect + centered Dynamic Island + WCN7860 Wi-Fi 7 + BT)
 # -------------------------------------------------------------------------
 CMDLINE="boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=1 ufs_native_auto_hibern8=2 cpufreq=1 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_speed=14 adreno8_secure_preflight=4 gpu_coherent=1 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 battery=1 hv_haptic=4 fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4"
 if [ "${NO_WIFI}" = "0" ]; then
     CMDLINE="${CMDLINE} pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0"
+    if [ "${NO_BT}" = "0" ]; then
+        CMDLINE="${CMDLINE} bt=4"
+    else
+        echo "  [INFO] --no-bt active: booting without WCN7860 Bluetooth."
+    fi
 else
-    echo "  [INFO] --no-wifi active: booting without WCN7860 PCIe/Wi-Fi."
+    echo "  [INFO] --no-wifi active: booting without WCN7860 PCIe/Wi-Fi/BT."
 fi
 if [ "${NO_GPU}" = "1" ]; then
     CMDLINE="boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=0 cpufreq=1 adreno8=0 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 fb_flip=0 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=2"
@@ -179,7 +186,7 @@ if [ "${NO_GPU}" = "1" ]; then
 fi
 
 if [ "${UPGRADE_ONLY}" = "1" ]; then
-    echo "[Step 3-5/6] Fast --upgrade mode (zero IPSW redownload): injecting local WCN7860 fw/ & repacking payload..."
+    echo "[Step 3-5/6] Fast --upgrade mode (zero IPSW redownload): injecting local WCN7860 Wi-Fi/BT fw/ & repacking payload..."
     mkdir -p "${ESP_MNT}"
     umount "${ESP_MNT}" 2>/dev/null || true
     mount -t vfat -o ro /dev/block/by-name/win_esp "${ESP_MNT}"
@@ -190,7 +197,7 @@ if [ "${UPGRADE_ONLY}" = "1" ]; then
     fi
     umount "${ESP_MNT}" || true
 
-    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --memsize 200000000 -o ${OUT_DIR}"
+    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --bt-fw-dir /vendor/bt_firmware/image --memsize 200000000 -o ${OUT_DIR}"
     if [ -f "${OUT_DIR}/root.apfs" ]; then
         REPACK_ARGS="${REPACK_ARGS} --existing-root-apfs ${OUT_DIR}/root.apfs"
     elif [ -n "${EXISTING_ESP_PAYLOAD}" ]; then
@@ -200,7 +207,9 @@ if [ "${UPGRADE_ONLY}" = "1" ]; then
         exit 1
     fi
     if [ "${NO_WIFI}" = "1" ]; then
-        REPACK_ARGS="${REPACK_ARGS} --no-wifi-fw --no-auto-wifi-mac"
+        REPACK_ARGS="${REPACK_ARGS} --no-wifi-fw --no-bt-fw --no-auto-wifi-mac"
+    elif [ "${NO_BT}" = "1" ]; then
+        REPACK_ARGS="${REPACK_ARGS} --no-bt-fw"
     fi
     # shellcheck disable=SC2086
     run_py "${WORK}/bixi_phone_assemble.py" repack-payload ${REPACK_ARGS} --cmdline "${CMDLINE}"
@@ -229,12 +238,14 @@ else
         --device /dev/block/by-name/darwin_var
 
     # -------------------------------------------------------------------------
-    # [Step 5/6] Assemble bixi root.apfs (with local WCN7860 fw/) + XNUP payload
+    # [Step 5/6] Assemble bixi root.apfs (with local WCN7860 Wi-Fi/BT fw/) + XNUP payload
     # -------------------------------------------------------------------------
     echo "[Step 5/6] Assembling bixi Stage 3 root.apfs & bixi-xnu.payload..."
     BUILD_EXTRA=""
     if [ "${NO_WIFI}" = "1" ]; then
-        BUILD_EXTRA="--no-wifi-fw --no-auto-wifi-mac"
+        BUILD_EXTRA="--no-wifi-fw --no-bt-fw --no-auto-wifi-mac"
+    elif [ "${NO_BT}" = "1" ]; then
+        BUILD_EXTRA="--no-bt-fw"
     fi
     # shellcheck disable=SC2086
     run_py "${WORK}/bixi_phone_assemble.py" build-payload \
@@ -244,6 +255,7 @@ else
         --zap /odm/firmware/gen80000_zap.mbn \
         --iris /odm/firmware/vpu35_4v.mbn \
         --wifi-fw-dir /vendor/firmware_mnt/image/peach \
+        --bt-fw-dir /vendor/bt_firmware/image \
         --seven-zip "${ENV_DIR}/7zz-musl.sh" \
         --memsize 200000000 \
         ${BUILD_EXTRA} \

@@ -55,15 +55,17 @@ BIXI_WIFI_REQUIRED_FW = (
 )
 BIXI_WIFI_OPTIONAL_FW = ("bd_o8.elf",)
 BIXI_AMSS20_EXPECTED_SIZE = 6930496
+# Local WCN7860 Bluetooth firmware files on bixi (/vendor/bt_firmware/image/)
+BIXI_BT_REQUIRED_FW = ("gngbtfw20.mbn", "gngbtnv20.bin")
 
-# Hardware-verified Stage 3.2b SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
+# Hardware-verified Stage 3.2c SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
 #   - Core 7 + 7 cores (Core 0 stays with UEFI loader for live blackbox & block fallback)
 #   - Native UFS 4.0 (ufs_native=1) + CPUCP SCMI cpufreq=1 (unlocks TSENS & 1100 MHz Adreno 830)
 #   - Adreno 830 hardware Metal (adreno8=23, adreno8_return=0, metal=1, apple3=1)
 #   - Synaptics S3910 inner touch (touchscreen=2, timed TLMM SPI) + PMK8550/PM8550 buttons=1
 #   - Dual-cell BQ27Z561 battery (5165 mAh + bixi JEITA) + PMIH010X 170 Hz haptic + 3x CS35L43 audio
 #   - Native-aspect 1224x2910 (@3x 408x970 pt) DPU 12.0 A/B zero-copy 120 Hz + centered Dynamic Island
-#   - WCN7860 (peach_v2, 17cb:110e) Wi-Fi 7 via PCIe0 + ath12k (pcie_smps_hpm=1 prevents PM8550VE-G flicker)
+#   - WCN7860 (peach_v2, 17cb:110e) Wi-Fi 7 (PCIe0 + ath12k) + Bluetooth (UART14 + gngbtfw20.mbn, bt=4)
 DEFAULT_BIXI_CMDLINE = (
     "boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 "
     "autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 "
@@ -73,7 +75,7 @@ DEFAULT_BIXI_CMDLINE = (
     "touchscreen=2 touch_poll_us=4000 buttons=1 battery=1 hv_haptic=4 "
     "fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4 "
     "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
-    "pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0"
+    "pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0 bt=4"
 )
 
 
@@ -587,6 +589,41 @@ def load_bixi_wifi_firmware(wifi_fw_dir: Path, required: bool = True) -> dict[st
     return out
 
 
+def load_bixi_bt_firmware(bt_fw_dir: Path, required: bool = False) -> dict[str, bytes]:
+    """Read Xiaomi MIX Flip 2 (bixi) local WCN7860 Bluetooth firmware (gngbtfw20.mbn + gngbtnv20.*) from device."""
+    out: dict[str, bytes] = {}
+    if not bt_fw_dir.is_dir():
+        if required:
+            raise SystemExit(f"ERROR: WCN7860 BT firmware directory not found: {bt_fw_dir}")
+        say(f"  [BT FW SKIP] {bt_fw_dir} absent")
+        return out
+
+    for fname in BIXI_BT_REQUIRED_FW:
+        fp = bt_fw_dir / fname
+        if not fp.is_file():
+            if required:
+                raise SystemExit(f"ERROR: Missing required bixi WCN7860 BT firmware: {fp}")
+            say(f"  [BT FW MISS] {fp}")
+            return {}
+        data = fp.read_bytes()
+        out[fname] = data
+        say(f"  [BT FW OK] fw/{fname} <- {fp} ({len(data)} B)")
+
+    ver_fp = bt_fw_dir / "gngbtfw20.ver"
+    if ver_fp.is_file():
+        data = ver_fp.read_bytes()
+        out["gngbtfw20.ver"] = data
+        say(f"  [BT FW OK] fw/gngbtfw20.ver <- {ver_fp} ({len(data)} B)")
+
+    board_nvms = sorted(p for p in bt_fw_dir.iterdir() if p.is_file() and p.name.startswith("gngbtnv20.b") and p.name != "gngbtnv20.bin")
+    for fp in board_nvms:
+        out[fp.name] = fp.read_bytes()
+    if board_nvms:
+        say(f"  [BT FW OK] fw/gngbtnv20.b* <- {len(board_nvms)} board NVM variants ({sum(len(out[p.name]) for p in board_nvms)} B)")
+
+    return out
+
+
 def validate_mac(mac: str) -> str:
     mac = mac.strip().lower()
     if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac):
@@ -819,6 +856,8 @@ def cmd_build_payload(args) -> None:
         skeleton = build_var_skeleton(seven, release_dir, ipsw_dir, work)
         fw_map = load_bixi_firmware(args, recipes)
         wifi_fw_map = load_bixi_wifi_firmware(Path(args.wifi_fw_dir), required=not args.no_wifi_fw)
+        bt_fw_map = {} if args.no_bt_fw else load_bixi_bt_firmware(Path(args.bt_fw_dir), required=False)
+        extra_fw_map = {**wifi_fw_map, **bt_fw_map}
 
         staging = work / "root"
         staging.mkdir(mode=0o755)
@@ -868,10 +907,10 @@ def cmd_build_payload(args) -> None:
             if dest.exists():
                 os.chmod(dest, mode)
 
-        # Inject local bixi WCN7860 (peach_v2) firmware files into fw/
+        # Inject local bixi WCN7860 Wi-Fi 7 & Bluetooth firmware files into fw/
         fw_dir = staging / "fw"
         fw_dir.mkdir(parents=True, exist_ok=True)
-        for fname, fdata in wifi_fw_map.items():
+        for fname, fdata in extra_fw_map.items():
             fp = fw_dir / fname
             fp.write_bytes(fdata)
             os.chmod(fp, 0o644)
@@ -880,8 +919,8 @@ def cmd_build_payload(args) -> None:
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
         say(f"Building compressed helper APFS volume -> {root_apfs}...")
         run_mkapfs_inproc(mkapfs_py, ["-z", "--plain", "fw", "-o", str(root_apfs), f"{manifest['volume']}={staging}"])
-        if wifi_fw_map:
-            verify_apfs_fw_files(release_dir, root_apfs, manifest["volume"], {k: len(v) for k, v in wifi_fw_map.items()})
+        if extra_fw_map:
+            verify_apfs_fw_files(release_dir, root_apfs, manifest["volume"], {k: len(v) for k, v in extra_fw_map.items()})
         say(f"[OK] root.apfs = {root_apfs.stat().st_size / (1 << 20):.2f} MiB (sha256={sha256_file(root_apfs)[:16]}...)")
 
         cmdline = finalize_cmdline(args.cmdline or DEFAULT_BIXI_CMDLINE, args.auto_wifi_mac, args.wifi_mac)
@@ -897,7 +936,7 @@ def cmd_build_payload(args) -> None:
 
 
 def cmd_repack_payload(args) -> None:
-    """Fast zero-IPSW-redownload upgrade: unpack existing root.apfs (or ESP payload), inject bixi WCN7860 fw/, repack with new kernel."""
+    """Fast zero-IPSW-redownload upgrade: unpack existing root.apfs (or ESP payload), inject bixi WCN7860 Wi-Fi/BT fw/, repack with new kernel."""
     release_dir = Path(args.release).resolve()
     kernel_path = Path(args.kernel).resolve()
     out_dir = Path(args.output).resolve()
@@ -913,6 +952,8 @@ def cmd_repack_payload(args) -> None:
     vol_name = manifest["volume"]
 
     wifi_fw_map = load_bixi_wifi_firmware(Path(args.wifi_fw_dir), required=not args.no_wifi_fw)
+    bt_fw_map = {} if args.no_bt_fw else load_bixi_bt_firmware(Path(args.bt_fw_dir), required=False)
+    extra_fw_map = {**wifi_fw_map, **bt_fw_map}
 
     with tempfile.TemporaryDirectory(prefix="bixi_repack_") as td:
         work = Path(td)
@@ -944,19 +985,19 @@ def cmd_repack_payload(args) -> None:
                 os.chmod(dp, 0o644)
                 say(f"  [FW OK] fw/{dst_name} <- {lp} ({dp.stat().st_size} B)")
 
-        # Inject / refresh bixi WCN7860 Wi-Fi 7 firmware
-        for fname, fdata in wifi_fw_map.items():
+        # Inject / refresh bixi WCN7860 Wi-Fi 7 & Bluetooth firmware
+        for fname, fdata in extra_fw_map.items():
             fp = fw_dir / fname
             fp.write_bytes(fdata)
             os.chmod(fp, 0o644)
 
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
-        say(f"Rebuilding compressed helper APFS volume with WCN7860 firmware -> {root_apfs}...")
+        say(f"Rebuilding compressed helper APFS volume with WCN7860 Wi-Fi/BT firmware -> {root_apfs}...")
         run_mkapfs_inproc(mkapfs_py, ["-z", "--plain", "fw", "-o", str(root_apfs), f"{vol_name}={staging}"])
-        if wifi_fw_map:
-            verify_apfs_fw_files(release_dir, root_apfs, vol_name, {k: len(v) for k, v in wifi_fw_map.items()})
-            say(f"[VERIFIED] All {len(wifi_fw_map)} WCN7860 firmware files readable inside new root.apfs")
+        if extra_fw_map:
+            verify_apfs_fw_files(release_dir, root_apfs, vol_name, {k: len(v) for k, v in extra_fw_map.items()})
+            say(f"[VERIFIED] All {len(extra_fw_map)} WCN7860 Wi-Fi/BT firmware files readable inside new root.apfs")
         say(f"[OK] root.apfs = {root_apfs.stat().st_size / (1 << 20):.2f} MiB (sha256={sha256_file(root_apfs)[:16]}...)")
 
         cmdline = finalize_cmdline(args.cmdline or DEFAULT_BIXI_CMDLINE, args.auto_wifi_mac, args.wifi_mac)
@@ -998,7 +1039,9 @@ def main() -> None:
     p.add_argument("--zap", default="/odm/firmware/gen80000_zap.mbn")
     p.add_argument("--iris", default="/odm/firmware/vpu35_4v.mbn")
     p.add_argument("--wifi-fw-dir", default="/vendor/firmware_mnt/image/peach")
-    p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 firmware extraction")
+    p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 Wi-Fi firmware extraction")
+    p.add_argument("--bt-fw-dir", default="/vendor/bt_firmware/image")
+    p.add_argument("--no-bt-fw", action="store_true", help="Skip WCN7860 Bluetooth firmware extraction")
     p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--seven-zip", default=None)
@@ -1006,7 +1049,7 @@ def main() -> None:
     p.add_argument("--cmdline", default=DEFAULT_BIXI_CMDLINE)
     p.add_argument("-o", "--output", required=True)
 
-    p = sub.add_parser("repack-payload", help="Fast zero-IPSW upgrade: inject WCN7860 fw/ into existing root.apfs & repack with new kernel")
+    p = sub.add_parser("repack-payload", help="Fast zero-IPSW upgrade: inject WCN7860 Wi-Fi/BT fw/ into existing root.apfs & repack with new kernel")
     p.add_argument("--release", required=True)
     p.add_argument("--kernel", required=True, help="Path to new bixi mach.development.bixi")
     p.add_argument("--existing-root-apfs", default=None, help="Existing root.apfs path")
@@ -1014,7 +1057,9 @@ def main() -> None:
     p.add_argument("--zap", default="/odm/firmware/gen80000_zap.mbn")
     p.add_argument("--iris", default="/odm/firmware/vpu35_4v.mbn")
     p.add_argument("--wifi-fw-dir", default="/vendor/firmware_mnt/image/peach")
-    p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 firmware injection")
+    p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 Wi-Fi firmware injection")
+    p.add_argument("--bt-fw-dir", default="/vendor/bt_firmware/image")
+    p.add_argument("--no-bt-fw", action="store_true", help="Skip WCN7860 Bluetooth firmware injection")
     p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--memsize", default="200000000", help="Hex XNU RAM window (default 0x200000000 = 8 GB)")

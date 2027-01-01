@@ -104,11 +104,58 @@ bixi_alloc_payload_window(void)
 {
 	if (bixi_payload_base != 0) return 1;
 	uint64_t pages = PAYLOAD_RESERVE_SIZE >> 12; /* 129 MiB */
-	uint64_t addr = 0xFFFFFFFFULL;
-	efi_status st = BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, pages, &addr);
+	uint64_t addr = 0;
+	efi_status st = (efi_status)-1;
+
+	/*
+	 * Keep <4 GiB free for XNU's 128 MiB 32-bit lowdma arena (WCN7860 Wi-Fi 7 MHI/DMA).
+	 * On bixi, <4 GiB has only ~216 MiB contiguous below loader-bixi.efi (0xBD930000..0xCB15B000);
+	 * putting this 129 MiB container in <4 GiB starves lowdma (leaving 87 MiB < 128 MiB).
+	 * Pick a >=4 GiB region: prefer the smallest fitting region, else carve the very top
+	 * of the largest region so choose_window()'s 8 GiB contiguous XNU window is never split.
+	 */
+	static uint8_t mmap_buf[65536];
+	uint64_t map_size = sizeof(mmap_buf), map_key = 0, desc_size = 0;
+	uint32_t desc_ver = 0;
+	if (!EFI_ERROR(BS->get_memory_map(&map_size, mmap_buf, &map_key, &desc_size, &desc_ver)) &&
+	    desc_size >= sizeof(efi_memory_descriptor)) {
+		uint64_t best_small_sz = ~0ULL, best_small_at = 0;
+		uint64_t best_large_sz = 0, best_large_at = 0;
+		for (uint64_t off = 0; off + desc_size <= map_size; off += desc_size) {
+			efi_memory_descriptor *d = (efi_memory_descriptor *)(mmap_buf + off);
+			if (d->type != EfiConventionalMemory || d->pages == 0) continue;
+			uint64_t hi = d->phys_start + (d->pages << 12);
+			if (hi <= 0x100000000ULL) continue;
+			uint64_t lo = d->phys_start < 0x100000000ULL ? 0x100000000ULL : d->phys_start;
+			if (hi < lo + PAYLOAD_RESERVE_SIZE) continue;
+			uint64_t cand = (hi - PAYLOAD_RESERVE_SIZE) & ~0xFFFFFULL;
+			if (cand < lo || cand + PAYLOAD_RESERVE_SIZE > hi) continue;
+			uint64_t span = hi - lo;
+			if (span > best_large_sz) {
+				best_large_sz = span;
+				best_large_at = cand;
+			}
+			if (span < best_small_sz) {
+				best_small_sz = span;
+				best_small_at = cand;
+			}
+		}
+		if (best_small_at != 0 && best_small_at != best_large_at) {
+			addr = best_small_at;
+			st = BS->allocate_pages(AllocateAddress, EfiLoaderData, pages, &addr);
+		}
+		if (EFI_ERROR(st) && best_large_at != 0) {
+			addr = best_large_at;
+			st = BS->allocate_pages(AllocateAddress, EfiLoaderData, pages, &addr);
+		}
+	}
 	if (EFI_ERROR(st)) {
 		addr = 0;
 		st = BS->allocate_pages(AllocateAnyPages, EfiLoaderData, pages, &addr);
+	}
+	if (EFI_ERROR(st)) {
+		addr = 0xFFFFFFFFULL;
+		st = BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, pages, &addr);
 	}
 	if (EFI_ERROR(st) || addr == 0) {
 		print("bixi-esp: FATAL allocate_pages(%d MiB) failed: %x\n",
@@ -117,7 +164,7 @@ bixi_alloc_payload_window(void)
 	}
 	bixi_payload_base = addr;
 	memset((void *)(uintptr_t)bixi_payload_base, 0, 4096);
-	print("bixi-esp: allocated safe %d MiB window at %x (panic=%x)\n",
+	print("bixi-esp: allocated safe %d MiB window at %x (panic=%x, <4GiB kept free)\n",
 	      PAYLOAD_RESERVE_SIZE >> 20, bixi_payload_base, PANIC_LOG_BASE);
 	return 1;
 }
@@ -262,7 +309,7 @@ bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
 	uint64_t out_len = len;
 	if (out_len > max_payload) {
 		static const char mid[] = "\n...[bixi blackbox truncated middle]...\n";
-		uint64_t head_keep = 16384ULL;
+		uint64_t head_keep = 98304ULL;
 		uint64_t mid_len = sizeof(mid) - 1ULL;
 		uint64_t tail_keep = max_payload - head_keep - mid_len;
 		out_len = max_payload;

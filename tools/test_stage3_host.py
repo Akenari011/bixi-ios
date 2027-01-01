@@ -653,6 +653,244 @@ int main(void) {
 '''
 
 
+BT_WCN7860_TEST_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Minimal XNU kernel stubs to include annibale_bt_hci.c verbatim ---- */
+typedef void *thread_t;
+typedef int kern_return_t;
+typedef int wait_result_t;
+#define KERN_SUCCESS 0
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_USEC 1000ULL
+#define NSEC_PER_SEC  1000000000ULL
+#define __unused __attribute__((unused))
+#define __printflike(a, b) __attribute__((format(printf, a, b)))
+#define SYSCTL_DECL(x)
+#define SYSCTL_UINT(parent, nbr, name, access, ptr, val, descr)
+#define ANNIBALE_BUSY_BLUETOOTH 1
+
+static uint64_t mock_time_ns = 1000000ULL;
+static uint32_t mock_bt_no_ibs = 0;
+static uint32_t mock_bt_baud = 3000000u;
+static bool mock_has_gng = true;
+
+static uint64_t mach_absolute_time(void) { mock_time_ns += 1000ULL; return mock_time_ns; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *res) { *res = ns; }
+static void delay_for_interval(uint32_t interval, uint32_t scale) { mock_time_ns += (uint64_t)interval * scale; }
+static void annibale_busy(int id, bool busy) { (void)id; (void)busy; }
+static thread_t current_thread(void) { return NULL; }
+static kern_return_t thread_terminate(thread_t t) { (void)t; return KERN_SUCCESS; }
+static kern_return_t kernel_thread_start(void (*fn)(void *, wait_result_t), void *p, thread_t *out) {
+    (void)fn; (void)p; if (out) *out = NULL; return KERN_SUCCESS;
+}
+static void thread_deallocate(thread_t t) { (void)t; }
+
+static bool PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
+    (void)max_len;
+    if (strcmp(arg, "bt_no_ibs") == 0) { *(uint32_t *)ptr = mock_bt_no_ibs; return true; }
+    if (strcmp(arg, "bt_baud") == 0) { *(uint32_t *)ptr = mock_bt_baud; return true; }
+    if (strcmp(arg, "bt") == 0) { *(uint32_t *)ptr = 4u; return true; }
+    return false;
+}
+
+static size_t strlcpy_host(char *dst, const char *src, size_t siz) {
+    size_t n = strlen(src);
+    if (siz > 0) {
+        size_t copy = n >= siz ? siz - 1 : n;
+        memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return n;
+}
+#define strlcpy strlcpy_host
+
+/* Mock UART & HCI responder */
+static uint8_t rx_fifo[4096];
+static uint32_t rx_fifo_len = 0;
+static uint32_t tx_total_cmds = 0;
+static uint32_t tx_edl_pieces = 0;
+static uint32_t tx_edl_acked_pieces = 0;
+static uint8_t captured_nvm[256];
+static uint32_t captured_nvm_len = 0;
+static bool capturing_nvm = false;
+
+static void push_rx(const uint8_t *buf, uint32_t n) {
+    assert(rx_fifo_len + n <= sizeof(rx_fifo));
+    memcpy(rx_fifo + rx_fifo_len, buf, n);
+    rx_fifo_len += n;
+}
+
+bool annibale_bt_chip_sends = false;
+int mhi_pcie_say(const char *fmt, ...) { (void)fmt; return 0; }
+int annibale_bt_say(const char *fmt, ...) { (void)fmt; return 0; }
+bool annibale_bt_uart_open(void) { return true; }
+bool annibale_bt_uart_config(uint32_t ovs) { (void)ovs; return true; }
+bool annibale_bt_uart_reset(void) { return true; }
+bool annibale_bt_uart_set_baud(uint32_t baud) { mock_bt_baud = baud; return true; }
+uint32_t annibale_bt_uart_get_baud(void) { return mock_bt_baud; }
+void annibale_bt_uart_flow_control(bool en) { (void)en; }
+uint32_t annibale_bt_uart_poll(void) { return 0; }
+const uint8_t *annibale_bt_uart_rx(uint32_t *len) { *len = rx_fifo_len; return rx_fifo; }
+void annibale_bt_uart_take(uint32_t len) {
+    assert(len <= rx_fifo_len);
+    memmove(rx_fifo, rx_fifo + len, rx_fifo_len - len);
+    rx_fifo_len -= len;
+}
+void annibale_bt_uart_status(const char *when) { (void)when; }
+void annibale_bt_hex(const char *what, const uint8_t *data, uint32_t len) { (void)what; (void)data; (void)len; }
+void annibale_bt_ios_early(void) {}
+void annibale_bt_ios_serve(const uint8_t addr[6]) { (void)addr; }
+void annibale_bt_ios_ended(void) {}
+void AnnibaleBTGetAddress(uint8_t out[6]) {
+    const uint8_t mac[6] = { 0x20, 0x99, 0x52, 0xaa, 0xbb, 0xcc };
+    memcpy(out, mac, 6);
+}
+
+/* Mock firmware images */
+static uint8_t mock_gng_mbn[500];
+static uint8_t mock_hmt_tlv[300];
+static uint8_t mock_nvm_bin[64];
+static uint32_t mock_nvm_len = 0;
+
+static void build_mock_firmwares(void) {
+    memset(mock_gng_mbn, 0x5a, sizeof(mock_gng_mbn));
+    mock_gng_mbn[0] = 0x7f; mock_gng_mbn[1] = 'E'; mock_gng_mbn[2] = 'L'; mock_gng_mbn[3] = 'F';
+
+    memset(mock_hmt_tlv, 0x33, sizeof(mock_hmt_tlv));
+    mock_hmt_tlv[0] = 1;    /* TLV_TYPE_PATCH */
+    mock_hmt_tlv[14] = 3;   /* download_mode = skip per-piece */
+
+    /* Build valid type-2 NVM TLV containing tag 17 (len 6), tag 27 (len 14), tag 2 (len 6) */
+    uint8_t *p = mock_nvm_bin + 4;
+    /* Tag 17: HCI transport */
+    p[0] = 17; p[1] = 0; p[2] = 6; p[3] = 0;
+    memset(p + 4, 0, 8);
+    p[12] = 0x05; p[13] = 0x00; /* data[0]=0x05, data[1]=baud */
+    p += 12 + 6;
+    /* Tag 27: Deep sleep */
+    p[0] = 27; p[1] = 0; p[2] = 2; p[3] = 0;
+    memset(p + 4, 0, 8);
+    p[12] = 0x00; p[13] = 0x00;
+    p += 12 + 2;
+    /* Tag 2: BD_ADDR */
+    p[0] = 2; p[1] = 0; p[2] = 6; p[3] = 0;
+    memset(p + 4, 0, 8);
+    memset(p + 12, 0x11, 6);
+    p += 12 + 6;
+
+    uint32_t body = (uint32_t)(p - (mock_nvm_bin + 4));
+    uint32_t hdr = (body << 8) | 2u;
+    mock_nvm_bin[0] = (uint8_t)(hdr & 0xff);
+    mock_nvm_bin[1] = (uint8_t)((hdr >> 8) & 0xff);
+    mock_nvm_bin[2] = (uint8_t)((hdr >> 16) & 0xff);
+    mock_nvm_bin[3] = (uint8_t)((hdr >> 24) & 0xff);
+    mock_nvm_len = 4 + body;
+}
+
+const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out) {
+    assert(strcmp(dir, "fw") == 0);
+    if (disk_out) *disk_out = 0;
+    if (mock_has_gng) {
+        if (strcmp(name, "gngbtfw20.mbn") == 0) { *size = sizeof(mock_gng_mbn); return mock_gng_mbn; }
+        if (strcmp(name, "gngbtnv20.b2e") == 0) { *size = mock_nvm_len; return mock_nvm_bin; }
+        if (strcmp(name, "gngbtnv20.bin") == 0) { *size = mock_nvm_len; return mock_nvm_bin; }
+    } else {
+        if (strcmp(name, "hmtbtfw20.tlv") == 0) { *size = sizeof(mock_hmt_tlv); return mock_hmt_tlv; }
+        if (strcmp(name, "hmtnv20.bin") == 0) { *size = mock_nvm_len; return mock_nvm_bin; }
+    }
+    return NULL;
+}
+
+bool annibale_bt_uart_write(const uint8_t *data, uint32_t len) {
+    assert(len >= 4 && data[0] == 0x01);
+    uint16_t op = (uint16_t)(data[1] | (data[2] << 8));
+    tx_total_cmds++;
+    if (op == 0xfc00 && len >= 6 && data[4] == 0x1e) {
+        uint8_t plen = data[5];
+        tx_edl_pieces++;
+        if (capturing_nvm) {
+            memcpy(captured_nvm + captured_nvm_len, data + 6, plen);
+            captured_nvm_len += plen;
+            uint8_t cc[8] = { 0x04, 0x0e, 0x05, 0x01, 0x00, 0xfc, 0x00, 0x1e };
+            push_rx(cc, sizeof(cc));
+            tx_edl_acked_pieces++;
+        } else if (mock_has_gng) {
+            /* WCN7860 ELF_TYPE_PATCH: only ack the final (<243B or 3rd) piece */
+            if (plen < 243) {
+                uint8_t cc[8] = { 0x04, 0x0e, 0x05, 0x01, 0x00, 0xfc, 0x00, 0x1e };
+                push_rx(cc, sizeof(cc));
+                tx_edl_acked_pieces++;
+            }
+        }
+    }
+    return true;
+}
+
+/* Provide dummy headers for XNU includes inside annibale_bt_hci.c */
+#include "annibale_bt_hci.c"
+
+int main(void) {
+    build_mock_firmwares();
+
+    /* 1. WCN7860 ELF/MBN download (500 bytes = 243 + 243 + 14 -> 3 pieces, only last waits CC) */
+    mock_has_gng = true;
+    bt_use_gng = true;
+    chip.rom_ver = 0x20;
+    chip.board = 0x2e;
+    tx_edl_pieces = 0; tx_edl_acked_pieces = 0; rx_fifo_len = 0;
+    capturing_nvm = false;
+    assert(download("gngbtfw20.mbn", false));
+    assert(tx_edl_pieces == 3);
+    assert(tx_edl_acked_pieces == 1);
+
+    /* 2. WCN7860 board-specific NVM (gngbtnv20.b2e) with IBS + 3Mbps + BD_ADDR patching */
+    mock_bt_no_ibs = 0;
+    mock_bt_baud = 3000000u;
+    capturing_nvm = true; captured_nvm_len = 0;
+    char used[32] = "";
+    assert(nvm(used, sizeof(used)));
+    assert(strcmp(used, "gngbtnv20.b2e") == 0);
+    assert(captured_nvm_len == mock_nvm_len);
+    /* Tag 17 data at offset 4 + 12 = 16: IBS bit7 set (0x85), baud=0x0e (3Mbps) */
+    assert(captured_nvm[16] == 0x85 && captured_nvm[17] == QCA_BAUDRATE_3000000);
+    /* Tag 27 data at offset 4 + 18 + 12 = 34: deep sleep bit0 set (0x01) */
+    assert(captured_nvm[34] == 0x01);
+    /* Tag 2 BD_ADDR reversed at offset 4 + 18 + 14 + 12 = 48: cc:bb:aa:52:99:20 */
+    assert(captured_nvm[48] == 0xcc && captured_nvm[53] == 0x20);
+
+    /* 3. Optional bt_no_ibs=1 clears IBS & deep sleep bits cleanly */
+    mock_bt_no_ibs = 1;
+    captured_nvm_len = 0;
+    chip.board = 0xffff; /* 0xffff -> fall back to gngbtnv20.bin */
+    assert(nvm(used, sizeof(used)));
+    assert(strcmp(used, "gngbtnv20.bin") == 0);
+    assert((captured_nvm[16] & 0x80) == 0 && captured_nvm[17] == QCA_BAUDRATE_3000000);
+    assert((captured_nvm[34] & 0x01) == 0);
+
+    /* 4. K90 WCN7850 hmtbtfw20.tlv + hmtnv20.bin fallback still intact */
+    mock_has_gng = false;
+    bt_use_gng = false;
+    capturing_nvm = false;
+    tx_edl_pieces = 0; rx_fifo_len = 0;
+    assert(download("hmtbtfw20.tlv", false));
+    assert(tx_edl_pieces == 2);
+    capturing_nvm = true; captured_nvm_len = 0;
+    chip.board = 0;
+    assert(nvm(used, sizeof(used)));
+    assert(strcmp(used, "hmtnv20.bin") == 0);
+
+    printf("[PASS] bixi WCN7860 Bluetooth ELF/MBN download, board NVM & IBS/no-IBS tag edits + K90 fallback\n");
+    return 0;
+}
+'''
+
+
 def verify_wcn7860_overlay(k90: Path) -> None:
     import re
 
@@ -685,10 +923,19 @@ def verify_wcn7860_overlay(k90: Path) -> None:
 
     p0015 = k90 / "wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch"
     assert p0015.is_file() and "wcn7860 hw2.0" in p0015.read_text(encoding="utf-8")
-    print("[PASS] bixi WCN7860 (17cb:110e) power rails, 4-entry PDC, BAR/hot-reset regs & ath12k overlay verified")
+
+    bt_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_bt_hci.c").read_text(encoding="utf-8")
+    assert "gngbtfw%02x.mbn" in bt_c and "gngbtnv" in bt_c and "bt_no_ibs" in bt_c
+
+    defs_h = (k90 / "xnu/files/pexpert/gen/annibale_boot_defaults.h").read_text(encoding="utf-8")
+    assert "bt=4" in defs_h and "fbwidth=1224 fbheight=2910" in defs_h
+
+    esp_inc = (k90 / "xnuloader/bixi_esp_ext.inc").read_text(encoding="utf-8")
+    assert "0x100000000ULL" in esp_inc and "98304ULL" in esp_inc
+    print("[PASS] bixi WCN7860 Wi-Fi 7 + BT overlay, >4GiB payload window & 96KiB head log verified")
 
 
-def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path) -> None:
+def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
     c_file.write_text(src_code, encoding="utf-8")
@@ -696,10 +943,29 @@ def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path) -> None:
     cmd = [
         cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-        f"-I{inc_dir}", str(c_file), "-o", str(bin_file),
+        f"-I{inc_dir}",
     ]
+    if extra_inc is not None:
+        cmd.append(f"-I{extra_inc}")
+    cmd.extend([str(c_file), "-o", str(bin_file)])
     subprocess.run(cmd, check=True)
     subprocess.run([str(bin_file)], check=True)
+
+
+def create_xnu_header_stubs(stub_dir: Path) -> None:
+    stubs = {
+        "kern/clock.h": "/* host stub */\n",
+        "kern/thread.h": "/* host stub */\n",
+        "libkern/libkern.h": "/* host stub */\n",
+        "mach/mach_types.h": "#include <stdint.h>\ntypedef uintptr_t vm_offset_t;\n",
+        "pexpert/pexpert.h": "/* host stub */\n",
+        "sys/annibale_rest.h": "/* host stub */\n",
+        "sys/sysctl.h": "/* host stub */\n",
+    }
+    for rel, content in stubs.items():
+        p = stub_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
 
 
 def main() -> None:
@@ -710,10 +976,13 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="bixi_s3_test_") as td_str:
         td = Path(td_str)
+        stub_dir = td / "xnu_stubs"
+        create_xnu_header_stubs(stub_dir)
         compile_and_run(DPU_TEST_C, k90 / "xnu/files/iokit/Kernel", "test_dpu_upscale", td)
         compile_and_run(ISLAND_TEST_C, k90 / "xnu/files/iokit/Kernel", "test_island_adaptive", td)
         compile_and_run(CHARGER_HAPTIC_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_charger_haptic", td)
         compile_and_run(CS35L43_AMP_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_cs35l43_amp", td)
+        compile_and_run(BT_WCN7860_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_bt_wcn7860", td, extra_inc=stub_dir)
         verify_wcn7860_overlay(k90)
 
 
