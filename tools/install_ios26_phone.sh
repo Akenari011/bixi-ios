@@ -153,8 +153,9 @@ fi
 # -------------------------------------------------------------------------
 # [Step 2/6] Fetch bixi Stage 3 kernel/loader & upstream v0.3.15 OSS skeleton
 # -------------------------------------------------------------------------
-echo "[Step 2/6] Downloading bixi Stage 3 kernel, loader, assembler & v0.3.15 OSS skeleton..."
+echo "[Step 2/6] Downloading bixi Stage 4.1 kernel, boot menu, loader, assembler & v0.3.15 OSS skeleton..."
 curl -fL# "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
+curl -fL# "${BIXI_BASE_URL}/BixiBootMenu.efi"       -o "${WORK}/BixiBootMenu.efi"
 curl -fL# "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
 curl -fL# "${BIXI_BASE_URL}/mach.development.bixi"  -o "${WORK}/mach.development.bixi"
 
@@ -273,20 +274,26 @@ fi
 # -------------------------------------------------------------------------
 # [Step 6/6] Deploy Stage 3 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
 # -------------------------------------------------------------------------
-echo "[Step 6/6] Deploying Stage 3 loader & payload onto 512 MiB win_esp..."
+echo "[Step 6/6] Deploying Stage 4.1 boot menu, loader & payload onto 512 MiB win_esp..."
 mkdir -p "${ESP_MNT}"
 umount "${ESP_MNT}" 2>/dev/null || true
 mount -t vfat -o rw /dev/block/by-name/win_esp "${ESP_MNT}"
-mkdir -p "${ESP_MNT}/EFI/bixi-ios"
-cp "${WORK}/loader-bixi.efi"      "${ESP_MNT}/EFI/bixi-ios/loader-bixi.efi"
-cp "${OUT_DIR}/bixi-xnu.payload"  "${ESP_MNT}/EFI/bixi-ios/bixi-xnu.payload"
+mkdir -p "${ESP_MNT}/EFI/BOOT" "${ESP_MNT}/EFI/bixi-ios"
+cp "${WORK}/BixiBootMenu.efi"      "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI"
+cp "${WORK}/loader-bixi.efi"       "${ESP_MNT}/EFI/bixi-ios/loader-bixi.efi"
+cp "${OUT_DIR}/bixi-xnu.payload"   "${ESP_MNT}/EFI/bixi-ios/bixi-xnu.payload"
 rm -f "${ESP_MNT}/bixi-xnu.payload" "${ESP_MNT}/EFI/bixi-ios/bixi_xnu_last.log"
 sync
-ls -lh "${ESP_MNT}/EFI/bixi-ios/"
-sha256sum "${ESP_MNT}/EFI/bixi-ios/loader-bixi.efi" "${ESP_MNT}/EFI/bixi-ios/bixi-xnu.payload"
+ls -lh "${ESP_MNT}/EFI/BOOT/" "${ESP_MNT}/EFI/bixi-ios/"
+sha256sum "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" "${ESP_MNT}/EFI/bixi-ios/loader-bixi.efi" "${ESP_MNT}/EFI/bixi-ios/bixi-xnu.payload"
 df -h "${ESP_MNT}"
 umount "${ESP_MNT}"
 rmdir "${ESP_MNT}" 2>/dev/null || true
+if [ -d /dev/logfs/EFI/BOOT ]; then
+    cp "${WORK}/BixiBootMenu.efi" /dev/logfs/EFI/BOOT/BOOTAA64.EFI
+    sync
+    echo "  [OK] Refreshed /dev/logfs/EFI/BOOT/BOOTAA64.EFI (BixiBootMenu.efi)"
+fi
 
 if [ "${UPGRADE_ONLY}" = "0" ] && [ "${KEEP_IPSW}" = "0" ]; then
     echo "Cleaning temporary 15 GB IPSW DMGs to free /data space..."

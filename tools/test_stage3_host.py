@@ -2046,6 +2046,101 @@ def build_rpmh_ipa_icc_test_source(k90: Path) -> str:
     return RPMH_IPA_ICC_TEST_HEADER_C + "\n" + rpmh[start:end] + "\n" + RPMH_IPA_ICC_TEST_MAIN_C
 
 
+def build_boot_menu_input_test_source() -> str:
+    menu_c = (Path(__file__).resolve().parent / "bixi_boot_menu.c").read_text(encoding="utf-8")
+    start = menu_c.index("/* Require 3 consecutive identical samples")
+    end = menu_c.index("/* ---------- UEFI FAT File Discovery", start)
+    header = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define EFIAPI
+typedef uint64_t efi_status;
+typedef uint16_t char16;
+#define EFI_ERROR_BIT 0x8000000000000000ULL
+#define EFI_ERROR(s)  (((s) & EFI_ERROR_BIT) != 0)
+typedef struct { uint16_t scan_code; char16 unicode_char; } efi_input_key;
+struct efi_simple_text_input;
+typedef struct efi_simple_text_input {
+    efi_status (*reset)(struct efi_simple_text_input *, uint8_t);
+    efi_status (*read_key_stroke)(struct efi_simple_text_input *, efi_input_key *);
+    void *wait_for_key;
+} efi_simple_text_input;
+struct spmi_btn { int usable, live, last, down, stable; };
+struct spmi_ctx { int pon_ch, pin_ch; struct spmi_btn pwr, vol_up, vol_down; };
+'''
+    main_c = r'''
+static efi_input_key mock_fifo[16];
+static int mock_fifo_head = 0, mock_fifo_tail = 0;
+static efi_status mock_read_key(efi_simple_text_input *self, efi_input_key *k) {
+    (void)self;
+    if (mock_fifo_head >= mock_fifo_tail) return EFI_ERROR_BIT | 6;
+    *k = mock_fifo[mock_fifo_head++];
+    return 0;
+}
+
+int main(void) {
+    /* 1. SPMI 3-sample debounce rejects single-sample bounce and never auto-repeats while held */
+    struct spmi_btn b = { .usable = 1, .live = 1, .last = 0, .down = 0, .stable = 3 };
+    assert(spmi_edge(&b, 1) == 0); /* 1 sample */
+    assert(spmi_edge(&b, 0) == 0); /* glitch bounce back to 0 */
+    assert(spmi_edge(&b, 1) == 0); /* 1 sample */
+    assert(spmi_edge(&b, 1) == 0); /* 2 samples */
+    assert(spmi_edge(&b, 1) == 1); /* 3 samples -> single rising edge! */
+    for (int i = 0; i < 20; i++) assert(spmi_edge(&b, 1) == 0); /* held -> zero repeat */
+    assert(spmi_edge(&b, 0) == 0);
+    assert(spmi_edge(&b, 1) == 0); /* release glitch rejected */
+    assert(spmi_edge(&b, 0) == 0);
+    assert(spmi_edge(&b, 0) == 0);
+    assert(spmi_edge(&b, 0) == 0); /* cleanly released after 3 samples */
+    assert(spmi_edge(&b, 1) == 0);
+    assert(spmi_edge(&b, 1) == 0);
+    assert(spmi_edge(&b, 1) == 1); /* second real press triggers exactly once */
+
+    /* 2. Key held at menu entry (live=0) must wait for 3-sample release before arming */
+    struct spmi_btn held = { .usable = 1, .live = 0, .last = 1, .down = 0, .stable = 0 };
+    for (int i = 0; i < 5; i++) assert(spmi_edge(&held, 1) == 0);
+    assert(spmi_edge(&held, 0) == 0);
+    assert(spmi_edge(&held, 0) == 0);
+    assert(spmi_edge(&held, 0) == 0 && held.live == 1);
+    assert(spmi_edge(&held, 1) == 0);
+    assert(spmi_edge(&held, 1) == 0);
+    assert(spmi_edge(&held, 1) == 1);
+
+    /* 3. Dual-path dedup: suppress SimpleTextInput hardware scan codes when SPMI is live */
+    struct spmi_ctx spmi = {0};
+    spmi.vol_up.usable = 1;
+    spmi.vol_down.usable = 1;
+    spmi.pwr.usable = 1;
+    efi_input_key ku = { 0x0001, 0 }, kd = { 0x0002, 0 }, kp = { 0x0017, 0 }, kj = { 0, 'j' }, ke = { 0, '\r' };
+    assert(decode_con_in_key(&ku, &spmi) == MENU_ACT_NONE);
+    assert(decode_con_in_key(&kd, &spmi) == MENU_ACT_NONE);
+    assert(decode_con_in_key(&kp, &spmi) == MENU_ACT_NONE);
+    /* External USB keyboard ASCII keys still work */
+    assert(decode_con_in_key(&kj, &spmi) == MENU_ACT_DOWN);
+    assert(decode_con_in_key(&ke, &spmi) == MENU_ACT_CONFIRM);
+
+    /* 4. Fallback to SimpleTextInput when SPMI is unavailable */
+    struct spmi_ctx no_spmi = {0};
+    assert(decode_con_in_key(&ku, &no_spmi) == MENU_ACT_UP);
+    assert(decode_con_in_key(&kd, &no_spmi) == MENU_ACT_DOWN);
+    assert(decode_con_in_key(&kp, &no_spmi) == MENU_ACT_CONFIRM);
+
+    /* 5. drain_con_in flushes stacked key-repeat bursts completely */
+    efi_simple_text_input con = { NULL, mock_read_key, NULL };
+    mock_fifo_head = 0; mock_fifo_tail = 8;
+    for (int i = 0; i < 8; i++) mock_fifo[i] = kd;
+    drain_con_in(&con);
+    assert(mock_fifo_head == mock_fifo_tail);
+
+    printf("[PASS] bixi BixiBootMenu.efi 3-sample SPMI debounce, dual-path dedup & con_in FIFO drain\n");
+    return 0;
+}
+'''
+    return header + "\n" + menu_c[start:end] + "\n" + main_c
+
+
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
@@ -2102,6 +2197,7 @@ def main() -> None:
         compile_and_run(WIFI_WCN7860_MHI_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_wifi_wcn7860_mhi", td, extra_inc=stub_dir)
         compile_and_run(build_ufs_fat_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_ufs_slot_b_fat", td, extra_inc=stub_dir)
         compile_and_run(build_rpmh_ipa_icc_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_rpmh_ipa_icc", td, extra_inc=stub_dir)
+        compile_and_run(build_boot_menu_input_test_source(), Path(__file__).resolve().parent, "test_boot_menu_input", td)
         verify_wcn7860_overlay(k90)
 
 

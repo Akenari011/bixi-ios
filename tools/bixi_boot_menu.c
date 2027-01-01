@@ -383,7 +383,7 @@ static void flush_fb(void) {
 #define SPMI_ARB_CORE  ((uintptr_t)0x0c400000ULL)
 #define SPMI_ARB_OBSRV ((uintptr_t)0x0c440000ULL)
 
-struct spmi_btn { int usable, live, last, down; };
+struct spmi_btn { int usable, live, last, down, stable; };
 struct spmi_ctx { int pon_ch, pin_ch; struct spmi_btn pwr, vol_up, vol_down; };
 
 static int spmi_read(int ch, uint8_t reg, uint8_t *buf, uint32_t cnt) {
@@ -429,14 +429,62 @@ static void spmi_init(struct spmi_ctx *ctx) {
 	}
 }
 
+/* Require 3 consecutive identical samples (~30 ms) for both press and release to kill bounce. */
+#define SPMI_DEBOUNCE_SAMPLES 3
+
 static int spmi_edge(struct spmi_btn *b, int pressed) {
-	int steady = (pressed == b->last);
-	b->last = pressed;
-	if (!b->usable || !steady) return 0;
-	if (!b->live) { if (!pressed) b->live = 1; return 0; }
+	if (!b->usable) return 0;
+	if (pressed == b->last) {
+		if (b->stable < SPMI_DEBOUNCE_SAMPLES) b->stable++;
+	} else {
+		b->last = pressed;
+		b->stable = 1;
+	}
+	if (b->stable < SPMI_DEBOUNCE_SAMPLES) return 0;
+	if (!b->live) {
+		if (!pressed) b->live = 1;
+		return 0;
+	}
 	if (pressed == b->down) return 0;
 	b->down = pressed;
 	return pressed ? 1 : 0;
+}
+
+enum menu_action {
+	MENU_ACT_NONE = 0,
+	MENU_ACT_UP,
+	MENU_ACT_DOWN,
+	MENU_ACT_CONFIRM,
+};
+
+/*
+ * Translate a UEFI SimpleTextInput keystroke while suppressing hardware-button scan codes that
+ * already have a live SPMI observer (otherwise one physical Volume press fires both SimpleTextInput
+ * and SPMI, plus PABL-FB key-repeat bursts in the con_in FIFO, skipping multiple items at once).
+ */
+static enum menu_action decode_con_in_key(const efi_input_key *k, const struct spmi_ctx *spmi) {
+	if (!k) return MENU_ACT_NONE;
+	if (k->scan_code == 0x0001) {
+		return (spmi && spmi->vol_up.usable) ? MENU_ACT_NONE : MENU_ACT_UP;
+	}
+	if (k->scan_code == 0x0002) {
+		return (spmi && spmi->vol_down.usable) ? MENU_ACT_NONE : MENU_ACT_DOWN;
+	}
+	if (k->scan_code == 0x0017 || k->scan_code == 0x0003) {
+		return (spmi && spmi->pwr.usable) ? MENU_ACT_NONE : MENU_ACT_CONFIRM;
+	}
+	if (k->unicode_char == '+' || k->unicode_char == 'k') return MENU_ACT_UP;
+	if (k->unicode_char == '-' || k->unicode_char == 'j') return MENU_ACT_DOWN;
+	if (k->unicode_char == '\r' || k->unicode_char == '\n' || k->unicode_char == ' ') return MENU_ACT_CONFIRM;
+	return MENU_ACT_NONE;
+}
+
+static void drain_con_in(efi_simple_text_input *con_in) {
+	if (!con_in) return;
+	efi_input_key dump;
+	for (int i = 0; i < 64; i++) {
+		if (EFI_ERROR(con_in->read_key_stroke(con_in, &dump))) break;
+	}
 }
 
 /* ---------- UEFI FAT File Discovery & Chainload ---------- */
@@ -689,39 +737,43 @@ efi_status EFIAPI efi_main(efi_handle image, efi_system_table *st) {
 	uint64_t freq = read_cntfrq();
 	uint64_t poll_step = freq / 100ULL;
 	if (poll_step == 0) poll_step = 1;
+	uint64_t nav_cooldown = (freq * 220ULL) / 1000ULL;
+	uint64_t confirm_guard = (freq * 350ULL) / 1000ULL;
 
 	const char *status_msg = NULL;
 
 	for (;;) {
 		int countdown = 6;
 		int paused = 0;
+		drain_con_in(st->con_in);
 		uint64_t t0 = read_cntvct();
 		uint64_t last_poll = t0;
+		uint64_t last_nav = 0;
+		int has_nav = 0;
 
 		draw_menu(sel, countdown, paused, status_msg);
+		drain_con_in(st->con_in);
 
 		int confirm = 0;
 		while (!confirm) {
-			/* 1. UEFI SimpleTextInput */
+			uint64_t now = read_cntvct();
+			enum menu_action act = MENU_ACT_NONE;
+
+			/* 1. UEFI SimpleTextInput (deduplicated against live SPMI buttons + FIFO drained) */
 			if (st->con_in) {
 				efi_input_key k;
-				if (!EFI_ERROR(st->con_in->read_key_stroke(st->con_in, &k))) {
-					status_msg = NULL;
-					if (k.scan_code == 0x0001 || k.unicode_char == '+' || k.unicode_char == 'k') {
-						sel = (sel + 3) % 4; paused = 1;
-						draw_menu(sel, countdown, paused, NULL);
-					} else if (k.scan_code == 0x0002 || k.unicode_char == '-' || k.unicode_char == 'j') {
-						sel = (sel + 1) % 4; paused = 1;
-						draw_menu(sel, countdown, paused, NULL);
-					} else if (k.scan_code == 0x0017 || k.scan_code == 0x0003 ||
-					           k.unicode_char == '\r' || k.unicode_char == '\n' || k.unicode_char == ' ') {
-						confirm = 1;
+				for (int i = 0; i < 16; i++) {
+					if (EFI_ERROR(st->con_in->read_key_stroke(st->con_in, &k))) break;
+					enum menu_action a = decode_con_in_key(&k, &spmi);
+					if (a != MENU_ACT_NONE) {
+						act = a;
+						drain_con_in(st->con_in);
+						break;
 					}
 				}
 			}
 
-			/* 2. SM8750 SPMI v7 Hardware Keys */
-			uint64_t now = read_cntvct();
+			/* 2. SM8750 SPMI v7 Hardware Keys (3-sample debounced edge, zero key-repeat) */
 			if (now - last_poll >= poll_step) {
 				last_poll = now;
 				uint8_t rt = 0;
@@ -733,13 +785,28 @@ efi_status EFIAPI efi_main(efi_handle image, efi_system_table *st) {
 				if (spmi.vol_up.usable && spmi_read(spmi.pin_ch, 0x10, &rt, 1)) {
 					up_e = spmi_edge(&spmi.vol_up, (rt & 0x01u) == 0);
 				}
-				if (up_e) {
-					status_msg = NULL; sel = (sel + 3) % 4; paused = 1;
+				if (act == MENU_ACT_NONE) {
+					if (up_e) act = MENU_ACT_UP;
+					else if (dn_e) act = MENU_ACT_DOWN;
+					else if (pwr_e) act = MENU_ACT_CONFIRM;
+				}
+			}
+
+			if (act == MENU_ACT_UP || act == MENU_ACT_DOWN) {
+				if (!has_nav || (now - last_nav >= nav_cooldown)) {
+					status_msg = NULL;
+					sel = (act == MENU_ACT_UP) ? ((sel + 3) % 4) : ((sel + 1) % 4);
+					paused = 1;
 					draw_menu(sel, countdown, paused, NULL);
-				} else if (dn_e) {
-					status_msg = NULL; sel = (sel + 1) % 4; paused = 1;
-					draw_menu(sel, countdown, paused, NULL);
-				} else if (pwr_e) {
+					/* Start cooldown AFTER redraw and flush any bursts queued during framebuffer flush. */
+					drain_con_in(st->con_in);
+					last_nav = read_cntvct();
+					has_nav = 1;
+				} else {
+					drain_con_in(st->con_in);
+				}
+			} else if (act == MENU_ACT_CONFIRM) {
+				if (now - t0 >= confirm_guard) {
 					confirm = 1;
 				}
 			}
