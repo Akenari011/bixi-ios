@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.6.6-stage4-bixi-polish-mic" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.6"
+    assert "v0.6.7-stage4-bixi-smarttx-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.7"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -3355,6 +3355,186 @@ int main(void) {
     )
 
 
+def verify_stage4_7_overlay(k90: Path) -> None:
+    """Verify Stage 4.7 Smart Transmit QTEELS IND hold guard, bixi_qteels_hold override, and upstream test-annibale-qtee.py."""
+    ann = k90 / "xnu/files/bsd/dev/annibale"
+    qteels_src = (ann / "annibale_modem_qteels.inc").read_text(encoding="utf-8")
+    for needle in (
+        "static uint32_t svc_qteels_hold_ind = 1u;",
+        "svc_qteels_process_item(",
+        'PE_parse_boot_argn("bixi_qteels_hold"',
+        "send_err = -EAGAIN;",
+    ):
+        assert needle in qteels_src, f"Missing {needle} in annibale_modem_qteels.inc"
+
+    # 1. Run upstream test-annibale-qtee.py on macOS (uses BSD strnstr not in Linux glibc)
+    up_qtee = k90 / "tools/tests/test-annibale-qtee.py"
+    if sys.platform == "darwin" and up_qtee.exists():
+        subprocess.run([sys.executable, str(up_qtee)], check=True)
+
+    # 2. Dedicated ASan+UBSan C11 test verifying svc_qteels_process_item() in both held (default=1) and live (=0) modes
+    qmi_c = (ann / "annibale_qmi.c").read_text(encoding="utf-8")
+    qmi_put = qmi_c[qmi_c.index("static inline void put_16("):qmi_c.index("static inline uint32_t get_32(")]
+    qmi_enc = qmi_c[qmi_c.index("size_t\nannibale_qmi_encode_msg("):qmi_c.index("bool\nannibale_qmi_check_result(")]
+    msvc = (ann / "annibale_modem_svc.inc").read_text(encoding="utf-8")
+    tlv_src = msvc[msvc.index("static bool\nsvc_tlv_put("):msvc.index("static int\nsvc_qmi_send_resp(")]
+    qteels_host = (
+        qteels_src
+        .replace('#include "annibale_qtee.h"\n', "")
+        .replace('static LCK_GRP_DECLARE(svc_qteels_lck_grp, "annibale-qteels");\n', "")
+        .replace('static LCK_MTX_DECLARE(svc_qteels_lock, &svc_qteels_lck_grp);\n', "")
+    )
+    s47_c = (
+        r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#define ANNIBALE_FP_HOST_TEST 1
+typedef int wait_result_t;
+typedef void *thread_t;
+#define THREAD_NULL NULL
+#define KERN_SUCCESS 0
+#define PZERO 0
+#define Z_WAITOK 0
+static int svc_qteels_lock;
+static void lck_mtx_lock(int *m) { (void)m; }
+static void lck_mtx_unlock(int *m) { (void)m; }
+static void wakeup(void *e) { (void)e; }
+static int msleep(void *c, int *m, int p, const char *w, void *t) { (void)c; (void)m; (void)p; (void)w; (void)t; return 0; }
+static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *a, thread_t *t) { (void)fn; (void)a; *t = NULL; return KERN_SUCCESS; }
+static void thread_deallocate(thread_t t) { (void)t; }
+static void *kalloc_data(size_t sz, int flags) { (void)flags; return calloc(1, sz ? sz : 1); }
+static void kfree_data(void *p, size_t sz) { (void)sz; free(p); }
+
+struct annibale_qrtr_port { int id; };
+static struct annibale_qrtr_port mock_port = { 1 };
+static uint32_t resp_send_cnt = 0, ind_send_cnt = 0, pfm_call_cnt = 0;
+static uint8_t last_ind_pkt[1280];
+static size_t last_ind_len = 0;
+
+static struct annibale_qrtr_port *mock_open(void (*rx)(void *, uint32_t, uint32_t, const void *, size_t), void *srv, void *ctx) {
+    (void)rx; (void)srv; (void)ctx; return &mock_port;
+}
+static int mock_send(struct annibale_qrtr_port *p, uint32_t node, uint32_t port, const void *data, size_t len) {
+    (void)p; (void)node; (void)port;
+    const uint8_t *b = (const uint8_t *)data;
+    assert(len >= 7u && len <= sizeof(last_ind_pkt));
+    if (b[0] == 0x02u) {
+        resp_send_cnt++;
+    } else if (b[0] == 0x04u) {
+        ind_send_cnt++;
+        memcpy(last_ind_pkt, b, len);
+        last_ind_len = len;
+    }
+    return 0;
+}
+static struct {
+    struct annibale_qrtr_port *(*open)(void (*)(void *, uint32_t, uint32_t, const void *, size_t), void *, void *);
+    int (*send)(struct annibale_qrtr_port *, uint32_t, uint32_t, const void *, size_t);
+} annibale_qrtr = { mock_open, mock_send };
+
+static int annibale_qrtr_publish(struct annibale_qrtr_port *p, uint32_t svc, uint32_t ver, uint32_t inst) {
+    (void)p; (void)svc; (void)ver; (void)inst; return 0;
+}
+static int annibale_qtee_init(void) { return 0; }
+static bool annibale_qtee_ready(void) { return true; }
+static int annibale_qtee_pfm_check(bool is_secure, const uint8_t *req, size_t req_len,
+    uint8_t *resp_out, size_t resp_cap, size_t *resp_len_out) {
+    (void)is_secure; (void)req; (void)req_len;
+    pfm_call_cnt++;
+    assert(resp_cap >= 16u);
+    static const uint8_t hdr[16] = { 0x00, 0x01, 0x05, 0x00, 0x01, 0x00, 0x02, 0x01, 0, 0, 0, 0, 0x6b, 0, 0, 0 };
+    memcpy(resp_out, hdr, 16u);
+    *resp_len_out = 16u;
+    return 0;
+}
+'''
+        + qmi_put + "\n" + qmi_enc + "\n" + tlv_src + "\n"
+        + r'''
+static int svc_qmi_send_resp(struct annibale_qrtr_port *port, uint32_t to_node, uint32_t to_port,
+    uint16_t txn_id, uint16_t msg_id, const uint8_t *tlvs, size_t tlv_len) {
+    uint8_t pkt[256];
+    size_t n = annibale_qmi_encode_msg(pkt, sizeof(pkt), 0x02u, txn_id, msg_id, tlvs, (uint16_t)tlv_len);
+    assert(n > 0);
+    return annibale_qrtr.send(port, to_node, to_port, pkt, n);
+}
+'''
+        + qteels_host + "\n"
+        + r'''
+int main(void) {
+    svc_qteels_start();
+    assert(svc_qteels_hold_ind == 1u);
+
+    /* Build a valid QTEELS REQ (txn=1, sec=1, 8B payload) */
+    uint8_t req_tlvs[64], req_pkt[128], resp_buf[QMI_QTEELS_MAX_DATA];
+    size_t pos = 0;
+    static const uint8_t req_payload[8] = { 0x01, 0x00, 0x05, 0x00, 0x01, 0x00, 0x02, 0x01 };
+    assert(svc_tlv_put_u32(req_tlvs, sizeof(req_tlvs), &pos, 0x01u, 1u));
+    assert(svc_tlv_put_u16(req_tlvs, sizeof(req_tlvs), &pos, 0x02u, 1u));
+    assert(svc_tlv_put_u8(req_tlvs, sizeof(req_tlvs), &pos, 0x03u, 1u));
+    req_tlvs[pos + 0] = 0x04u; req_tlvs[pos + 1] = 10u; req_tlvs[pos + 2] = 0u;
+    req_tlvs[pos + 3] = 8u; req_tlvs[pos + 4] = 0u;
+    memcpy(req_tlvs + pos + 5u, req_payload, 8u);
+    pos += 13u;
+    size_t plen = annibale_qmi_encode_msg(req_pkt, sizeof(req_pkt), 0x00u, 1u, 0x0020u, req_tlvs, (uint16_t)pos);
+    assert(plen > 0);
+
+    /* Case 1: Default bixi mode (svc_qteels_hold_ind == 1) -> RESP sent, QTEE runs, IND held (-EAGAIN) */
+    svc_qteels_rx(NULL, 0u, 77u, req_pkt, plen);
+    assert(resp_send_cnt == 1u && svc_qteels_q_count == 1u);
+    struct svc_qteels_item it = svc_qteels_queue[svc_qteels_q_head];
+    svc_qteels_q_head = (svc_qteels_q_head + 1u) % QTEELS_QUEUE_DEPTH;
+    svc_qteels_q_count--;
+    svc_qteels_process_item(&it, resp_buf);
+    assert(pfm_call_cnt == 1u && ind_send_cnt == 0u);
+    assert(svc_qteels_reqs == 1u && svc_qteels_ok == 1u);
+    char trace[512];
+    annibale_qteels_format_trace(trace, sizeof(trace));
+    char exp_se[32];
+    snprintf(exp_se, sizeof(exp_se), "se-%d ", EAGAIN);
+    assert(strstr(trace, exp_se) != NULL);
+
+    /* Case 2: Override mode (bixi_qteels_hold=0) -> IND transmitted cleanly, trace records se0 */
+    svc_qteels_hold_ind = 0u;
+    svc_qteels_rx(NULL, 0u, 77u, req_pkt, plen);
+    assert(resp_send_cnt == 2u && svc_qteels_q_count == 1u);
+    it = svc_qteels_queue[svc_qteels_q_head];
+    svc_qteels_q_head = (svc_qteels_q_head + 1u) % QTEELS_QUEUE_DEPTH;
+    svc_qteels_q_count--;
+    svc_qteels_process_item(&it, resp_buf);
+    assert(pfm_call_cnt == 2u && ind_send_cnt == 1u);
+    assert(last_ind_pkt[0] == 0x04u && last_ind_pkt[3] == 0x20u && last_ind_len > 20u);
+    annibale_qteels_format_trace(trace, sizeof(trace));
+    assert(strstr(trace, "#1(t1 s1 q8 r16 rc0 st0 se0 ") != NULL);
+
+    puts("[PASS] Stage 4.7 QTEELS Smart Transmit IND hold (default=1 -> -EAGAIN, override=0 -> live IND) (ASan+UBSan)");
+    return 0;
+}
+'''
+    )
+    with tempfile.TemporaryDirectory(prefix="bixi_s47_") as td47:
+        src = Path(td47) / "test_s47.c"
+        exe = Path(td47) / "test_s47"
+        src.write_text(s47_c, encoding="utf-8")
+        cc = "gcc" if subprocess.run(["which", "gcc"], capture_output=True).returncode == 0 else "clang"
+        subprocess.run([
+            cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            str(src), "-o", str(exe),
+        ], check=True)
+        subprocess.run([str(exe)], check=True)
+
+    print("[PASS] bixi Stage 4.7 Smart Transmit IND hold guard & upstream test-annibale-qtee.py")
+
+
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
@@ -3428,6 +3608,7 @@ def main() -> None:
         verify_stage4_4_overlay(k90)
         verify_stage4_5_overlay(k90)
         verify_stage4_6_overlay(k90)
+        verify_stage4_7_overlay(k90)
 
 
 if __name__ == "__main__":
