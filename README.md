@@ -21,15 +21,18 @@
 
 ---
 
-## 当前进展（已真机验证）
+## 当前进展（已真机验证至 `v0.7.0-stage4-bixi-dualsim-voicememos-fix`）
 
-- **四系统共存零数据丢失**：基于 `bixi-gpt-carve` 无损在线缩容 `userdata`，在单台 `256 GB` MIX Flip 2 上实现 Android / iOS 26.6.2 / Windows 11 ARM64 / macOS 预留四分区共存，零切槽、不影响 BL 解锁状态。
-- **原生 iOS 26.6.2 (`23G90`) 已点亮 SpringBoard 桌面**：
-  - ✅ XNU `12377.121.6`（7 核 SM8750 SMP + LLCC 32 slices + `minicrypto` ARM64 CE 修复）
-  - ✅ **Adreno 830 硬件 Metal (`apple3=1`)** 与内屏 MIPI DCS 硬件背光调光
-  - ✅ **Synaptics S3910 内屏触控**（[`tools/bixi_s3910_touch.c`](tools/bixi_s3910_touch.c)，实测 0 错包 / `215 us` 采样）与三颗实体按键
-  - ✅ **原生 UFS 4.0 直通（`ufs_native=1`）** + **CPUCP SCMI 动态调频（`cpufreq=1`）** + **LPASS ADSP**
-  - 🟡 Stage 3 进行中：DPU 12.0 硬件双缓冲（`fb_flip=2`）、双电芯电池电量、Wi-Fi 7 (`peach`)、蓝牙、3× `cs35l43` 音频及外屏/合盖联动
+- **四系统共存零数据丢失**：基于 `bixi-gpt-carve` 无损在线缩容 `userdata`，在单台 `256 GB` MIX Flip 2 上实现 Android (Slot B 零切槽) / iOS 26.6.2 / Windows 11 ARM64 / macOS 预留四分区共存；防抖四系统 UEFI 菜单 `BixiBootMenu.efi` 流畅切系统。
+- **原生 iOS 26.6.2 (`23G90`) 日用核心硬件已全绿验证**：
+  - ✅ **XNU `12377.121.6` + 8 GiB 内存窗**：7 核 SM8750 SMP + LLCC 32 slices + `minicrypto` ARM64 CE 修复 + PMK8550 静音正常断电关机（无跑码）
+  - ✅ **显示与 GPU**：`1224×2910` 原生比例 120Hz 零拷贝硬件双缓冲（`fb_flip=2`）+ 居中灵动岛 + Adreno 830 硬件 Metal（`apple3=1`）+ OLED MIPI DCS 硬件背光
+  - ✅ **交互与电源**：Synaptics S3910 内屏触控（[`tools/bixi_s3910_touch.c`](tools/bixi_s3910_touch.c)）、三实体键、双电芯 `2× bq27z561` 电量/充电、170Hz HV-Haptics 线性马达
+  - ✅ **存储与调频**：原生 UFS 4.0 直通（`ufs_native=1` + Slot B FAT16/FAT32 固件直读）+ CPUCP SCMI 动态调频（`cpufreq=1`）+ LPASS ADSP
+  - ✅ **音频与麦克风**：3× Cirrus Logic `CS35L43` 功放（外放/听筒切换）+ 内置 DMIC01 (`GPIO 201`) 麦克风 + [`libbixi-fixes.dylib`](tools/bixi_userland_fixes.m) 降级 `SpatialCapture` 彻底修复「语音备忘录」录音（同步验证备忘录、Siri 录音正常）
+  - ✅ **无线连接**：WCN7860 (`peach`) Wi-Fi 7 (MLO / Station / BA) + 蓝牙 3.2M UART (`bt_no_ibs=1`)
+  - ✅ **双实体卡蜂窝 5GA/LTE**：SM8750 MPSS + IPA 数据通道 + QTEELS Smart Transmit 防崩停（`bixi_qteels_hold=1`）+ 双卡满格驻网与短信/数据就绪 + [`libbixi-fixes.dylib`](tools/bixi_userland_fixes.m) 修复 `STTelephonyStateProvider` 状态栏/控制中心双卡显示
+  - 🟡 **Stage 5 进行中**：`bixi` 三摄原生相机适配（主摄 `OVX8000` / 超广角 `S5KJN5` / 前摄 `OV32B40`）、通话与双卡数据切换实测、外屏/合盖联动
 
 ---
 
@@ -38,18 +41,21 @@
 ```text
 bixi-ios/
 ├── .github/workflows/
-│   └── build-xnu-bixi.yml        # Ubuntu 编译 loader/工具 + macOS-15 云端带缓存编译 XNU 12377
+│   └── build-xnu-bixi.yml        # Ubuntu 编译 loader/工具 + macOS-15 云端编译 XNU 12377 与 arm64e dylib
 ├── config/
 │   └── bixi.conf                 # bixi 真机硬件参数、验证通过的启动参数与上游锁定基线
 ├── tools/
-│   ├── apply_bixi_overlay.py     # 将 bixi 适配叠加至上游 SM8750 HackiOS 内核与 loader
+│   ├── apply_bixi_overlay.py     # 将 bixi 硬件适配叠加至上游 SM8750 HackiOS 内核与 loader
 │   ├── bixi_s3910_touch.c        # MIX Flip 2 内屏 Synaptics S3910 原生 XNU 触控驱动
-│   ├── bixi_esp_ext.inc          # 免 PC UEFI ESP 载荷加载与 250ms 独立缓冲双槽黑匣子
-│   ├── bixi_boot_menu.c          # 四系统 UEFI 引导菜单（BixiBootMenu.efi）
+│   ├── bixi_userland_fixes.m     # 正式用户态修复模块（libbixi-fixes.dylib：语音备忘录 + 双卡状态栏）
+│   ├── bixi_oslog_diag.c         # 可选按需诊断模块（libbixi-oslog.dylib，正式版默认自动移除）
+│   ├── bixi_esp_ext.inc          # 免 PC UEFI ESP 载荷加载与独立缓冲双槽黑匣子
+│   ├── bixi_boot_menu.c          # 四系统防抖 UEFI 引导菜单（BixiBootMenu.efi）
 │   ├── bixi_f2fs_probe.c         # 100% 纯只读零写入 F2FS_IOC_RESIZE_FS 预检工具
 │   ├── bixi_gpt_carve.c          # 五重门控 F2FS 在线无损缩容 + 四系统 GPT 切分工具
-│   ├── bixi_phone_assemble.py    # 纯手机端（免 PC / 免 Termux）iOS 26.6.2 组装器
-│   ├── install_ios26_phone.sh    # 纯手机端一键部署脚本
+│   ├── bixi_phone_assemble.py    # 纯手机端（免 PC / 免 Termux）iOS 26.6.2 组装器与热升级器
+│   ├── install_ios26_phone.sh    # 纯手机端一键部署/热升级脚本（--upgrade）
+│   ├── test_stage3_host.py       # 宿主机全套 ASan+UBSan 回归测试门禁
 │   └── verify_public_tree.py     # 公开树合规审计（0 闭源 / 0 凭据 / 0 危险切槽）
 └── docs/
     ├── HARDWARE_DIFF.md          # MIX Flip 2 (bixi) vs REDMI K90 (annibale) 精确对账表

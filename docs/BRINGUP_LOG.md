@@ -64,3 +64,21 @@
      - `buttons`: 电源键、音量+、音量- 全部正常，**`1137 reads, 8 us avg, 0 failed, 0 strays`**。
    - **满血解锁（`v0.4.2-stage2-springboard`）**：从触控日志查出 `cpufreq=0` 会导致 TSENS 未映射从而使 GPU 被安全锁死在 `160 MHz`；开启 **`ufs_native=1 ufs_native_auto_hibern8=2` + `cpufreq=1` + `fb_hz=120 fb_ca_hz=120`** 后，原生 UFS 4.0 与 CPU/GPU 调频在 MIX Flip 2 上全部通过，桌面交互正常。
    - **下一阶段（Stage 3）重点**：DPU 12.0 硬件双缓冲 `fb_flip=2`（解决设置等长列表全屏滚动软拷贝瓶颈）、双电芯 `bq27z561` 电池电量、`peach` Wi-Fi 7、蓝牙、3× `cs35l43` 音频及外屏/合盖检测。
+
+---
+
+## 2027-01-01 — Stage 3 & Stage 4 里程碑封板（`v0.5.0` → `v0.7.0-stage4-bixi-dualsim-voicememos-fix`）
+
+1. **Stage 3 图形、电源、音频与无线全线贯通（`v0.5.0` → `v0.5.7`）**：
+   - 修复 DPU 12.0 硬件双缓冲 `fb_flip=2` 与零拷贝 120Hz 刷新（解决滑动掉帧），将内屏画布与灵动岛几何精确对齐至 `1224×2910` 原生比例，并扩展 XNU 内存窗至 `8 GiB`；
+   - 适配双电芯 `2× bq27z561` 电量计 + 10 档 JEITA 充电表 + 170Hz HV-Haptics 线性马达；
+   - 实现 `bixi` 专属 3× Cirrus Logic `CS35L43`（`0x40/0x41/0x42`，`hub_i2c0` GPIO64/65）功放驱动与外放/听筒路由；
+   - 攻克 WCN7860 (`peach`) Wi-Fi 7 13 段双 ELF MHI 加载（动态 `BHIEOFF=0x224`、ER1/CMD 环对齐、`lowdma` <4GiB 分配）与蓝牙 Peri 3.2M UART（`bt_no_ibs=1`、跳过 `0x34`），实现 Wi-Fi 7 与蓝牙全通；
+   - 修复 `BixiBootMenu.efi` 3 采样 SPMI 按键防抖（解决按一下音量键连跳多格）并改名内置控制 App。
+2. **Stage 4 双实体卡 5GA/LTE、静音关机、DMIC01 麦克风与用户态双修复（`v0.6.0` → `v0.7.0`）**：
+   - 实现 Slot B 优先的 UFS FAT16/FAT32 (LFN) 基带固件直读、RPMh IPA ICC 投票、QTEE CBOR + `tzsc <-> SSGSCA(85)/5009` 桥接，并在 `v0.6.7` 通过 `bixi_qteels_hold=1` 彻底根治 MPSS Smart Transmit `Code (1, 3, 1)` 崩停，实机稳定达到 `live radio nas0=1/12 (5GA) nas1=1/8 (LTE) stops=0 ipa=1 ssr(cr=0)`；
+   - 修复 PMK8550 静音正常断电关机（无跑码），启用内置 DMIC01 (`GPIO 201`) 并在「备忘录」与 Siri 实录清晰人声；
+   - 通过两轮无噪滑动窗脱敏诊断库（[`tools/bixi_oslog_diag.c`](../tools/bixi_oslog_diag.c)，`v0.6.8`/`v0.6.9`）100% 实锤定位最后两大用户态问题，并在 **`v0.7.0-stage4-bixi-dualsim-voicememos-fix`** 中通过正式精简修复库 [`tools/bixi_userland_fixes.m`](../tools/bixi_userland_fixes.m)（`libbixi-fixes.dylib`，自动卸载临时诊断库）一次性修复且实机验证双双通过：
+     1. **语音备忘录录音自动停止（同时实锤上游 K90 `#117`）**：`v57` 下 `VoiceMemos` 默认请求 `AudioMode=SpatialCapture`，导致 `audiomxd` 构建 `flexible_video_recording` 时触发 `VirtualStream.cpp:423 underlying stream is nullptr` 并立即停用会话；双层透明降级 `SpatialCapture -> Default` 后录音与回放完全正常；
+     2. **双卡状态栏/控制中心仅显单卡**：MPSS/CommCenter 双卡均满格且就绪，但 `SpringBoard` 中 `STTelephonyStateProvider` 保持 `dualSIMEnabled = NO`；在 `SpringBoard` 正确上报双卡硬件能力并在双卡均就绪时同步 `dualSIMEnabled = YES` 后，状态栏双排信号格与控制中心双卡均正常显示。
+3. **下一阶段（Stage 5）重点**：移植并复用此前 `denial` / `bixi` Linux 三摄完美修复硬件参数，攻克 `bixi` iOS 26 原生三摄（`OVX8000` 主摄、`S5KJN5` 超广角、`OV32B40` 前摄）。
