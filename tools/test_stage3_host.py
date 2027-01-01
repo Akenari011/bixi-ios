@@ -931,8 +931,8 @@ def verify_wcn7860_overlay(k90: Path) -> None:
     assert "bt=4" in defs_h and "fbwidth=1224 fbheight=2910" in defs_h
 
     esp_inc = (k90 / "xnuloader/bixi_esp_ext.inc").read_text(encoding="utf-8")
-    assert "0x100000000ULL" in esp_inc and "98304ULL" in esp_inc
-    print("[PASS] bixi WCN7860 Wi-Fi 7 + BT overlay, >4GiB payload window & 96KiB head log verified")
+    assert "0x100000000ULL" in esp_inc and "278528ULL" in esp_inc
+    print("[PASS] bixi WCN7860 Wi-Fi 7 + BT overlay, >4GiB payload window & 272KiB head log verified")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:

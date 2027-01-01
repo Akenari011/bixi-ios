@@ -268,7 +268,7 @@ bixi_esp_load_payload(void)
 	BS->free_pool(handles);
 }
 
-#define BIXI_LOG_IO_CAP  (512u << 10)
+#define BIXI_LOG_IO_CAP  (1024u << 10)
 static uint8_t bixi_log_io_buf[BIXI_LOG_IO_CAP] __attribute__((aligned(0x2000)));
 
 static efi_block_io *bixi_nvram_bio = NULL;
@@ -309,7 +309,7 @@ bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
 	uint64_t out_len = len;
 	if (out_len > max_payload) {
 		static const char mid[] = "\n...[bixi blackbox truncated middle]...\n";
-		uint64_t head_keep = 98304ULL;
+		uint64_t head_keep = 278528ULL; /* 16 KiB loader + full 256 KiB XNU LOADER_LOG_HEAD */
 		uint64_t mid_len = sizeof(mid) - 1ULL;
 		uint64_t tail_keep = max_payload - head_keep - mid_len;
 		out_len = max_payload;
