@@ -642,6 +642,135 @@ def main():
         "bixi-haptic-lra-5882us",
     )
 
+    # 14. Dual-screen foldable DPU isolation (bixi inner OLED ctl0/vig0+1 @ 0xfc800000,
+    #     cover OLED ctl1/vig2+3 @ 0xfd598c00..0xfdc00400):
+    #     - Select primary CTL driving INTF1 first and filter pipes strictly by its CTL_FETCH_ACTIVE
+    #       so cover-display vig2/vig3 are never pulled into inner flip.pipes / flip.flush.
+    #     - Keep slot_bytes within [fb, ext_lo) and place buffer B after ext_hi (0xfdd00000)
+    #       so inner A/B buffers never overlap cover-display splash memory.
+    patch_file(
+        os.path.join(k90, "xnu/files/iokit/Kernel/MiniFramebufferFlip.inc"),
+        [
+            (
+                '\tuint32_t slot_bytes = (dpu_scale_enabled() && bytes < FLIP_DPU_SCALE_SLOT_BYTES) ? FLIP_DPU_SCALE_SLOT_BYTES : bytes;\n'
+                '\n'
+                '\tb = (fb + slot_bytes + 0xfffff) & ~0xfffffULL;\n'
+                '\tif (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + slot_bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\t/* the pipes that read A, or B where a kernel before this one left them */\n'
+                '\tfor (unsigned p = 0; p < FLIP_PIPES; p++) {\n'
+                '\t\tuint32_t at = flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR);\n'
+                '\n'
+                '\t\tif (flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 &&\n'
+                '\t\t    ((at >= fb && at < fb + slot_bytes) || (at >= b && at < b + slot_bytes))) {\n'
+                '\t\t\tflip.pipes |= 1u << p;\n'
+                '\t\t\tflip.flush |= flipPipe[p].flush;\n'
+                '\t\t\tflip.offset[p] = (uint32_t) (at - (at >= b ? b : fb));\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tfor (flip.ctl = 0; flip.ctl < 6 && !(flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_INTF_ACTIVE) & 0x6); flip.ctl++) {\n'
+                '\t}\n'
+                '\tif (flip.pipes == 0 || flip.ctl == 6) {\n'
+                '\t\tIOLog("MiniIOMobileFramebuffer: flip: %s: the processor draws on the panel\'s memory\\n",\n'
+                '\t\t    flip.pipes == 0 ? "no pipe reads the boot framebuffer" : "no CTL drives a DSI interface");\n'
+                '\t\treturn;\n'
+                '\t}',
+                '\t/* Find primary DSI CTL (prefer INTF1 = inner display on dual-screen devices like bixi). */\n'
+                '\tfor (flip.ctl = 0; flip.ctl < 6 && !(flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_INTF_ACTIVE) & (1u << 1)); flip.ctl++) {\n'
+                '\t}\n'
+                '\tif (flip.ctl == 6) {\n'
+                '\t\tfor (flip.ctl = 0; flip.ctl < 6 && !(flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_INTF_ACTIVE) & 0x6); flip.ctl++) {\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tif (flip.ctl == 6) {\n'
+                '\t\tIOLog("MiniIOMobileFramebuffer: flip: no CTL drives a DSI interface: the processor draws on the panel\'s memory\\n");\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tuint32_t ctl_fetch = flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE);\n'
+                '\t/* Detect secondary-display splash ranges (e.g. bixi cover OLED vig2/vig3 at 0xfd598c00) so we never overlap them. */\n'
+                '\tuint64_t ext_lo = ~0ULL, ext_hi = 0;\n'
+                '\tfor (unsigned p = 0; p < FLIP_PIPES; p++) {\n'
+                '\t\tuint32_t fbit = (p < 4u) ? (1u << (16u + p)) : (1u << (p - 4u));\n'
+                '\t\tif (ctl_fetch != 0 && (ctl_fetch & fbit) != 0) {\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tuint32_t pb = FLIP_MDP + flipPipe[p].base;\n'
+                '\t\tuint32_t sz = flip_rd(pb + FLIP_SSPP_SRC_SIZE);\n'
+                '\t\tuint32_t at = flip_rd(pb + FLIP_SSPP_SRC0_ADDR);\n'
+                '\t\tuint32_t st = flip_rd(pb + FLIP_SSPP_YSTRIDE0);\n'
+                '\t\tif (sz != 0 && at >= FLIP_SPLASH_PHYS && at < FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {\n'
+                '\t\t\tuint64_t p_end = (uint64_t) at + (uint64_t) (sz >> 16) * (uint64_t) (st ? st : (sz & 0xffffu) * 4u);\n'
+                '\t\t\tif (at < ext_lo) ext_lo = at;\n'
+                '\t\t\tif (p_end > ext_hi) ext_hi = p_end;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tuint32_t slot_bytes = (dpu_scale_enabled() && bytes < FLIP_DPU_SCALE_SLOT_BYTES) ? FLIP_DPU_SCALE_SLOT_BYTES : bytes;\n'
+                '\tif (ext_lo != ~0ULL && fb + slot_bytes > ext_lo) {\n'
+                '\t\tslot_bytes = bytes;\n'
+                '\t}\n'
+                '\tuint64_t b_min = fb + slot_bytes;\n'
+                '\tif (ext_hi > b_min && ext_hi < FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {\n'
+                '\t\tb_min = ext_hi;\n'
+                '\t}\n'
+                '\tb = (b_min + 0xfffffULL) & ~0xfffffULL;\n'
+                '\tif (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + slot_bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\t/* Only take pipes belonging to primary flip.ctl (never steal cover display vig2/vig3). */\n'
+                '\tfor (unsigned p = 0; p < FLIP_PIPES; p++) {\n'
+                '\t\tuint32_t fbit = (p < 4u) ? (1u << (16u + p)) : (1u << (p - 4u));\n'
+                '\t\tif (ctl_fetch != 0 && (ctl_fetch & fbit) == 0) {\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tuint32_t at = flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR);\n'
+                '\t\tif (flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 &&\n'
+                '\t\t    ((at >= fb && at < fb + slot_bytes) || (at >= b && at < b + slot_bytes))) {\n'
+                '\t\t\tflip.pipes |= 1u << p;\n'
+                '\t\t\tflip.flush |= flipPipe[p].flush;\n'
+                '\t\t\tflip.offset[p] = (uint32_t) (at - (at >= b ? b : fb));\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tif (flip.pipes == 0) {\n'
+                '\t\tIOLog("MiniIOMobileFramebuffer: flip: no pipe reads the boot framebuffer: the processor draws on the panel\'s memory\\n");\n'
+                '\t\treturn;\n'
+                '\t}',
+            ),
+        ],
+        "bixi-dual-screen-dpu-isolation",
+    )
+
+    # 15. Dual-screen island overlay: prefer free DMA1/2 pipes (leaving cover-display VIG2/3 untouched)
+    #     and check FETCH_ACTIVE / PIPE_ACTIVE across all 6 CTLs in fbd_pipes_free().
+    patch_file(
+        os.path.join(k90, "xnu/files/iokit/Kernel/MiniFramebufferDirect.inc"),
+        [
+            (
+                '\tif (first + 1 >= FLIP_PIPES || ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE) |\n'
+                '\t    flip_rd(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE)) & mask) != 0) {\n'
+                '\t\treturn false;\n'
+                '\t}',
+                '\tif (first + 1 >= FLIP_PIPES) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tfor (unsigned c = 0; c < 6u; c++) {\n'
+                '\t\tif (((flip_rd(FLIP_CTL(c) + FLIP_CTL_FETCH_ACTIVE) |\n'
+                '\t\t    flip_rd(FLIP_CTL(c) + FBD_CTL_PIPE_ACTIVE)) & mask) != 0) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t}',
+            ),
+            (
+                '\t/* DMA1/2 take the unscaled island, leaving VIG2/3 and their scalers for detached video. */\n'
+                '\tbool dma = gFbPlanes == 1 && (fbd.under.surface || fbd_planes_available()) &&\n'
+                '\t    fbd_pipes_free(5, FBD_CTL_DMA_FETCH_BIT(1) | FBD_CTL_DMA_FETCH_BIT(2));',
+                '\t/* Prefer free DMA1/2 for the unscaled island so dual-screen cover display (VIG2/3) stays untouched. */\n'
+                '\tbool dma = fbd_pipes_free(5, FBD_CTL_DMA_FETCH_BIT(1) | FBD_CTL_DMA_FETCH_BIT(2));',
+            ),
+        ],
+        "bixi-island-prefer-dma12-pipes",
+    )
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()

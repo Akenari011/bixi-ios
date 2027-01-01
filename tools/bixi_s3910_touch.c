@@ -1072,11 +1072,12 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			    seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0ULL);
 		}
-		if (int_wakes && answered != 0u && !syna_any_contact_down()) {
-			int_wait(answered, ANNIBALE_TOUCH_MODE_ON, annibale_rest_deadline(250u, 1000u));
+		if (int_wakes && answered != 0u) {
+			uint32_t ms = syna_any_contact_down() ? 16u : 250u;
+			int_wait(answered, ANNIBALE_TOUCH_MODE_ON, annibale_rest_deadline(ms, ms));
 			continue;
 		}
-		sleep_us(syna_any_contact_down() ? 2000u : boot_poll_us);
+		sleep_us(syna_any_contact_down() ? 4000u : boot_poll_us);
 	}
 }
 
