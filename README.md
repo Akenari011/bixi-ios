@@ -21,18 +21,35 @@
 
 ---
 
+## 当前进展（已真机验证）
+
+- **四系统共存零数据丢失**：基于 `bixi-gpt-carve` 无损在线缩容 `userdata`，在单台 `256 GB` MIX Flip 2 上实现 Android / iOS 26.6.2 / Windows 11 ARM64 / macOS 预留四分区共存，零切槽、不影响 BL 解锁状态。
+- **原生 iOS 26.6.2 (`23G90`) 已点亮 SpringBoard 桌面**：
+  - ✅ XNU `12377.121.6`（7 核 SM8750 SMP + LLCC 32 slices + `minicrypto` ARM64 CE 修复）
+  - ✅ **Adreno 830 硬件 Metal (`apple3=1`)** 与内屏 MIPI DCS 硬件背光调光
+  - ✅ **Synaptics S3910 内屏触控**（[`tools/bixi_s3910_touch.c`](tools/bixi_s3910_touch.c)，实测 0 错包 / `215 us` 采样）与三颗实体按键
+  - ✅ **原生 UFS 4.0 直通（`ufs_native=1`）** + **CPUCP SCMI 动态调频（`cpufreq=1`）** + **LPASS ADSP**
+  - 🟡 Stage 3 进行中：DPU 12.0 硬件双缓冲（`fb_flip=2`）、双电芯电池电量、Wi-Fi 7 (`peach`)、蓝牙、3× `cs35l43` 音频及外屏/合盖联动
+
+---
+
 ## 仓库结构
 
 ```text
 bixi-ios/
 ├── .github/workflows/
-│   └── build-xnu-bixi.yml        # Ubuntu 编译 loader/工具 + macOS-15 云端自动编译 XNU 12377
+│   └── build-xnu-bixi.yml        # Ubuntu 编译 loader/工具 + macOS-15 云端带缓存编译 XNU 12377
 ├── config/
-│   └── bixi.conf                 # bixi 真机硬件参数与上游锁定基线
+│   └── bixi.conf                 # bixi 真机硬件参数、验证通过的启动参数与上游锁定基线
 ├── tools/
-│   ├── apply_bixi_overlay.py     # 将 bixi 适配无痛叠加至上游 SM8750 HackiOS 内核与 loader
-│   ├── bixi_f2fs_probe.c         # 100% 纯只读零写入 F2FS_IOC_RESIZE_FS & 尾部段预检工具
-│   ├── build_f2fs_probe.sh       # 静态交叉编译 ARM64 bixi-f2fs-probe
+│   ├── apply_bixi_overlay.py     # 将 bixi 适配叠加至上游 SM8750 HackiOS 内核与 loader
+│   ├── bixi_s3910_touch.c        # MIX Flip 2 内屏 Synaptics S3910 原生 XNU 触控驱动
+│   ├── bixi_esp_ext.inc          # 免 PC UEFI ESP 载荷加载与 250ms 独立缓冲双槽黑匣子
+│   ├── bixi_boot_menu.c          # 四系统 UEFI 引导菜单（BixiBootMenu.efi）
+│   ├── bixi_f2fs_probe.c         # 100% 纯只读零写入 F2FS_IOC_RESIZE_FS 预检工具
+│   ├── bixi_gpt_carve.c          # 五重门控 F2FS 在线无损缩容 + 四系统 GPT 切分工具
+│   ├── bixi_phone_assemble.py    # 纯手机端（免 PC / 免 Termux）iOS 26.6.2 组装器
+│   ├── install_ios26_phone.sh    # 纯手机端一键部署脚本
 │   └── verify_public_tree.py     # 公开树合规审计（0 闭源 / 0 凭据 / 0 危险切槽）
 └── docs/
     ├── HARDWARE_DIFF.md          # MIX Flip 2 (bixi) vs REDMI K90 (annibale) 精确对账表
@@ -49,11 +66,11 @@ bixi-ios/
 # 1. 合规校验
 python3 tools/verify_public_tree.py
 
-# 2. 编译 100% 只读 F2FS 在线缩容预检工具（静态 ARM64）
-bash tools/build_f2fs_probe.sh
+# 2. 编译只读 F2FS 预检与 GPT 切分工具（静态 ARM64）
+bash tools/build_tools.sh
 
 # 3. 叠加 bixi 补丁并编译 loader-bixi.efi（需先浅克隆上游 k90-port 到 .work/ref-k90-kernel）
-python3 tools/apply_bixi_overlay.py --k90-dir .work/ref-k90-kernel
+python3 tools/apply_bixi_overlay.py --k90-dir .work/ref-k90-kernel --build-loader --out-dir out
 ```
 
-XNU `12377.121.6` 内核请通过 GitHub Actions **`Build bixi-ios (Loader + XNU 12377)`** 工作流在 `macos-15` 云端自动编译（或在 Apple Silicon Mac 本地执行对应步骤）。
+XNU `12377.121.6` 内核请通过 GitHub Actions **`Build bixi-ios (Loader + XNU 12377)`** 工作流在 `macos-15` 云端自动编译（支持双层缓存增量编译，或在 Apple Silicon Mac 本地执行对应步骤）。

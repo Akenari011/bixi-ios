@@ -42,3 +42,25 @@
       1. `ID_AA64ISAR0_EL1` 第 `[19:16]` 位是 `CRC32` 而非 `SHA512`（`FEAT_SHA512` 位于 `SHA2` `[15:12] >= 2`）；
       2. XNU `DEVELOPMENT_ARM64_BCM2837` 编译时开启了 `__ARM_NEON`，上游用 `#ifdef KERNEL` 省略了内联汇编的 `"v0".."v4"` clobber 声明，导致 Clang 自动向量化将循环变量暂存在 `v1`/`v2` 时被 `ldp q0, q1` / `ldr q2` 踩坏。
     - 已在 [`tools/apply_bixi_overlay.py`](../tools/apply_bixi_overlay.py) 同步修正两处 Bug（`sha2_val >= 2` 与 `#if defined(KERNEL) && !defined(__ARM_NEON)`），触发 `macos-15` CI 重编 XNU `12377.121.6`。
+
+---
+
+## 2027-01-01 — Day 1：Stage 2 全线点亮 iOS 26.6.2 (`23G90`) SpringBoard 桌面（Adreno 830 GPU + Synaptics S3910 真机触控 + 原生 UFS 4.0）
+
+1. **Stage 1 `r2` 跨过 `minicrypto` 崩溃（`v0.3.3-stage1-xnu-r2`）**：
+   - 修复 `mc_ce_arm64.c` 后实机进度条推进至 `40% (MiniIOMobileFramebuffer)` 并进入 BSD，证实 7 核 SMP、IOKit 与显示管线全部健康。
+2. **自研 MIX Flip 2 内屏 Synaptics S3910 XNU 触控驱动与纯手机一键安装器（`v0.4.0-stage2-ios26`）**：
+   - 新增 [`tools/bixi_s3910_touch.c`](../tools/bixi_s3910_touch.c)：实现 Synaptics TouchComm v1（`0x11` 触控报告 + `0xC0` 互容帧回退，10 指上报 `/dev/annibale-touch`），配合 [`tools/apply_bixi_overlay.py`](../tools/apply_bixi_overlay.py) 将 `PIN_AVDD` 对齐至 `bixi` 实测的 **GPIO 112**，并加入 `CNTVCT_EL0` 精确定时 Mode-0 TLMM bit-bang SPI 回退；
+   - 新增 [`tools/bixi_phone_assemble.py`](../tools/bixi_phone_assemble.py) 与 [`tools/install_ios26_phone.sh`](../tools/install_ios26_phone.sh)：零电脑、零 Termux，借助便携 Alpine v3.21 `aarch64` Python 3.12 + 开源 `liblzfse.so.1` 在手机端直接下载/解密官方 Apple iPhone18,3 iOS `26.6.2 (23G90)` 三容器镜像（`os.dmg` + `systemos.dmg` + `appos.dmg` 共 `15.03 GiB`）写入 `sda36 (darwin)`、格式化 `sda37 (darwin_var)`，并结合本机 `/odm/firmware/{gen80000_zap,vpu35_4v}.mbn` 组装 `root.apfs` 与 `59 MiB` `bixi-xnu.payload`（同步修复 OpenSSL `CRYPTOGRAPHY_OPENSSL_NO_LEGACY=1` 与 Android 无 `/dev/shm` 下 `mkapfs.py` 的线程模式）。
+3. **升级双槽独立高刷黑匣子（`v0.4.1-stage2-diag`, `bixi-stage2.1`）**：
+   - 修复 [`tools/bixi_esp_ext.inc`](../tools/bixi_esp_ext.inc) 复用 `ufs=2` 共享 `block_buffer` 的并发隐患，改用独立 512 KiB 对齐缓冲；
+   - 将 Core 0 实时 `BIXILOG1` 移至 `darwin_nvram +24 MiB`，彻底避开 XNU 原生 panic `KLOG`（`+16 MiB`），前 25 秒每 `250 ms`（突发 `80 ms`）刷盘。
+4. **二分排障精准定位并一次性打通全核心硬件**：
+   - **最小基线（`boot_defaults=0 metal=0 ufs_native=0`）**：首次在 MIX Flip 2 内屏亮出原生 iOS 26.6.2 白苹果，524 KB 黑匣子确认 `SpringBoard[30]`、`backboardd[39]` 等 417+ 个 iOS 系统进程全部就绪；同时查明 `mesa=1` 为 K90 超声波指纹（`annibale_fp.c`），必须设为 `mesa=0`。
+   - **定位此前自动重启真凶**：黑匣子精确捕获 `adreno8: GPU startup probes require keep=1, return=0` 与随后 `adreno8_return=1` 触发的主动 `loader_return()`；改为 **`adreno8_return=0`** 后，Adreno 830 第 1～23 步全部一次通过。
+   - **Adreno 830 硬件 Metal 实机跑通**：日志实录 `AnnibaleMetalDevice backend=Adreno (TM) 830 apple3=1`，`backboardd` / `SpringBoard` / `MercuryPosterExtension` 在真机 GPU 上编译 34 套 CoreAnimation 液态玻璃着色器并完成 320+ 次硬件 CommandBuffer 提交（`errors 0`）；同时实测 OLED 面板 MIPI DCS `0x51` 硬件亮度调节回读一致、LPASS ADSP（`adsp.mdt` 55 segs）420 ms 鉴权就绪。
+   - **Synaptics S3910 真机触控 + 三实体键首测通过**：加入 `autounlock=1 touchscreen=2 buttons=1` 后成功点亮 **iOS 26.6.2 液态玻璃锁屏与主桌面**并顺利滑动操作。黑匣子实测数据：
+     - `s3910`: 定时 TLMM bit-bang SPI 实测 **`1106 reports in 1110 polls (0 bad), 1031 samples, avg=215 us`**；
+     - `buttons`: 电源键、音量+、音量- 全部正常，**`1137 reads, 8 us avg, 0 failed, 0 strays`**。
+   - **满血解锁（`v0.4.2-stage2-springboard`）**：从触控日志查出 `cpufreq=0` 会导致 TSENS 未映射从而使 GPU 被安全锁死在 `160 MHz`；开启 **`ufs_native=1 ufs_native_auto_hibern8=2` + `cpufreq=1` + `fb_hz=120 fb_ca_hz=120`** 后，原生 UFS 4.0 与 CPU/GPU 调频在 MIX Flip 2 上全部通过，桌面交互正常。
+   - **下一阶段（Stage 3）重点**：DPU 12.0 硬件双缓冲 `fb_flip=2`（解决设置等长列表全屏滚动软拷贝瓶颈）、双电芯 `bq27z561` 电池电量、`peach` Wi-Fi 7、蓝牙、3× `cs35l43` 音频及外屏/合盖检测。

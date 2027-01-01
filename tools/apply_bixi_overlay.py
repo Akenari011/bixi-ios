@@ -405,13 +405,13 @@ def main():
     )
     print("  [INSTALLED] bixi-s3910-touch -> xnu/files/bsd/dev/annibale/annibale_goodix.c")
 
-    # 9. Safe bixi kernel boot defaults (generic GOP software scaling fb_flip=0, no K90-only BDF/BT)
+    # 9. Safe bixi kernel boot defaults (keep adreno8_return=0; disable K90 QFS4008 mesa=1, K90 sensors, K90 BDF/BT)
     patch_file(
         os.path.join(k90, "xnu/files/pexpert/gen/annibale_boot_defaults.h"),
         [
             (
-                '\t"adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_keep=1 adreno8_return=0 " \\\n',
-                '\t"adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_keep=1 adreno8_return=1 " \\\n',
+                '\t"sensors_accel_diag=1 sensors_gyro_diag=1 sensors_mag_diag=1 " \\\n',
+                '',
             ),
             (
                 '\t"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2 fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
@@ -423,7 +423,7 @@ def main():
                 '\t"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2 fb_flip=0 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
                 '\t"fb_idle_probe=0 " \\\n'
                 '\t"ufs_native_auto_hibern8=2 " \\\n'
-                '\t"mesa=1"',
+                '\t"mesa=0"',
             ),
         ],
         "bixi-safe-boot-defaults",

@@ -44,17 +44,20 @@ DARWIN_OFFSETS_4K = {
     "systemos": 2382336,
     "appos": 3666944,
 }
-# Verified Stage 2 first-desktop cmdline for Xiaomi MIX Flip 2 (bixi):
+# Hardware-verified Stage 2 SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
 #   - Core 7 + 7 cores (Core 0 stays with UEFI loader for live blackbox & block fallback)
-#   - Generic GOP software scaling (fb_flip=0, fb_idle_probe=0) onto 1224x2912 @ 0xFC800000
-#   - Native UFS 4.0 + resident flashboot.apfs (md0) + helper root.apfs (md1)
-#   - Synaptics S3910 inner touch (touchscreen=2) + Adreno 830 GPU (adreno8=23, adreno8_return=1)
-#   - K90-only peripherals (cam/modem/pcie/bt) disabled for clean first SpringBoard bring-up
+#   - Native UFS 4.0 (ufs_native=1) + CPUCP SCMI cpufreq=1 (unlocks TSENS & 1100 MHz Adreno 830)
+#   - Adreno 830 hardware Metal (adreno8=23, adreno8_return=0, metal=1, apple3=1)
+#   - Synaptics S3910 inner touch (touchscreen=2, timed TLMM SPI) + PMK8550/PM8550 buttons=1
+#   - K90-only peripherals (QFS4008 mesa, BQ27Z561 battery, K90 sensors/pcie/bt/cam) explicitly off
 DEFAULT_BIXI_CMDLINE = (
-    "debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 "
-    "bootcpu=7 cpus=7 battery=1 dl_max=1 ufs=2 ufs_native=1 "
-    "adreno8=23 adreno8_return=1 metal=1 mesa=1 "
-    "fb_flip=0 fb_idle_probe=0 touchscreen=2 buttons=1"
+    "boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 "
+    "autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 "
+    "ufs=2 ufs_native=1 ufs_native_auto_hibern8=2 cpufreq=1 "
+    "adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 "
+    "adreno8_speed=14 adreno8_secure_preflight=4 gpu_coherent=1 metal=1 "
+    "touchscreen=2 touch_poll_us=4000 buttons=1 "
+    "fb_flip=0 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2"
 )
 
 

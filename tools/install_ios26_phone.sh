@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.4.0-stage2-ios26}"
+BIXI_TAG="${BIXI_TAG:-v0.4.2-stage2-springboard}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -186,9 +186,9 @@ run_py "${WORK}/bixi_phone_assemble.py" format-var \
 # [Step 5/6] Assemble bixi root.apfs + Stage 2 XNUP bixi-xnu.payload
 # -------------------------------------------------------------------------
 echo "[Step 5/6] Assembling bixi Stage 2 root.apfs & bixi-xnu.payload..."
-CMDLINE="debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 bootcpu=7 cpus=7 battery=1 dl_max=1 ufs=2 ufs_native=1 adreno8=23 adreno8_return=1 metal=1 mesa=1 fb_flip=0 fb_idle_probe=0 touchscreen=2 buttons=1"
+CMDLINE="boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=1 ufs_native_auto_hibern8=2 cpufreq=1 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_speed=14 adreno8_secure_preflight=4 gpu_coherent=1 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 fb_flip=0 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2"
 if [ "${NO_GPU}" = "1" ]; then
-    CMDLINE="debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 bootcpu=7 cpus=7 battery=1 dl_max=1 ufs=2 ufs_native=1 adreno8=0 metal=0 mesa=0 fb_flip=0 fb_idle_probe=0 touchscreen=2 buttons=1"
+    CMDLINE="boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=0 cpufreq=1 adreno8=0 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 fb_flip=0 fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2"
     echo "  [INFO] --no-gpu active: using software rendering fallback."
 fi
 
