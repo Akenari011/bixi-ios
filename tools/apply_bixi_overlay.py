@@ -420,13 +420,226 @@ def main():
                 '\t"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 " \\\n'
                 '\t"ufs_native_auto_hibern8=2 " \\\n'
                 '\t"bt=4 mesa=1"',
-                '\t"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2 fb_flip=0 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
+                '\t"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=4 fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
                 '\t"fb_idle_probe=0 " \\\n'
                 '\t"ufs_native_auto_hibern8=2 " \\\n'
-                '\t"mesa=0"',
+                '\t"battery=1 hv_haptic=4 mesa=0"',
             ),
         ],
         "bixi-safe-boot-defaults",
+    )
+
+    # 10. Unlock DPU 12.0 QSEED3LITE upscaling (1206x2622 -> 1224x2912, 1.015x H / 1.111x V)
+    #     Enables fb_direct=1 zero-copy 120 Hz hardware scanout on bixi's 1224x2912 inner OLED.
+    #     Verified against mainline Linux drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c + dpu_hw_util.c.
+    patch_file(
+        os.path.join(k90, "xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc"),
+        [
+            (
+                '\tif (src_w < dst_w || src_h < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {\n'
+                '\t\treturn false;\n'
+                '\t}',
+                '\t/* Allow both downscale (<=4x) and upscale (<=4x) for bixi 1206x2622 -> 1224x2912 QSEED3LITE. */\n'
+                '\tif (src_w == 0 || src_h == 0 ||\n'
+                '\t    src_w > dst_w * 4u || src_h > dst_h * 4u ||\n'
+                '\t    dst_w > src_w * 4u || dst_h > src_h * 4u) {\n'
+                '\t\treturn false;\n'
+                '\t}',
+            ),
+        ],
+        "bixi-dpu-qseed3lite-upscale",
+    )
+
+    # 11. Dual-cell TI BQ27Z561 aggregation for MIX Flip 2 (bixi live DT):
+    #     - Master cell (3900 mAh, 0xf3c): QUP1 SE5 (i2c@a94000, SDA=GPIO52, SCL=GPIO53, addr 0x55)
+    #     - Slave cell  (1265 mAh, 0x4f1): QUP1 SE6 (i2c@a98000, SDA=GPIO56, SCL=GPIO57, addr 0x55)
+    #     Combined design capacity = 5165 mAh (0x142d). Falls back gracefully to master-only if SE6 is busy.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_battery.c"),
+        [
+            (
+                'static vm_offset_t pins, dwc3_dev;',
+                'static vm_offset_t pins, pins_master, pins_slave, dwc3_dev;',
+            ),
+            (
+                'static bool\nsample(void)\n{',
+                'static bool\n'
+                'read_slave_gauge(const uint8_t *registers, unsigned reg_count, uint16_t *out)\n'
+                '{\n'
+                '\tif (pins_slave == 0 || reg_count == 0) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tunsigned count = 0;\n'
+                '\tpins = pins_slave;\n'
+                '\tfor (unsigned pin = 0; pin < 2; pin++) {\n'
+                '\t\tsaved_cfg[pin] = rd(pin, 0);\n'
+                '\t\tsaved_io[pin] = rd(pin, 4) & 2;\n'
+                '\t\tinput_cfg[pin] = (saved_cfg[pin] & ~(0x3fu | OUTPUT)) | 3;\n'
+                '\t\twr(pin, 0, input_cfg[pin]);\n'
+                '\t\twr(pin, 4, 0);\n'
+                '\t}\n'
+                '\tif ((rd(SDA, 4) & 1) && (rd(SCL, 4) & 1)) {\n'
+                '\t\tfor (; count < reg_count; count++) {\n'
+                '\t\t\tif (!gauge_word(registers[count], &out[count])) {\n'
+                '\t\t\t\tout[count] = 0;\n'
+                '\t\t\t\tbreak;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tline(SDA, true);\n'
+                '\tline(SCL, true);\n'
+                '\tfor (unsigned pin = 0; pin < 2; pin++) {\n'
+                '\t\twr(pin, 4, saved_io[pin]);\n'
+                '\t\twr(pin, 0, saved_cfg[pin]);\n'
+                '\t}\n'
+                '\tpins = pins_master;\n'
+                '\tif (count != reg_count) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (out[0] > 100 || out[1] < 2500 || out[1] > 5000 ||\n'
+                '\t    out[3] < 2331 || out[3] > 3582 ||\n'
+                '\t    out[4] > GAUGE_MAH_MAX || out[5] > GAUGE_MAH_MAX || out[6] > GAUGE_MAH_MAX) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\treturn true;\n'
+                '}\n'
+                '\n'
+                'static bool\n'
+                'sample(void)\n'
+                '{',
+            ),
+            (
+                '\tif (!has_temperature) {\n'
+                '\t\t/* QBG supplies no temperature. Notify fail-closed protection without publishing a sample. */\n'
+                '\t\tsample_note_invalid();\n'
+                '\t\tprintf("battery: BQ27Z561 read failed at command %#x (%u completed)\\n", registers[count], count);\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tstruct annibale_battery_state state = {0};',
+                '\tif (!has_temperature) {\n'
+                '\t\t/* QBG supplies no temperature. Notify fail-closed protection without publishing a sample. */\n'
+                '\t\tsample_note_invalid();\n'
+                '\t\tprintf("battery: BQ27Z561 read failed at command %#x (%u completed)\\n", registers[count], count);\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\t/* bixi dual-cell parallel pack: merge slave BQ27Z561 (QUP1 SE6 GPIO56/57, 1265 mAh) */\n'
+                '\tstatic uint16_t slave_cache[8];\n'
+                '\tstatic bool slave_valid;\n'
+                '\tstatic unsigned slave_misses, dual_log_tick;\n'
+                '\tuint16_t slave_vals[8] = {0};\n'
+                '\tif (read_slave_gauge(registers, (unsigned)sizeof(registers), slave_vals)) {\n'
+                '\t\tmemcpy(slave_cache, slave_vals, sizeof(slave_cache));\n'
+                '\t\tslave_valid = true;\n'
+                '\t\tslave_misses = 0;\n'
+                '\t} else if (slave_valid && ++slave_misses > 6u) {\n'
+                '\t\tslave_valid = false;\n'
+                '\t}\n'
+                '\tif (slave_valid) {\n'
+                '\t\tuint16_t m_soc = values[0], m_mv = values[1], m_rm = values[4], m_fcc = values[5];\n'
+                '\t\tint16_t m_ma = (int16_t)values[2];\n'
+                '\t\tuint32_t tot_rm = (uint32_t)values[4] + (uint32_t)slave_cache[4];\n'
+                '\t\tuint32_t tot_fcc = (uint32_t)values[5] + (uint32_t)slave_cache[5];\n'
+                '\t\tuint32_t tot_dc = (uint32_t)values[6] + (uint32_t)slave_cache[6];\n'
+                '\t\tint32_t tot_ma = (int32_t)m_ma + (int32_t)(int16_t)slave_cache[2];\n'
+                '\t\tif (tot_ma > 32767) tot_ma = 32767;\n'
+                '\t\tif (tot_ma < -32768) tot_ma = -32768;\n'
+                '\t\tuint16_t merged_soc = tot_fcc > 0u ? (uint16_t)((tot_rm * 100u + tot_fcc / 2u) / tot_fcc) : m_soc;\n'
+                '\t\tif (merged_soc > 100u) merged_soc = 100u;\n'
+                '\t\tvalues[0] = merged_soc;\n'
+                '\t\tif (slave_cache[1] > values[1]) values[1] = slave_cache[1];\n'
+                '\t\tvalues[2] = (uint16_t)(int16_t)tot_ma;\n'
+                '\t\tif (slave_cache[3] > values[3]) values[3] = slave_cache[3];\n'
+                '\t\tvalues[4] = tot_rm > GAUGE_MAH_MAX ? GAUGE_MAH_MAX : (uint16_t)tot_rm;\n'
+                '\t\tvalues[5] = tot_fcc > GAUGE_MAH_MAX ? GAUGE_MAH_MAX : (uint16_t)tot_fcc;\n'
+                '\t\tvalues[6] = tot_dc > GAUGE_MAH_MAX ? GAUGE_MAH_MAX : (uint16_t)tot_dc;\n'
+                '\t\tif ((dual_log_tick++ % 12u) == 0u) {\n'
+                '\t\t\tprintf("battery: bixi dual-cell master(%u%% %umV %dmA %u/%umAh) + "\n'
+                '\t\t\t    "slave(%u%% %umV %dmA %u/%umAh) => %u%% %u/%umAh (DC=%umAh)\\n",\n'
+                '\t\t\t    m_soc, m_mv, (int)m_ma, m_rm, m_fcc,\n'
+                '\t\t\t    slave_cache[0], slave_cache[1], (int)(int16_t)slave_cache[2],\n'
+                '\t\t\t    slave_cache[4], slave_cache[5],\n'
+                '\t\t\t    values[0], values[4], values[5], values[6]);\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tstruct annibale_battery_state state = {0};',
+            ),
+            (
+                '\tprintf("battery: BQ27Z561 on GPIO52/53, address %#x; reading standard commands\\n", GAUGE_ADDRESS);\n'
+                '\tpins = ml_io_map(0x0f134000UL, 0x2000);',
+                '\tprintf("battery: bixi dual BQ27Z561 master GPIO52/53 + slave GPIO56/57, address %#x\\n", GAUGE_ADDRESS);\n'
+                '\tpins_master = ml_io_map(0x0f134000UL, 0x2000);\n'
+                '\tpins_slave = ml_io_map(0x0f138000UL, 0x2000);\n'
+                '\tpins = pins_master;',
+            ),
+        ],
+        "bixi-dual-cell-bq27z561",
+    )
+
+    # 12. Live bixi DT mca_buckchg_jeita 10-band safety table (dual-cell 5165 mAh pack):
+    #     Caps charge current to bixi's 5940 mA max (vs K90's 17600 mA), iterm 248 mA (vs 344 mA),
+    #     hot band 48..55C -> 2475 mA / 4060 mV, and conservatively caps normal FV at 4500 mV (< 4530 mV OVP).
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_charger_policy.inc"),
+        [
+            (
+                '#define CHARGE_BAND_MIDDLE      6       /* 23..35 C, the band the others are restrictions of */',
+                '#define CHARGE_BAND_MIDDLE      5       /* bixi 18..30 C, the band the others are restrictions of */',
+            ),
+            (
+                '#define CHARGE_ITERM_COMP_MA    30      /* pmic_iterm_compensation (pmic_fv_compensation is 0) */',
+                '#define CHARGE_ITERM_COMP_MA    0       /* bixi live DT pmic_iterm_compensation = 0 */',
+            ),
+            (
+                'static const struct charge_band charge_bands[] = {\n'
+                '\t{ INT8_MIN, -9, 0, 0,     0,     0, 4500, 344 },\n'
+                '\t{ -9,        3, 1, 2,   688,   535, 4500, 344 },\n'
+                '\t{  3,        8, 1, 2,  1376,  1032, 4500, 344 },\n'
+                '\t{  8,       13, 1, 2,  2064,  1376, 4500, 344 },\n'
+                '\t{ 13,       18, 1, 2,  8256,  6880, 4500, 344 },\n'
+                '\t{ 18,       23, 2, 0, 12400, 12400, 4480, 344 },\n'
+                '\t{ 23,       35, 2, 0, 17600, 17600, 4480, 344 },\n'
+                '\t{ 35,       40, 2, 0, 17600, 17600, 4470, 344 },\n'
+                '\t{ 40,       48, 2, 0, 17600, 17600, 4460, 344 },\n'
+                '\t{ 48,       55, 2, 2,  3440,  3440, 4070, 344 },\n'
+                '\t{ 55, INT8_MAX, 2, 2,     0,     0, 4070, 344 },\n'
+                '};',
+                '/* Xiaomi MIX Flip 2 (bixi) live DT mca_buckchg_jeita (5165 mAh dual-cell; FV capped <=4500 mV) */\n'
+                'static const struct charge_band charge_bands[] = {\n'
+                '\t{ INT8_MIN, -9, 0, 0,    0,    0, 4500, 248 },\n'
+                '\t{ -9,        3, 1, 2,  660,  395, 4500, 248 },\n'
+                '\t{  3,        8, 1, 2, 1434,  682, 4500, 248 },\n'
+                '\t{  8,       13, 1, 2, 2374,  990, 4500, 248 },\n'
+                '\t{ 13,       18, 0, 2, 5890, 5890, 4500, 248 },\n'
+                '\t{ 18,       30, 2, 2, 5940, 5940, 4500, 248 },\n'
+                '\t{ 30,       40, 2, 2, 5940, 5940, 4500, 248 },\n'
+                '\t{ 40,       48, 2, 0, 5940, 5940, 4500, 248 },\n'
+                '\t{ 48,       55, 2, 2, 2475, 2475, 4060, 248 },\n'
+                '\t{ 55, INT8_MAX, 2, 2,    0,    0, 4060, 248 },\n'
+                '};',
+            ),
+        ],
+        "bixi-jeita-charger-table",
+    )
+
+    # 13. Align PMIH010X HV-Haptics LRA resonant period and base VMAX to live bixi DT:
+    #     qcom,lra-period-us = <0x16fa> (5882 us, 170.0 Hz), qcom,vmax-mv = <0x640> (1600 mV).
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_haptic_data.h"),
+        [
+            (
+                '#define VIB_CAL_F0_DECIDHZ      1737                    /* K90 persist calibration vib_cal_f0 = 173.7 Hz */',
+                '#define VIB_CAL_F0_DECIDHZ      1700                    /* bixi live DT nominal f0 = 170.0 Hz (5882 us) */',
+            ),
+            (
+                '#define LRA_PERIOD_US           5714                    /* the device tree\'s lra-period-us 0x1652 */',
+                '#define LRA_PERIOD_US           5882                    /* bixi live DT lra-period-us 0x16fa (170 Hz) */',
+            ),
+            (
+                '#define VMAX_MV                 1300                    /* its vmax-mv 0x514: DIRECT_PLAY\'s (Android\'s constant effect) */',
+                '#define VMAX_MV                 1600                    /* bixi live DT vmax-mv 0x640 (1600 mV) */',
+            ),
+        ],
+        "bixi-haptic-lra-5882us",
     )
 
     if args.build_loader:

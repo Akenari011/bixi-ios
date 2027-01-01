@@ -46,6 +46,9 @@ jobs:
       - name: Apply bixi overlay & compile loader-bixi.efi
         run: python3 tools/apply_bixi_overlay.py --k90-dir .work/ref-k90-kernel --build-loader --out-dir out
 
+      - name: Run Stage 3.1 host ASan+UBSan regression tests
+        run: python3 tools/test_stage3_host.py --k90-dir .work/ref-k90-kernel
+
       - name: Record SHA-256 checksums
         run: |
           sha256sum out/BixiBootMenu.efi out/loader-bixi.efi out/bixi-f2fs-probe-arm64 out/bixi-gpt-carve-arm64 | tee out/SHA256SUMS.txt
