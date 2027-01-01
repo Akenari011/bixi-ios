@@ -71,19 +71,35 @@ PY_LD="${ENV_DIR}/lib/ld-musl-aarch64.so.1"
 PY_LIB="${ENV_DIR}/usr/lib:${ENV_DIR}/lib"
 PY_BIN="${ENV_DIR}/usr/bin/python3"
 SEVEN_BIN="${ENV_DIR}/usr/bin/7zz"
+PY_WRAP="${ENV_DIR}/python3-musl.sh"
 
-run_py() {
-    SSL_CERT_FILE="${ENV_DIR}/etc/ssl/certs/ca-certificates.crt" \
-    PYTHONHOME="${ENV_DIR}/usr" \
-    PYTHONPATH="${ENV_DIR}/usr/lib/python3.12:${ENV_DIR}/usr/lib/python3.12/lib-dynload:${ENV_DIR}/usr/lib/python3.12/site-packages" \
-    "${PY_LD}" --library-path "${PY_LIB}" "${PY_BIN}" "$@"
+write_wrappers() {
+    cat > "${PY_WRAP}" <<EOF
+#!/system/bin/sh
+export SSL_CERT_FILE="${ENV_DIR}/etc/ssl/certs/ca-certificates.crt"
+export PYTHONHOME="${ENV_DIR}/usr"
+export PYTHONPATH="${ENV_DIR}/usr/lib/python3.12:${ENV_DIR}/usr/lib/python3.12/lib-dynload:${ENV_DIR}/usr/lib/python3.12/site-packages"
+export BIXI_PY_WRAPPER="${PY_WRAP}"
+exec "${PY_LD}" --library-path "${PY_LIB}" "${PY_BIN}" "\$@"
+EOF
+    chmod 755 "${PY_WRAP}"
+
+    cat > "${ENV_DIR}/7zz-musl.sh" <<EOF
+#!/system/bin/sh
+exec "${PY_LD}" --library-path "${PY_LIB}" "${SEVEN_BIN}" "\$@"
+EOF
+    chmod 755 "${ENV_DIR}/7zz-musl.sh"
 }
 
-if [ ! -x "${PY_BIN}" ] || [ ! -x "${SEVEN_BIN}" ] || [ ! -f "${ENV_DIR}/usr/lib/liblzfse.so.1" ]; then
+run_py() {
+    "${PY_WRAP}" "$@"
+}
+
+if [ ! -x "${PY_BIN}" ] || [ ! -x "${SEVEN_BIN}" ] || [ ! -f "${ENV_DIR}/usr/lib/liblzfse.so.1" ] || [ ! -x "${PY_WRAP}" ]; then
     echo "[Step 1/6] Bootstrapping portable Alpine v3.21 aarch64 runtime (~22 MiB)..."
     mkdir -p "${WORK}/apks"
     for repo in main community; do
-        curl -fL "${ALPINE_MIRROR}/${repo}/aarch64/APKINDEX.tar.gz" -o "${WORK}/apks/${repo}.idx.tar.gz"
+        curl -fL# "${ALPINE_MIRROR}/${repo}/aarch64/APKINDEX.tar.gz" -o "${WORK}/apks/${repo}.idx.tar.gz"
         tar -xzf "${WORK}/apks/${repo}.idx.tar.gz" -C "${WORK}/apks" APKINDEX
         mv "${WORK}/apks/APKINDEX" "${WORK}/apks/${repo}.INDEX"
     done
@@ -99,7 +115,7 @@ if [ ! -x "${PY_BIN}" ] || [ ! -x "${SEVEN_BIN}" ] || [ ! -f "${ENV_DIR}/usr/lib
         apk_file="${WORK}/apks/${pkg}-${ver}.apk"
         if [ ! -f "${apk_file}" ]; then
             echo "  [APK] ${pkg}-${ver}"
-            curl -fsSL "${ALPINE_MIRROR}/${repo}/aarch64/${pkg}-${ver}.apk" -o "${apk_file}"
+            curl -fL# "${ALPINE_MIRROR}/${repo}/aarch64/${pkg}-${ver}.apk" -o "${apk_file}"
         fi
         tar -xzf "${apk_file}" -C "${ENV_DIR}" 2>/dev/null || true
     }
@@ -112,19 +128,15 @@ if [ ! -x "${PY_BIN}" ] || [ ! -x "${SEVEN_BIN}" ] || [ ! -f "${ENV_DIR}/usr/lib
     install_apk community py3-cryptography
 
     echo "  [DL] ABI-neutral ARM64 liblzfse.so.1 (${BIXI_TAG})..."
-    curl -fL "${BIXI_BASE_URL}/liblzfse.so.1" -o "${ENV_DIR}/usr/lib/liblzfse.so.1"
+    curl -fL# "${BIXI_BASE_URL}/liblzfse.so.1" -o "${ENV_DIR}/usr/lib/liblzfse.so.1"
     ln -sf liblzfse.so.1 "${ENV_DIR}/usr/lib/liblzfse.so"
 
-    # Wrapper for 7zz so subprocess calls invoke it via musl loader directly
-    cat > "${ENV_DIR}/7zz-musl.sh" <<EOF
-#!/system/bin/sh
-exec "${PY_LD}" --library-path "${PY_LIB}" "${SEVEN_BIN}" "\$@"
-EOF
-    chmod 755 "${ENV_DIR}/7zz-musl.sh"
+    write_wrappers
     rm -rf "${WORK}/apks"
     echo "  [OK] Portable Python & 7zz verified:"
-    run_py -c 'import cryptography, ctypes; ctypes.CDLL("'"${ENV_DIR}/usr/lib/liblzfse.so.1"'"); print("  Python + cryptography + liblzfse OK!")'
+    run_py -c 'import cryptography, ctypes, os, subprocess; ctypes.CDLL("'"${ENV_DIR}/usr/lib/liblzfse.so.1"'"); assert subprocess.run([os.environ["BIXI_PY_WRAPPER"], "-c", "print(123)"], capture_output=True, text=True).stdout.strip()=="123"; print("  Python + cryptography + liblzfse + subprocess OK!")'
 else
+    write_wrappers
     echo "[Step 1/6] Portable Alpine runtime already ready, skipping."
 fi
 
@@ -132,12 +144,12 @@ fi
 # [Step 2/6] Fetch bixi Stage 2 kernel/loader & upstream v0.3.15 OSS skeleton
 # -------------------------------------------------------------------------
 echo "[Step 2/6] Downloading bixi Stage 2 kernel, loader, assembler & v0.3.15 OSS skeleton..."
-curl -fL "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
-curl -fL "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
-curl -fL "${BIXI_BASE_URL}/mach.development.bixi"  -o "${WORK}/mach.development.bixi"
+curl -fL# "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
+curl -fL# "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
+curl -fL# "${BIXI_BASE_URL}/mach.development.bixi"  -o "${WORK}/mach.development.bixi"
 
 if [ ! -f "${REL_DIR}/manifest.json" ]; then
-    curl -fL "${K90_REL_URL}" -o "${WORK}/hackios-k90-v0.3.15.tar.gz"
+    curl -fL# "${K90_REL_URL}" -o "${WORK}/hackios-k90-v0.3.15.tar.gz"
     mkdir -p "${REL_DIR}"
     echo "  Extracting open-source v0.3.15 userland skeleton..."
     tar -xzf "${WORK}/hackios-k90-v0.3.15.tar.gz" -C "${REL_DIR}" --strip-components=1

@@ -17,6 +17,7 @@ from Apple's official CDN by the user's device, and GPU/VPU firmware is read loc
 License: MIT / APSL-2.0
 """
 import argparse
+import base64
 import ctypes
 import ctypes.util
 import hashlib
@@ -24,10 +25,17 @@ import json
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import urllib.request
 from pathlib import Path
+
+if os.environ.get("BIXI_PY_WRAPPER"):
+    sys.executable = os.environ["BIXI_PY_WRAPPER"]
 
 DMGS = ("os", "systemos", "appos")
 DARWIN_OFFSETS_4K = {
@@ -51,6 +59,120 @@ DEFAULT_BIXI_CMDLINE = (
 
 def say(msg: str) -> None:
     print(f"[bixi-ios] {msg}", flush=True)
+
+
+def fmt_progress_bar(label: str, done: int, total: int, elapsed: float) -> str:
+    mb_done = done / (1 << 20)
+    speed = (done / elapsed) / (1 << 20) if elapsed > 0.2 else 0.0
+    if total > 0:
+        pct = min(100.0, done * 100.0 / total)
+        mb_tot = total / (1 << 20)
+        filled = int(pct / 5.0)
+        bar = "#" * filled + "-" * (20 - filled)
+        if speed > 0.05 and done < total:
+            eta_s = int((total - done) / (speed * (1 << 20)))
+            eta = f"{eta_s // 60:02d}:{eta_s % 60:02d}"
+        else:
+            eta = "--:--"
+        return f"\r  {label} [{bar}] {pct:5.1f}% | {mb_done:7.1f}/{mb_tot:7.1f} MiB | {speed:5.1f} MB/s | ETA {eta}  "
+    return f"\r  {label} {mb_done:7.1f} MiB | {speed:5.1f} MB/s  "
+
+
+class FileProgressMonitor:
+    """Background 1 Hz live progress bar tracking a growing output file."""
+
+    def __init__(self, path: Path, total_bytes: int, label: str):
+        self.path = path
+        self.total = total_bytes
+        self.label = label
+        self.stop_evt = threading.Event()
+        self.t0 = time.monotonic()
+        self.base_bytes = path.stat().st_size if path.exists() else 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop_evt.set()
+        self.thread.join(timeout=2.0)
+        cur = self.path.stat().st_size if self.path.exists() else 0
+        elapsed = max(0.01, time.monotonic() - self.t0)
+        # Speed based on bytes transferred in this session
+        sess = max(0, cur - self.base_bytes)
+        mb_done = cur / (1 << 20)
+        speed = (sess / elapsed) / (1 << 20) if elapsed > 0.2 else 0.0
+        if self.total > 0:
+            pct = min(100.0, cur * 100.0 / self.total)
+            filled = int(pct / 5.0)
+            bar = "#" * filled + "-" * (20 - filled)
+            sys.stdout.write(
+                f"\r  {self.label} [{bar}] {pct:5.1f}% | {mb_done:7.1f}/{self.total / (1 << 20):7.1f} MiB | {speed:5.1f} MB/s | DONE    \n"
+            )
+        else:
+            sys.stdout.write(f"\r  {self.label} {mb_done:7.1f} MiB | {speed:5.1f} MB/s | DONE    \n")
+        sys.stdout.flush()
+
+    def _run(self):
+        while not self.stop_evt.wait(0.8):
+            cur = self.path.stat().st_size if self.path.exists() else 0
+            elapsed = max(0.01, time.monotonic() - self.t0)
+            sess = max(0, cur - self.base_bytes)
+            speed = (sess / elapsed) / (1 << 20) if elapsed > 0.2 else 0.0
+            mb_done = cur / (1 << 20)
+            if self.total > 0:
+                pct = min(100.0, cur * 100.0 / self.total)
+                mb_tot = self.total / (1 << 20)
+                filled = int(pct / 5.0)
+                bar = "#" * filled + "-" * (20 - filled)
+                if speed > 0.05 and cur < self.total:
+                    eta_s = int((self.total - cur) / (speed * (1 << 20)))
+                    eta = f"{eta_s // 60:02d}:{eta_s % 60:02d}"
+                else:
+                    eta = "--:--"
+                line = f"\r  {self.label} [{bar}] {pct:5.1f}% | {mb_done:7.1f}/{mb_tot:7.1f} MiB | {speed:5.1f} MB/s | ETA {eta}  "
+            else:
+                line = f"\r  {self.label} {mb_done:7.1f} MiB | {speed:5.1f} MB/s  "
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+
+def query_zip_member_size(url: str, zip_bytes: int, member: str) -> int:
+    """Read IPSW ZIP64 central directory via two tiny Range requests to know exact download size."""
+    try:
+        def rng(start: int, end: int) -> bytes:
+            req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read()
+
+        tail = rng(zip_bytes - 65536, zip_bytes - 1)
+        at = tail.rfind(b"PK\x06\x06")
+        if at < 0:
+            return 0
+        cd_size, cd_offset = struct.unpack("<QQ", tail[at + 40:at + 56])
+        cd = rng(cd_offset, cd_offset + cd_size - 1)
+        p = 0
+        while cd[p:p + 4] == b"PK\x01\x02":
+            csize, usize, nl, el, cl = struct.unpack("<IIHHH", cd[p + 20:p + 34])
+            name = cd[p + 46:p + 46 + nl].decode("utf-8", "replace")
+            extra = cd[p + 46 + nl:p + 46 + nl + el]
+            q = 0
+            while q + 4 <= len(extra):
+                tag, length = struct.unpack("<HH", extra[q:q + 4])
+                if tag == 1:
+                    vals = list(struct.unpack("<" + "Q" * (length // 8), extra[q + 4:q + 4 + (length // 8) * 8]))
+                    if usize == 0xFFFFFFFF and vals:
+                        usize = vals.pop(0)
+                    if csize == 0xFFFFFFFF and vals:
+                        csize = vals.pop(0)
+                q += 4 + length
+            if name == member:
+                return int(usize)
+            p += 46 + nl + el + cl
+    except Exception:
+        pass
+    return 0
 
 
 def run_checked(cmd, **kw):
@@ -91,6 +213,14 @@ def decrypt_aea_inproc(release_dir: Path, raw_aea: Path, out_dmg: Path, lzfse_li
     if ipsw_dir not in sys.path:
         sys.path.insert(0, ipsw_dir)
 
+    key_b64 = subprocess.run(
+        [sys.executable, str(release_dir / "tools/ipsw/aea-key.py"), str(raw_aea)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    key_bytes = base64.b64decode(key_b64)
+
     orig_find = ctypes.util.find_library
 
     def patched_find(name):
@@ -104,7 +234,7 @@ def decrypt_aea_inproc(release_dir: Path, raw_aea: Path, out_dmg: Path, lzfse_li
         spec = importlib.util.spec_from_file_location("bixi_upstream_aea", release_dir / "tools/ipsw/aea.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.decrypt(raw_aea, out_dmg)
+        mod.decrypt(raw_aea, out_dmg, key_bytes)
     finally:
         ctypes.util.find_library = orig_find
 
@@ -123,19 +253,22 @@ def cmd_ipsw(args) -> None:
         out = target / f"{name}.dmg"
         want_size = int(dmg_bytes[name])
         if out.is_file() and out.stat().st_size == want_size:
-            say(f"[SKIP] {out.name} already ready ({want_size} bytes)")
+            say(f"[SKIP] {out.name} already ready ({want_size / (1 << 20):.1f} MiB)")
             continue
 
         raw = target / member
-        say(f"[DOWNLOAD] {member} -> {name}.dmg (official Apple CDN)")
-        run_checked([sys.executable, fetch_py, member, raw, ipsw["url"], str(ipsw["zip_bytes"])])
+        dl_total = query_zip_member_size(ipsw["url"], int(ipsw["zip_bytes"]), member) or (want_size if not member.endswith(".aea") else 0)
+        say(f"[DOWNLOAD] {member} -> {name}.dmg (Apple CDN, resumable)")
+        with FileProgressMonitor(raw, dl_total, f"DL {name:8s}"):
+            run_checked([sys.executable, fetch_py, member, raw, ipsw["url"], str(ipsw["zip_bytes"])])
 
         if member.endswith(".aea"):
             tmp_out = target / f"{name}.dmg.part"
             if tmp_out.exists():
                 tmp_out.unlink()
-            say(f"[DECRYPT] {raw.name} -> {out.name} (AEA1 + LZFSE, verified HMAC-SHA256)...")
-            decrypt_aea_inproc(release_dir, raw, tmp_out, args.lzfse_lib)
+            say(f"[DECRYPT] {raw.name} -> {out.name} (AEA1 + LZFSE, verified HMAC-SHA256)")
+            with FileProgressMonitor(tmp_out, want_size, f"DEC {name:7s}"):
+                decrypt_aea_inproc(release_dir, raw, tmp_out, args.lzfse_lib)
             if tmp_out.stat().st_size != want_size:
                 raise SystemExit(
                     f"ERROR: decrypted {out.name} size {tmp_out.stat().st_size} != expected {want_size}"
@@ -148,7 +281,7 @@ def cmd_ipsw(args) -> None:
                     f"ERROR: downloaded {out.name} size {raw.stat().st_size} != expected {want_size}"
                 )
             raw.rename(out)
-        say(f"[OK] {out.name} ready ({want_size} bytes)")
+        say(f"[OK] {out.name} ready ({want_size / (1 << 20):.1f} MiB)")
 
 
 def cmd_write_darwin(args) -> None:
@@ -181,10 +314,11 @@ def cmd_write_darwin(args) -> None:
             src = ipsw_dir / f"{name}.dmg"
             byte_off = DARWIN_OFFSETS_4K[name] * 4096
             total = src.stat().st_size
-            say(f"[WRITE] {src.name} ({total / (1 << 20):.1f} MiB) -> {dev} @ LBA+{DARWIN_OFFSETS_4K[name]}...")
+            say(f"[WRITE] {src.name} ({total / (1 << 20):.1f} MiB) -> {dev} @ LBA+{DARWIN_OFFSETS_4K[name]}")
             os.lseek(out_f.fileno(), byte_off, os.SEEK_SET)
             done = 0
-            last_pct = -1
+            t0 = time.monotonic()
+            last_t = 0.0
             with open(src, "rb") as in_f:
                 while True:
                     buf = in_f.read(4 << 20)
@@ -192,10 +326,13 @@ def cmd_write_darwin(args) -> None:
                         break
                     out_f.write(buf)
                     done += len(buf)
-                    pct = int(done * 100 / total)
-                    if pct >= last_pct + 10 or done == total:
-                        print(f"  {src.name}: {pct:3d}% ({done // (1 << 20)} / {total // (1 << 20)} MiB)", flush=True)
-                        last_pct = pct
+                    now = time.monotonic()
+                    if now - last_t >= 0.4 or done == total:
+                        sys.stdout.write(fmt_progress_bar(f"WR {name:8s}", done, total, now - t0))
+                        sys.stdout.flush()
+                        last_t = now
+            sys.stdout.write("\n")
+            sys.stdout.flush()
             os.fsync(out_f.fileno())
 
         # Read-back APFS NXSB magic at each container offset
@@ -247,6 +384,7 @@ def cmd_format_var(args) -> None:
                 pass
 
         say(f"Writing APFS container header (first 512 MiB) to {dev}...")
+        t0 = time.monotonic()
         with open(img, "rb") as in_f, open(dev, "r+b", buffering=0) as out_f:
             written = 0
             while written < head_bytes:
@@ -255,6 +393,10 @@ def cmd_format_var(args) -> None:
                     chunk = b"\x00" * min(4 << 20, head_bytes - written)
                 out_f.write(chunk)
                 written += len(chunk)
+                sys.stdout.write(fmt_progress_bar("FMT var    ", written, head_bytes, time.monotonic() - t0))
+                sys.stdout.flush()
+            sys.stdout.write("\n")
+            sys.stdout.flush()
             os.fsync(out_f.fileno())
             os.lseek(out_f.fileno(), 0, os.SEEK_SET)
             chk = out_f.read(4096)
