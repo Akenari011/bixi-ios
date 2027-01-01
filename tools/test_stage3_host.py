@@ -2426,6 +2426,11 @@ def build_qtee_smarttx_test_source(k90: Path) -> str:
     t_end = qteels_inc.index("static int\nsvc_qteels_send_ind(", t_start)
     qteels_trace_helpers = qteels_inc[t_start:t_end]
 
+    tftp_inc = (k90 / "xnu/files/bsd/dev/annibale/annibale_tftp.inc").read_text(encoding="utf-8")
+    tf_start = tftp_inc.index("static uint32_t tftp_stat_rrq, tftp_stat_wrq,")
+    tf_end = tftp_inc.index("static struct tftp_file *\ntftp_file_named(", tf_start)
+    tftp_diag_helpers = tftp_inc[tf_start:tf_end]
+
     header = r'''
 #include <assert.h>
 #include <errno.h>
@@ -2507,13 +2512,64 @@ int main(void) {
     assert(!qtee_pfm_has_inst_suffix("/persist/data/pfm/storage.txt"));
     assert(!qtee_pfm_has_inst_suffix("/data/pfm/licenses/1118.pfm.inst"));
 
-    /* 2. qtee_pfm_fids_scan(): empty, unaligned tail, with & without FID 1118 */
-    uint32_t cnt = 99u, f4[4] = { 1, 2, 3, 4 };
+    /* 2a. qtee_pfm_fids_scan(): real bixi v0.6.3 CBOR 14-FID payload (exact first 16 bytes match live capture!) */
+    uint32_t cnt = 99u, list16[16];
     bool has1118 = true;
-    qtee_pfm_fids_scan((const uint8_t *)"", 0u, &cnt, &has1118, f4);
-    assert(cnt == 0u && !has1118 && f4[0] == 0u && f4[3] == 0u);
+    qtee_pfm_fids_scan((const uint8_t *)"", 0u, &cnt, &has1118, list16);
+    assert(cnt == 0u && !has1118 && list16[0] == 0u && list16[15] == 0u);
 
-    uint8_t fid_buf[27]; /* 6 u32 words + 3 trailing bytes */
+    static const uint16_t stock_fids[14] = {
+        1105, 1109, 1112, 1117, 1118, 1122, 1600, 1601, 2900, 2901, 2902, 2903, 2912, 2913
+    };
+    uint8_t cbor_bixi[64];
+    size_t cp = 0;
+    cbor_bixi[cp++] = 0xa2u; /* map(2) */
+    cbor_bixi[cp++] = 0x64u; cbor_bixi[cp++] = 'F'; cbor_bixi[cp++] = 'I'; cbor_bixi[cp++] = 'D'; cbor_bixi[cp++] = 's';
+    cbor_bixi[cp++] = 0x8eu; /* array(14) */
+    for (size_t i = 0; i < 14u; i++) {
+        cbor_bixi[cp++] = 0x19u;
+        cbor_bixi[cp++] = (uint8_t)(stock_fids[i] >> 8);
+        cbor_bixi[cp++] = (uint8_t)(stock_fids[i] & 0xffu);
+    }
+    /* Verify byte-exact match against v0.6.3 on-device captured u32 header words! */
+    assert(qtee_rd_u32(cbor_bixi + 0)  == 1229350050u);
+    assert(qtee_rd_u32(cbor_bixi + 4)  == 428766020u);
+    assert(qtee_rd_u32(cbor_bixi + 8)  == 68768004u);
+    assert(qtee_rd_u32(cbor_bixi + 12) == 1476663637u);
+    cbor_bixi[cp++] = 0x63u; cbor_bixi[cp++] = 'e'; cbor_bixi[cp++] = 'r'; cbor_bixi[cp++] = 'r';
+    cbor_bixi[cp++] = 0x60u;
+    qtee_pfm_fids_scan(cbor_bixi, cp, &cnt, &has1118, list16);
+    assert(cnt == 14u && has1118);
+    for (size_t i = 0; i < 14u; i++) {
+        assert(list16[i] == stock_fids[i]);
+    }
+    assert(list16[14] == 0u && list16[15] == 0u);
+
+    /* 2b. CBOR mixed int widths (inline, u8, u16, u32, u64) & indefinite array & empty array & truncated */
+    static const uint8_t cbor_mixed[] = {
+        0xa1u, 0x64u, 'F', 'I', 'D', 's',
+        0x9fu,                              /* indefinite array */
+        0x07u,                              /* inline 7 */
+        0x18u, 0xc8u,                       /* u8 200 */
+        0x19u, 0x04u, 0x5eu,                /* u16 1118 */
+        0x1au, 0x00u, 0x01u, 0x00u, 0x01u,  /* u32 65537 */
+        0x1bu, 0, 0, 0, 0, 0, 0, 0x0bu, 0x54u, /* u64 2900 */
+        0xffu
+    };
+    qtee_pfm_fids_scan(cbor_mixed, sizeof(cbor_mixed), &cnt, &has1118, list16);
+    assert(cnt == 5u && has1118);
+    assert(list16[0] == 7u && list16[1] == 200u && list16[2] == 1118u && list16[3] == 65537u && list16[4] == 2900u);
+
+    static const uint8_t cbor_empty[] = { 0xa1u, 0x64u, 'F', 'I', 'D', 's', 0x80u };
+    qtee_pfm_fids_scan(cbor_empty, sizeof(cbor_empty), &cnt, &has1118, list16);
+    assert(cnt == 0u && !has1118);
+
+    static const uint8_t cbor_trunc[] = { 0xa1u, 0x64u, 'F', 'I', 'D', 's', 0x85u, 0x19u, 0x04u, 0x5eu, 0x19u, 0x04u };
+    qtee_pfm_fids_scan(cbor_trunc, sizeof(cbor_trunc), &cnt, &has1118, list16);
+    assert(cnt == 1u && has1118 && list16[0] == 1118u);
+
+    /* 2c. Non-CBOR little-endian u32 fallback */
+    uint8_t fid_buf[27];
     memset(fid_buf, 0, sizeof(fid_buf));
     qtee_wr_u32(fid_buf + 0, 100u);
     qtee_wr_u32(fid_buf + 4, 0u);
@@ -2521,16 +2577,17 @@ int main(void) {
     qtee_wr_u32(fid_buf + 12, 300u);
     qtee_wr_u32(fid_buf + 16, 400u);
     qtee_wr_u32(fid_buf + 20, 1118u);
-    fid_buf[24] = 0x5eu; fid_buf[25] = 0x04u; fid_buf[26] = 0x00u; /* truncated tail ignored */
-    qtee_pfm_fids_scan(fid_buf, sizeof(fid_buf), &cnt, &has1118, f4);
+    fid_buf[24] = 0x5eu; fid_buf[25] = 0x04u; fid_buf[26] = 0x00u;
+    qtee_pfm_fids_scan(fid_buf, sizeof(fid_buf), &cnt, &has1118, list16);
     assert(cnt == 5u && has1118);
-    assert(f4[0] == 100u && f4[1] == 0u && f4[2] == 200u && f4[3] == 300u);
+    assert(list16[0] == 100u && list16[1] == 0u && list16[2] == 200u && list16[5] == 1118u);
 
     qtee_wr_u32(fid_buf + 20, 1119u);
-    qtee_pfm_fids_scan(fid_buf, sizeof(fid_buf), &cnt, &has1118, f4);
+    qtee_pfm_fids_scan(fid_buf, sizeof(fid_buf), &cnt, &has1118, list16);
     assert(cnt == 5u && !has1118);
 
-    /* 3. qtee_vfs_find_pfm_fallback(): read-only relative resolution & traversal rejection */
+    /* 3. qtee_vfs_find_pfm_fallback() + qtee_cb_trace recording */
+    qtee_cb_trace[0] = '\0'; qtee_cb_trace_len = 0; qtee_cb_trace_cnt = 0;
     static const uint8_t s0_data[8] = { 'S', 'T', 'R', '0', 1, 2, 3, 4 };
     static const uint8_t st_data[6] = { 'o', 'k', '\n', 0, 0, 0 };
     static const uint8_t fp_data[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
@@ -2550,17 +2607,18 @@ int main(void) {
     assert(qtee_vfs_find_pfm_fallback("../store_0") == -1);
     assert(qtee_vfs_find_pfm_fallback("licenses/../../store_0") == -1);
 
-    /* FS listener read-only open hits fallback; write/create does NOT; missing records miss */
+    /* FS listener read-only open hits fallback; write/create does NOT; missing records miss + trace */
     uint8_t fs_buf[1024];
     memset(fs_buf, 0, sizeof(fs_buf));
-    qtee_wr_u32(fs_buf + 0, 514u); /* open */
+    qtee_wr_u32(fs_buf + 0, 514u);
     strcpy((char *)(fs_buf + 4), "store_0");
-    qtee_wr_u32(fs_buf + 0x104u, 0u); /* O_RDONLY */
+    qtee_wr_u32(fs_buf + 0x104u, 0u);
     qtee_listener_dispatch_fs(fs_buf, sizeof(fs_buf));
     assert((int32_t)qtee_rd_u32(fs_buf + 4) >= 1);
+    assert(strstr(qtee_cb_trace, "F514(store_0):1") != NULL);
 
     memset(fs_buf, 0, sizeof(fs_buf));
-    qtee_wr_u32(fs_buf + 0, 514u); /* open O_WRONLY must NOT resolve via fallback */
+    qtee_wr_u32(fs_buf + 0, 514u);
     strcpy((char *)(fs_buf + 4), "store_0");
     qtee_wr_u32(fs_buf + 0x104u, QTEE_LINUX_O_WRONLY);
     qtee_fs_miss_cnt = 0;
@@ -2568,17 +2626,18 @@ int main(void) {
     assert((int32_t)qtee_rd_u32(fs_buf + 4) == -1);
     assert(qtee_fs_miss_cnt == 1u && strstr(qtee_last_miss_fs, "store_0") != NULL);
 
-    /* GPFS listener gpFileRead (cmd=0) falls back read-only to store_0 and notes miss on unknown */
+    /* GPFS listener gpFileRead (cmd=0) falls back read-only to store_0 and records trace */
     uint8_t gp_buf[2048];
     memset(gp_buf, 0, sizeof(gp_buf));
-    qtee_wr_u32(gp_buf + 0, 0u); /* gpFileRead */
+    qtee_wr_u32(gp_buf + 0, 0u);
     strcpy((char *)(gp_buf + 4), "store_0");
-    qtee_wr_u32(gp_buf + 0x104u, 0u); /* offset */
-    qtee_wr_u32(gp_buf + 0x108u, 8u); /* count */
+    qtee_wr_u32(gp_buf + 0x104u, 0u);
+    qtee_wr_u32(gp_buf + 0x108u, 8u);
     qtee_listener_dispatch_gpfs(gp_buf, sizeof(gp_buf));
     assert((int32_t)qtee_rd_u32(gp_buf + 4) == 0);
     assert(qtee_rd_u32(gp_buf + 8) == 8u);
     assert(memcmp(gp_buf + 12, s0_data, 8u) == 0);
+    assert(strstr(qtee_cb_trace, "G0(store_0):8") != NULL);
 
     memset(gp_buf, 0, sizeof(gp_buf));
     qtee_wr_u32(gp_buf + 0, 0u);
@@ -2592,49 +2651,61 @@ int main(void) {
     /* 4. RPMB listener unconditionally refuses Auth Key Programming (0x0001) and allows 0x0003 */
     uint8_t rpmb_buf[2048];
     memset(rpmb_buf, 0, sizeof(rpmb_buf));
-    qtee_wr_u32(rpmb_buf + 0, 259u); /* RPMB_WRITE */
-    qtee_wr_u32(rpmb_buf + 4, 1u);   /* num_blks */
-    qtee_wr_u32(rpmb_buf + 12, 24u); /* req_off */
-    qtee_wr_u32(rpmb_buf + 20, 1u);  /* rel_wr */
+    qtee_wr_u32(rpmb_buf + 0, 259u);
+    qtee_wr_u32(rpmb_buf + 4, 1u);
+    qtee_wr_u32(rpmb_buf + 12, 24u);
+    qtee_wr_u32(rpmb_buf + 20, 1u);
     rpmb_buf[24u + 510u] = 0x00u;
-    rpmb_buf[24u + 511u] = 0x01u;    /* RPMB_REQ_AUTH_KEY_PROGRAM */
+    rpmb_buf[24u + 511u] = 0x01u;
     mock_rpmb_spo_calls = 0; mock_rpmb_spi_calls = 0;
     qtee_rpmb_wr_ops = 0;
     qtee_listener_dispatch_rpmb(rpmb_buf, sizeof(rpmb_buf));
     assert((int32_t)qtee_rd_u32(rpmb_buf + 4) == -1);
     assert(mock_rpmb_spo_calls == 0u && mock_rpmb_spi_calls == 0u);
     assert(qtee_rpmb_wr_ops == 1u);
+    assert(strstr(qtee_cb_trace, "R259:-99") != NULL);
 
-    /* Authenticated Data Write (0x0003) proceeds normally */
     memset(rpmb_buf, 0, sizeof(rpmb_buf));
     qtee_wr_u32(rpmb_buf + 0, 259u);
     qtee_wr_u32(rpmb_buf + 4, 1u);
     qtee_wr_u32(rpmb_buf + 12, 24u);
     qtee_wr_u32(rpmb_buf + 20, 1u);
     rpmb_buf[24u + 510u] = 0x00u;
-    rpmb_buf[24u + 511u] = 0x03u;    /* RPMB_REQ_AUTH_DATA_WRITE */
+    rpmb_buf[24u + 511u] = 0x03u;
     qtee_listener_dispatch_rpmb(rpmb_buf, sizeof(rpmb_buf));
     assert((int32_t)qtee_rd_u32(rpmb_buf + 4) == 0);
     assert(mock_rpmb_spo_calls == 2u && mock_rpmb_spi_calls == 1u);
     assert(qtee_rpmb_wr_ops == 2u);
 
-    /* 5. qteels trace recorder + formatter (first 4 + last + tight cap bounds) */
+    /* Flood qtee_trace_cb() with 30 long/dirty paths -> bounded to <=20 entries, zero OOB */
+    for (int k = 0; k < 30; k++) {
+        qtee_trace_cb('F', 514u + (uint32_t)k, k, "/a/b/c/super_long_name_with_'quotes'_and_(parens)_0123456789.bin");
+    }
+    assert(qtee_cb_trace_cnt <= 20u);
+    assert(qtee_cb_trace_len < sizeof(qtee_cb_trace));
+    assert(qtee_cb_trace[sizeof(qtee_cb_trace) - 1u] == '\0');
+    assert(strchr(qtee_cb_trace, '\'') == NULL);
+
+    /* 5. qteels trace recorder + formatter (first 4 + last + 8B req + 16B resp + tight cap bounds) */
     svc_qteels_reqs = 0;
     memset(svc_qteels_first, 0, sizeof(svc_qteels_first));
     memset(&svc_qteels_last_tr, 0, sizeof(svc_qteels_last_tr));
     for (uint32_t i = 0; i < 7u; i++) {
-        uint8_t rh[8] = { (uint8_t)(0x10u + i), 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, (uint8_t)(0xa0u + i) };
+        uint8_t qh[8] = { (uint8_t)(0x01u + i), 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, (uint8_t)(0x80u + i) };
+        uint8_t rh[16] = {
+            (uint8_t)(0x10u + i), 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, (uint8_t)(0xa0u + i),
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, (uint8_t)(0xf0u + i)
+        };
         svc_qteels_record_trace(i, (uint16_t)(100u + i), (uint8_t)(i & 1u), (uint16_t)(32u + i),
-            (size_t)(16u + i), 0, 0u, 0, rh);
+            (size_t)(16u + i), 0, 0u, 0, qh, rh);
         svc_qteels_reqs++;
     }
-    char tbuf[512];
+    char tbuf[640];
     annibale_qteels_format_trace(tbuf, sizeof(tbuf));
-    assert(strstr(tbuf, "#0(t100 s0 q32 r16 rc0 st0 se0 h=10223344556677a0)") != NULL);
-    assert(strstr(tbuf, "#3(t103 s1 q35 r19 rc0 st0 se0 h=13223344556677a3)") != NULL);
-    assert(strstr(tbuf, "L(t106 s0 q38 r22 rc0 st0 se0 h=16223344556677a6)") != NULL);
+    assert(strstr(tbuf, "#0(t100 s0 q32 r16 rc0 st0 se0 qh=0102030405060780 rh=10223344556677a08899aabbccddeef0)") != NULL);
+    assert(strstr(tbuf, "#3(t103 s1 q35 r19 rc0 st0 se0 qh=0402030405060783 rh=13223344556677a38899aabbccddeef3)") != NULL);
+    assert(strstr(tbuf, "L(t106 s0 q38 r22 rc0 st0 se0 qh=0702030405060786 rh=16223344556677a68899aabbccddeef6)") != NULL);
 
-    /* Tight cap sentinel checks: zero OOB writes for cap=0, 1, 16, 40 */
     char tiny[64];
     memset(tiny, 0xdd, sizeof(tiny));
     annibale_qteels_format_trace(tiny, 0u);
@@ -2646,11 +2717,27 @@ int main(void) {
     annibale_qteels_format_trace(tiny, 40u);
     assert(tiny[39] == '\0' && (uint8_t)tiny[40] == 0xddu);
 
-    printf("[PASS] bixi Stage 4.3 QTEE PFM suffix/FID1118 scan, RO fallback, RPMB key-prog guard & qteels trace bounds\n");
+    /* 6. annibale_tftp_get_diag(): counters, bounded miss ring (<=6) & tight cap safety */
+    tftp_stat_rrq = 12u; tftp_stat_wrq = 3u; tftp_stat_ok = 11u;
+    tftp_stat_miss = 4u; tftp_stat_err = 1u; tftp_stat_seeded = 2u;
+    tftp_miss_ring[0] = '\0'; tftp_miss_ring_len = 0; tftp_miss_ring_cnt = 0;
+    for (int k = 0; k < 10; k++) {
+        tftp_note_miss('R', "/readwrite/very_long_missing_mpss_file_name_0123456789.dat");
+    }
+    assert(tftp_miss_ring_cnt == 6u);
+    assert(tftp_miss_ring_len < sizeof(tftp_miss_ring));
+    char tfbuf[256];
+    annibale_tftp_get_diag(tfbuf, sizeof(tfbuf));
+    assert(strstr(tfbuf, "rrq=12 wrq=3 ok=11 miss=4 err=1 seed=2 [R:/readwrite/very_long_missing") != NULL);
+    memset(tiny, 0xee, sizeof(tiny));
+    annibale_tftp_get_diag(tiny, 24u);
+    assert(tiny[23] == '\0' && (uint8_t)tiny[24] == 0xeeu);
+
+    printf("[PASS] bixi Stage 4.4 QTEE CBOR 14-FID scan, cb_trace, RO fallback, RPMB guard, qteels qh/rh & TFTP diag\n");
     return 0;
 }
 '''
-    return header + "\n" + pfm_helpers + "\n" + qteels_trace_helpers + "\n" + main_c
+    return header + "\n" + pfm_helpers + "\n" + qteels_trace_helpers + "\n" + tftp_diag_helpers + "\n" + main_c
 
 
 def verify_stage4_3_overlay(k90: Path) -> None:
@@ -2692,10 +2779,61 @@ def verify_stage4_3_overlay(k90: Path) -> None:
     for needle in ("annibale-bb: qtee2 gpfs=", "annibale-bb: qtee_miss fs=", "annibale-bb: qteels_trace "):
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
-    inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.6.3-stage4-cellular-smarttx-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.3"
-
     print("[PASS] bixi Stage 4.3 overlay wiring (CPFM FID 1118 install + ssgtzd fallback + RPMB guard + qtee2/qteels blackbox)")
+
+
+def verify_stage4_4_overlay(k90: Path) -> None:
+    qtee_h = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee.h").read_text(encoding="utf-8")
+    assert "uint32_t fids_list[16];" in qtee_h and "char     cb_trace[256];" in qtee_h
+
+    qtee_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee.c").read_text(encoding="utf-8")
+    for needle in (
+        "qtee_cbor_read_item(",
+        "Copy output buffers even on non-zero obj_res",
+        "qtee_trace_cb('T', cmd, 0, NULL);",
+        "strlcpy(out->cb_trace, qtee_cb_trace, sizeof(out->cb_trace));",
+    ):
+        assert needle in qtee_c, f"Missing {needle} in annibale_qtee.c"
+
+    qtee_fs = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee_fs.inc").read_text(encoding="utf-8")
+    assert "qtee_trace_cb(" in qtee_fs and "strstr(" not in qtee_fs
+
+    qtee_persist = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee_persist.inc").read_text(encoding="utf-8")
+    assert "qtee_trace_cb('G'," in qtee_persist
+
+    tftp = (k90 / "xnu/files/bsd/dev/annibale/annibale_tftp.inc").read_text(encoding="utf-8")
+    assert "void annibale_tftp_get_diag(" in tftp and "tftp_note_miss(" in tftp
+
+    ssr = (k90 / "xnu/files/bsd/dev/annibale/annibale_modem_ssr.inc").read_text(encoding="utf-8")
+    assert "void annibale_modem_get_ssr_diag(" in ssr and "bixi_last_ssr_outcome" in ssr
+
+    qteels = (k90 / "xnu/files/bsd/dev/annibale/annibale_modem_qteels.inc").read_text(encoding="utf-8")
+    assert "uint8_t  req_head[8];" in qteels and "uint8_t  resp_head[16];" in qteels and "qh=%02x" in qteels
+
+    bb = (k90 / "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp").read_text(encoding="utf-8")
+    for needle in (
+        "uint32_t fids_list[16];",
+        "char     cb_trace[256];",
+        'extern "C" size_t\nannibale_bb_format_snapshot(',
+        "IOMallocData(",
+        "annibale-bb: qtee_cb ",
+        "annibale-bb: tftp ",
+    ):
+        assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
+    assert "kalloc_data(" not in bb, "IOKit C++ AnnibaleBaseband.cpp must use IOMallocData, not kalloc_data"
+
+    nvram = (k90 / "xnu/files/bsd/dev/annibale/annibale_nvram.inc").read_text(encoding="utf-8")
+    for needle in (
+        "=== BIXI LIVE CELLULAR/QTEE SNAPSHOT ===",
+        "annibale_bb_format_snapshot(",
+        "bixi_blackbox_fnv1a(",
+    ):
+        assert needle in nvram, f"Missing {needle} in annibale_nvram.inc"
+
+    inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "v0.6.4-stage4-cellular-livebox-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.4"
+
+    print("[PASS] bixi Stage 4.4 overlay wiring (CBOR FIDs, error bo[] copy, cb_trace, SSR/TFTP diag, 4KiB live blackbox tail)")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
@@ -2761,6 +2899,7 @@ def main() -> None:
         verify_wcn7860_overlay(k90)
         verify_stage4_2_overlay(k90)
         verify_stage4_3_overlay(k90)
+        verify_stage4_4_overlay(k90)
 
 
 if __name__ == "__main__":

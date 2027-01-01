@@ -2970,10 +2970,10 @@ def main():
         "bixi-ipa-power-not-submitted-reset",
     )
 
-    # 32. Stage 4.2/4.3: Append compact persistent radio/QTEE/PFM/qteels/IPA/MPSS-crash diagnostics to
-    #     annibale_bb_report() so every periodic snapshot exposes SIM1/SIM2 NAS reg/RAT, DMS,
-    #     ufs_native state, QTEE CPFM/RPMB/FS/GPFS/FIDs/Install counts, qteels trace, IPA bringup
-    #     stage/stop, and last SMEM 421 crash string even when userspace bluetoothd scans wrap the ring.
+    # 32. Stage 4.2/4.3/4.4: Append compact persistent radio/QTEE/PFM/qteels/TFTP/IPA/MPSS-crash/SSR
+    #     diagnostics to annibale_bb_report() AND export lock-free annibale_bb_format_snapshot() so
+    #     bixi_blackbox_thread appends a live 4 KiB footer directly onto darwin_nvram +24 MiB that
+    #     can never be scrolled out by bluetoothd/wifid/cameracaptured ring chatter.
     patch_file(
         os.path.join(k90, "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp"),
         [
@@ -2995,7 +2995,7 @@ def main():
                 '\tuint32_t fids_len;\n'
                 '\tuint32_t fids_cnt;\n'
                 '\tuint32_t fids_has1118;\n'
-                '\tuint32_t fids_first4[4];\n'
+                '\tuint32_t fids_list[16];\n'
                 '\tuint32_t inst_tot;\n'
                 '\tuint32_t inst_ok;\n'
                 '\tint32_t  inst_last_res;\n'
@@ -3009,6 +3009,7 @@ def main():
                 '\tchar     last_miss_fs[48];\n'
                 '\tchar     last_miss_gpfs[48];\n'
                 '\tchar     inst_err_hint[48];\n'
+                '\tchar     cb_trace[256];\n'
                 '};\n'
                 'void annibale_qtee_get_diag(int *ready, uint64_t *calls, uint64_t *ok, uint64_t *err,\n'
                 '    uint64_t *rpmb_ops, uint64_t *fs_ops, uint64_t *time_ops, int32_t *last_res);\n'
@@ -3016,7 +3017,11 @@ def main():
                 'void annibale_qteels_get_diag(uint32_t *reqs, uint32_t *ok, int *last_rc, uint32_t *last_st);\n'
                 'void annibale_qteels_format_trace(char *out, size_t cap);\n'
                 'void annibale_ipa_get_diag(int *stage, int *stop, int *dpm_open, int *qmi_ready);\n'
+                'void annibale_tftp_get_diag(char *out, size_t cap);\n'
                 'void annibale_modem_last_crash_str(char *out, size_t cap, uint32_t *seq_out);\n'
+                'void annibale_modem_get_ssr_diag(int *running, int *offline, uint32_t *crashes,\n'
+                '    uint32_t *restarts, char *outcome, size_t cap);\n'
+                'size_t annibale_bb_format_snapshot(char *dst, size_t cap);\n'
                 '}',
             ),
             (
@@ -3036,46 +3041,130 @@ def main():
                 '\t    annibale_ipa_data_ready() ? 1 : 0);\n'
                 '\tIOLockUnlock(bb_lock);\n'
                 '\t{\n'
-                '\t\tint q_rdy = 0, ql_rc = 0, ipa_st = 0, ipa_stop = 0, ipa_dpm = 0, ipa_qmi = 0;\n'
-                '\t\tint32_t q_last = 0;\n'
-                '\t\tuint64_t q_calls = 0, q_ok = 0, q_err = 0, q_rpmb = 0, q_fs = 0, q_time = 0;\n'
-                '\t\tuint32_t ql_req = 0, ql_ok = 0, ql_st = 0, cseq = 0;\n'
-                '\t\tstruct annibale_qtee_diag_ext qext = {};\n'
-                '\t\tchar crash_buf[160] = { 0 };\n'
-                '\t\tchar qtr_buf[320] = { 0 };\n'
-                '\t\tannibale_qtee_get_diag(&q_rdy, &q_calls, &q_ok, &q_err, &q_rpmb, &q_fs, &q_time, &q_last);\n'
-                '\t\tannibale_qtee_get_diag_ext(&qext);\n'
-                '\t\tannibale_qteels_get_diag(&ql_req, &ql_ok, &ql_rc, &ql_st);\n'
-                '\t\tannibale_qteels_format_trace(qtr_buf, sizeof(qtr_buf));\n'
-                '\t\tannibale_ipa_get_diag(&ipa_st, &ipa_stop, &ipa_dpm, &ipa_qmi);\n'
-                '\t\tannibale_modem_last_crash_str(crash_buf, sizeof(crash_buf), &cseq);\n'
-                '\t\tIOLog("annibale-bb: diag ufs_native=%d qtee(rdy=%d pfm=%llu/%llu/%llu res=%d rpmb=%llu fs=%llu time=%llu) "\n'
-                '\t\t    "qteels(req=%u ok=%u rc=%d st=%u) ipa(st=%d stop=%d dpm=%d qmi=%d)\\n",\n'
-                '\t\t    annibale_ufs_native_active() ? 1 : 0, q_rdy,\n'
-                '\t\t    (unsigned long long)q_calls, (unsigned long long)q_ok, (unsigned long long)q_err,\n'
-                '\t\t    (int)q_last, (unsigned long long)q_rpmb, (unsigned long long)q_fs, (unsigned long long)q_time,\n'
-                '\t\t    ql_req, ql_ok, ql_rc, ql_st, ipa_st, ipa_stop, ipa_dpm, ipa_qmi);\n'
-                '\t\tIOLog("annibale-bb: qtee2 gpfs=%llu rpmb_rw=%llu/%llu qwes=%d(ssg=%d/%d via=%u) "\n'
-                '\t\t    "fids(res=%d len=%u cnt=%u 1118=%u h=%u,%u,%u,%u) inst=%u/%u(res=%d err=\'%s\') "\n'
-                '\t\t    "store0=%u(%#x) unk_cb=%u(%#x) miss=%u/%u\\n",\n'
-                '\t\t    (unsigned long long)qext.gpfs_ops,\n'
-                '\t\t    (unsigned long long)qext.rpmb_rd_ops, (unsigned long long)qext.rpmb_wr_ops,\n'
-                '\t\t    (int)qext.qwes_res, (int)qext.ssg_env_res, (int)qext.ssg_qwes_res, qext.cpfm_via_ssg,\n'
-                '\t\t    (int)qext.fids_res, qext.fids_len, qext.fids_cnt, qext.fids_has1118,\n'
-                '\t\t    qext.fids_first4[0], qext.fids_first4[1], qext.fids_first4[2], qext.fids_first4[3],\n'
-                '\t\t    qext.inst_ok, qext.inst_tot, (int)qext.inst_last_res, qext.inst_err_hint,\n'
-                '\t\t    qext.store0_size, qext.store0_hdr, qext.unk_cb_cnt, qext.unk_cb_last,\n'
-                '\t\t    qext.fs_miss_cnt, qext.gpfs_miss_cnt);\n'
-                '\t\tif (qext.fs_miss_cnt != 0 || qext.gpfs_miss_cnt != 0) {\n'
-                '\t\t\tIOLog("annibale-bb: qtee_miss fs=\'%s\' gpfs=\'%s\'\\n", qext.last_miss_fs, qext.last_miss_gpfs);\n'
+                '\t\tchar *snap = static_cast<char *>(IOMallocData(2048u));\n'
+                '\t\tif (snap != NULL) {\n'
+                '\t\t\tbzero(snap, 2048u);\n'
+                '\t\t\tsize_t sn = annibale_bb_format_snapshot(snap, 2048u);\n'
+                '\t\t\tif (sn > 0) {\n'
+                '\t\t\t\tchar *line = snap;\n'
+                '\t\t\t\twhile (*line != \'\\0\') {\n'
+                '\t\t\t\t\tchar *nl = line;\n'
+                '\t\t\t\t\twhile (*nl != \'\\0\' && *nl != \'\\n\') nl++;\n'
+                '\t\t\t\t\tbool had_nl = (*nl == \'\\n\');\n'
+                '\t\t\t\t\t*nl = \'\\0\';\n'
+                '\t\t\t\t\tif (*line != \'\\0\') IOLog("%s\\n", line);\n'
+                '\t\t\t\t\tline = had_nl ? (nl + 1) : nl;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t\tIOFreeData(snap, 2048u);\n'
                 '\t\t}\n'
-                '\t\tif (qtr_buf[0] != \'\\0\') {\n'
-                '\t\t\tIOLog("annibale-bb: qteels_trace %s\\n", qtr_buf);\n'
-                '\t\t}\n'
-                '\t\tif (cseq != 0 || crash_buf[0] != \'\\0\') {\n'
-                '\t\t\tIOLog("annibale-bb: last_mpss_crash(#%u): %s\\n", cseq, crash_buf[0] ? crash_buf : "<empty>");\n'
-                '\t\t}\n'
-                '\t}',
+                '\t}\n'
+                '}\n'
+                '\n'
+                'static size_t\n'
+                'bixi_snap_append(size_t cap, size_t pos, int w)\n'
+                '{\n'
+                '\tif (w <= 0 || pos + 1u >= cap) {\n'
+                '\t\treturn pos;\n'
+                '\t}\n'
+                '\tif ((size_t)w >= cap - pos) {\n'
+                '\t\treturn cap - 1u;\n'
+                '\t}\n'
+                '\treturn pos + (size_t)w;\n'
+                '}\n'
+                '\n'
+                'extern "C" size_t\n'
+                'annibale_bb_format_snapshot(char *dst, size_t cap)\n'
+                '{\n'
+                '\tif (dst == NULL || cap < 64u) {\n'
+                '\t\treturn 0;\n'
+                '\t}\n'
+                '\tdst[0] = \'\\0\';\n'
+                '\tsize_t pos = 0;\n'
+                '\tint q_rdy = 0, ql_rc = 0, ipa_st = 0, ipa_stop = 0, ipa_dpm = 0, ipa_qmi = 0;\n'
+                '\tint m_run = 0, m_off = 0;\n'
+                '\tint32_t q_last = 0;\n'
+                '\tuint64_t q_calls = 0, q_ok = 0, q_err = 0, q_rpmb = 0, q_fs = 0, q_time = 0;\n'
+                '\tuint32_t ql_req = 0, ql_ok = 0, ql_st = 0, cseq = 0, m_cr = 0, m_rs = 0;\n'
+                '\tstruct annibale_qtee_diag_ext *qext = static_cast<struct annibale_qtee_diag_ext *>(IOMallocData(sizeof(*qext)));\n'
+                '\tchar *aux = static_cast<char *>(IOMallocData(1024u));\n'
+                '\tif (qext == NULL || aux == NULL) {\n'
+                '\t\tif (qext != NULL) IOFreeData(qext, sizeof(*qext));\n'
+                '\t\tif (aux != NULL) IOFreeData(aux, 1024u);\n'
+                '\t\treturn 0;\n'
+                '\t}\n'
+                '\tbzero(qext, sizeof(*qext));\n'
+                '\tbzero(aux, 1024u);\n'
+                '\tchar *crash_buf = aux + 0u;   /* 160 B */\n'
+                '\tchar *ssr_buf   = aux + 160u; /* 64 B */\n'
+                '\tchar *tftp_buf  = aux + 224u; /* 256 B */\n'
+                '\tchar *qtr_buf   = aux + 480u; /* 544 B */\n'
+                '\tannibale_qtee_get_diag(&q_rdy, &q_calls, &q_ok, &q_err, &q_rpmb, &q_fs, &q_time, &q_last);\n'
+                '\tannibale_qtee_get_diag_ext(qext);\n'
+                '\tannibale_qteels_get_diag(&ql_req, &ql_ok, &ql_rc, &ql_st);\n'
+                '\tannibale_qteels_format_trace(qtr_buf, 544u);\n'
+                '\tannibale_ipa_get_diag(&ipa_st, &ipa_stop, &ipa_dpm, &ipa_qmi);\n'
+                '\tannibale_tftp_get_diag(tftp_buf, 256u);\n'
+                '\tannibale_modem_last_crash_str(crash_buf, 160u, &cseq);\n'
+                '\tannibale_modem_get_ssr_diag(&m_run, &m_off, &m_cr, &m_rs, ssr_buf, 64u);\n'
+                '\t/* Lock-free atomic/scalar snapshot of baseband state (zero deadlock risk from blackbox thread). */\n'
+                '\tint nas0 = __atomic_load_n(&bb_serving[0].known, __ATOMIC_RELAXED) ? (int)__atomic_load_n(&bb_serving[0].reg, __ATOMIC_RELAXED) : -1;\n'
+                '\tunsigned rat0 = (unsigned)__atomic_load_n(&bb_serving[0].rat, __ATOMIC_RELAXED);\n'
+                '\tint nas1 = __atomic_load_n(&bb_serving[1].known, __ATOMIC_RELAXED) ? (int)__atomic_load_n(&bb_serving[1].reg, __ATOMIC_RELAXED) : -1;\n'
+                '\tunsigned rat1 = (unsigned)__atomic_load_n(&bb_serving[1].rat, __ATOMIC_RELAXED);\n'
+                '\tint dms_m = __atomic_load_n(&bb_dms_mode, __ATOMIC_RELAXED);\n'
+                '\tuint32_t dms_s = __atomic_load_n(&bb_dms_sets, __ATOMIC_RELAXED);\n'
+                '\tuint32_t stops = __atomic_load_n(&bb_mpss_stops, __ATOMIC_RELAXED);\n'
+                '\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t    "annibale-bb: live radio nas0=%d/%u nas1=%d/%u dms=%d(sets=%u) stops=%u ipa=%d ssr(run=%d off=%d cr=%u rs=%u \'%s\')\\n",\n'
+                '\t    nas0, rat0, nas1, rat1, dms_m, dms_s, stops, annibale_ipa_data_ready() ? 1 : 0,\n'
+                '\t    m_run, m_off, m_cr, m_rs, ssr_buf));\n'
+                '\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t    "annibale-bb: diag ufs_native=%d qtee(rdy=%d pfm=%llu/%llu/%llu res=%d rpmb=%llu fs=%llu time=%llu) "\n'
+                '\t    "qteels(req=%u ok=%u rc=%d st=%u) ipa(st=%d stop=%d dpm=%d qmi=%d)\\n",\n'
+                '\t    annibale_ufs_native_active() ? 1 : 0, q_rdy,\n'
+                '\t    (unsigned long long)q_calls, (unsigned long long)q_ok, (unsigned long long)q_err,\n'
+                '\t    (int)q_last, (unsigned long long)q_rpmb, (unsigned long long)q_fs, (unsigned long long)q_time,\n'
+                '\t    ql_req, ql_ok, ql_rc, ql_st, ipa_st, ipa_stop, ipa_dpm, ipa_qmi));\n'
+                '\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t    "annibale-bb: qtee2 gpfs=%llu rpmb_rw=%llu/%llu qwes=%d(ssg=%d/%d via=%u) "\n'
+                '\t    "fids(res=%d len=%u cnt=%u 1118=%u list=",\n'
+                '\t    (unsigned long long)qext->gpfs_ops,\n'
+                '\t    (unsigned long long)qext->rpmb_rd_ops, (unsigned long long)qext->rpmb_wr_ops,\n'
+                '\t    (int)qext->qwes_res, (int)qext->ssg_env_res, (int)qext->ssg_qwes_res, qext->cpfm_via_ssg,\n'
+                '\t    (int)qext->fids_res, qext->fids_len, qext->fids_cnt, qext->fids_has1118));\n'
+                '\tuint32_t fn = qext->fids_cnt < 16u ? qext->fids_cnt : 16u;\n'
+                '\tfor (uint32_t i = 0; i < fn; i++) {\n'
+                '\t\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos, "%s%u", i ? "," : "", qext->fids_list[i]));\n'
+                '\t}\n'
+                '\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t    ") inst=%u/%u(res=%d err=\'%s\') store0=%u(%#x) unk_cb=%u(%#x) miss=%u/%u\\n",\n'
+                '\t    qext->inst_ok, qext->inst_tot, (int)qext->inst_last_res, qext->inst_err_hint,\n'
+                '\t    qext->store0_size, qext->store0_hdr, qext->unk_cb_cnt, qext->unk_cb_last,\n'
+                '\t    qext->fs_miss_cnt, qext->gpfs_miss_cnt));\n'
+                '\tif (qext->cb_trace[0] != \'\\0\') {\n'
+                '\t\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t\t    "annibale-bb: qtee_cb %s\\n", qext->cb_trace));\n'
+                '\t}\n'
+                '\tif (qext->fs_miss_cnt != 0 || qext->gpfs_miss_cnt != 0) {\n'
+                '\t\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t\t    "annibale-bb: qtee_miss fs=\'%s\' gpfs=\'%s\'\\n", qext->last_miss_fs, qext->last_miss_gpfs));\n'
+                '\t}\n'
+                '\tif (qtr_buf[0] != \'\\0\') {\n'
+                '\t\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t\t    "annibale-bb: qteels_trace %s\\n", qtr_buf));\n'
+                '\t}\n'
+                '\tif (tftp_buf[0] != \'\\0\') {\n'
+                '\t\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t\t    "annibale-bb: tftp %s\\n", tftp_buf));\n'
+                '\t}\n'
+                '\tif (cseq != 0 || crash_buf[0] != \'\\0\') {\n'
+                '\t\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t\t    "annibale-bb: last_mpss_crash(#%u): %s\\n", cseq, crash_buf[0] ? crash_buf : "<empty>"));\n'
+                '\t}\n'
+                '\tIOFreeData(aux, 1024u);\n'
+                '\tIOFreeData(qext, sizeof(*qext));\n'
+                '\treturn pos;',
             ),
         ],
         "bixi-bb-report-radio-and-qtee-diag",
@@ -3105,11 +3194,12 @@ def main():
         "bixi-loader-prime-ufs-slot0-read",
     )
 
-    # 34. Stage 4.2/4.3: Seed /persist/rfs/msm/mpss read-only into QTEE VFS and expose it as a
+    # 34. Stage 4.2/4.3/4.4: Seed /persist/rfs/msm/mpss read-only into QTEE VFS and expose it as a
     #     read-only fallback seed for annibale_tftp.inc /readwrite/<rel> requests, add read-only
-    #     FS/GPFS PFM fallback + RPMB key-program guard + CPFM FID 1118 self-check/install from
-    #     seeded RAM VFS (/persist/data/pfm/licenses/*.pfm.inst) with ssgtzd CBOR credential
-    #     fallback, and export extended QTEE diagnostics for persistent blackbox reporting.
+    #     FS/GPFS PFM fallback + RPMB key-program guard + CPFM FID 1118 CBOR self-check/install
+    #     from seeded RAM VFS (/persist/data/pfm/licenses/*.pfm.inst) with ssgtzd CBOR credential
+    #     fallback, copy bo[] error strings even on non-zero obj_res, record bounded FS/GPFS/RPMB/
+    #     TIME callback trace, and export lock-free QTEE + TFTP diagnostics for the live blackbox.
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_qtee_fs.inc"),
         [
@@ -3132,6 +3222,9 @@ def main():
                 'static uint32_t qtee_gpfs_miss_cnt;\n'
                 'static char qtee_last_miss_fs[48];\n'
                 'static char qtee_last_miss_gpfs[48];\n'
+                'static char qtee_cb_trace[256];\n'
+                'static uint32_t qtee_cb_trace_len;\n'
+                'static uint32_t qtee_cb_trace_cnt;\n'
                 '\n'
                 'static void qtee_vfs_note_mutation(const char *norm_path, int node_idx, bool is_unlink);',
             ),
@@ -3200,6 +3293,51 @@ def main():
                 '\t\tqtee_fs_miss_cnt++;\n'
                 '\t}\n'
                 '\tsnprintf(dst, cap, "%u:%s", cmd, p != NULL ? p : "");\n'
+                '}\n'
+                '\n'
+                '/* Bounded compact trace of first 20 FS/GPFS/RPMB/TIME listener callbacks (basename only, no secrets). */\n'
+                'static void\n'
+                'qtee_trace_cb(char tag, uint32_t cmd, int32_t ret, const char *path)\n'
+                '{\n'
+                '\tif (qtee_cb_trace_cnt >= 20u || qtee_cb_trace_len + 8u >= sizeof(qtee_cb_trace)) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tchar base[17];\n'
+                '\tsize_t blen = 0;\n'
+                '\tif (path != NULL && path[0] != \'\\0\') {\n'
+                '\t\tconst char *p = path;\n'
+                '\t\tconst char *last = p;\n'
+                '\t\twhile (*p != \'\\0\') {\n'
+                '\t\t\tif (*p == \'/\' && p[1] != \'\\0\') {\n'
+                '\t\t\t\tlast = p + 1;\n'
+                '\t\t\t}\n'
+                '\t\t\tp++;\n'
+                '\t\t}\n'
+                '\t\twhile (*last != \'\\0\' && *last != \'/\' && blen + 1u < sizeof(base)) {\n'
+                '\t\t\tuint8_t ch = (uint8_t)*last++;\n'
+                '\t\t\tif (ch >= 0x21u && ch <= 0x7eu && ch != \'\\\'\' && ch != \'(\' && ch != \')\') {\n'
+                '\t\t\t\tbase[blen++] = (char)ch;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tbase[blen] = \'\\0\';\n'
+                '\tsize_t rem = sizeof(qtee_cb_trace) - (size_t)qtee_cb_trace_len;\n'
+                '\tint w;\n'
+                '\tif (blen > 0) {\n'
+                '\t\tw = snprintf(qtee_cb_trace + qtee_cb_trace_len, rem, "%s%c%u(%s):%d",\n'
+                '\t\t    qtee_cb_trace_len > 0 ? " " : "", tag, cmd, base, (int)ret);\n'
+                '\t} else {\n'
+                '\t\tw = snprintf(qtee_cb_trace + qtee_cb_trace_len, rem, "%s%c%u:%d",\n'
+                '\t\t    qtee_cb_trace_len > 0 ? " " : "", tag, cmd, (int)ret);\n'
+                '\t}\n'
+                '\tif (w > 0) {\n'
+                '\t\tif ((size_t)w >= rem) {\n'
+                '\t\t\tqtee_cb_trace_len = (uint32_t)(sizeof(qtee_cb_trace) - 1u);\n'
+                '\t\t} else {\n'
+                '\t\t\tqtee_cb_trace_len += (uint32_t)w;\n'
+                '\t\t}\n'
+                '\t\tqtee_cb_trace_cnt++;\n'
+                '\t}\n'
                 '}',
             ),
             (
@@ -3257,6 +3395,7 @@ def main():
                 '\t\t\tnidx = qtee_vfs_create_file(path, NULL, 0);\n'
                 '\t\t\tcreated = (nidx >= 0);\n'
                 '\t\t} else if (nidx >= 0 && (flags & QTEE_LINUX_O_CREAT) != 0 && (flags & QTEE_LINUX_O_EXCL) != 0) {\n'
+                '\t\t\tqtee_trace_cb(\'F\', cmd, -1, path);\n'
                 '\t\t\tqtee_fs_last_errno = EEXIST;\n'
                 '\t\t\tqtee_wr_u32(buf, cmd);\n'
                 '\t\t\tqtee_wr_i32(buf + 4, -1);\n'
@@ -3266,11 +3405,59 @@ def main():
                 '\t\t\tif (nidx < 0) {\n'
                 '\t\t\t\tqtee_note_miss(false, cmd, path);\n'
                 '\t\t\t}\n'
+                '\t\t\tqtee_trace_cb(\'F\', cmd, -1, path);\n'
                 '\t\t\tqtee_fs_last_errno = (nidx < 0) ? ENOENT : EISDIR;\n'
                 '\t\t\tqtee_wr_u32(buf, cmd);\n'
                 '\t\t\tqtee_wr_i32(buf + 4, -1);\n'
                 '\t\t\treturn;\n'
                 '\t\t}',
+            ),
+            (
+                '\t\tqtee_wr_u32(buf, cmd);\n'
+                '\t\tqtee_wr_i32(buf + 4, fd);\n'
+                '\t\treturn;',
+                '\t\tqtee_trace_cb(\'F\', cmd, fd, qtee_vfs_nodes[nidx].path);\n'
+                '\t\tqtee_wr_u32(buf, cmd);\n'
+                '\t\tqtee_wr_i32(buf + 4, fd);\n'
+                '\t\treturn;',
+            ),
+            (
+                '\t\tqtee_wr_u32(buf, 519u);\n'
+                '\t\tqtee_wr_i32(buf + QTEE_FS_MAX_IO + 4u, (int32_t)take);\n'
+                '\t\treturn;',
+                '\t\tqtee_trace_cb(\'F\', 519u, (int32_t)take, n->path);\n'
+                '\t\tqtee_wr_u32(buf, 519u);\n'
+                '\t\tqtee_wr_i32(buf + QTEE_FS_MAX_IO + 4u, (int32_t)take);\n'
+                '\t\treturn;',
+            ),
+            (
+                '\t\tqtee_vfs_note_mutation(n->path, (int)f->node_idx, false);\n'
+                '\t\tqtee_wr_u32(buf, 520u);\n'
+                '\t\tqtee_wr_i32(buf + 4, (int32_t)count);\n'
+                '\t\treturn;',
+                '\t\tqtee_vfs_note_mutation(n->path, (int)f->node_idx, false);\n'
+                '\t\tqtee_trace_cb(\'F\', 520u, (int32_t)count, n->path);\n'
+                '\t\tqtee_wr_u32(buf, 520u);\n'
+                '\t\tqtee_wr_i32(buf + 4, (int32_t)count);\n'
+                '\t\treturn;',
+            ),
+            (
+                '\t\tqtee_wr_u32(buf, 521u);\n'
+                '\t\tqtee_wr_i32(buf + 4, ret);\n'
+                '\t\treturn;',
+                '\t\tqtee_trace_cb(\'F\', 521u, ret, NULL);\n'
+                '\t\tqtee_wr_u32(buf, 521u);\n'
+                '\t\tqtee_wr_i32(buf + 4, ret);\n'
+                '\t\treturn;',
+            ),
+            (
+                '\t\tqtee_wr_u32(buf, 522u);\n'
+                '\t\tqtee_wr_i32(buf + 4, ret);\n'
+                '\t\treturn;',
+                '\t\tqtee_trace_cb(\'F\', 522u, ret, NULL);\n'
+                '\t\tqtee_wr_u32(buf, 522u);\n'
+                '\t\tqtee_wr_i32(buf + 4, ret);\n'
+                '\t\treturn;',
             ),
             (
                 '\t\tqtee_vfs_norm_path(raw, path, sizeof(path));\n'
@@ -3289,9 +3476,11 @@ def main():
                 '\t\t}\n'
                 '\t\tqtee_wr_u32(buf, 527u);\n'
                 '\t\tif (idx >= 0) {\n'
+                '\t\t\tqtee_trace_cb(\'F\', 527u, (int32_t)qtee_vfs_nodes[idx].size, qtee_vfs_nodes[idx].path);\n'
                 '\t\t\tqtee_fs_fill_stat(buf, &qtee_vfs_nodes[idx]);\n'
                 '\t\t} else {\n'
                 '\t\t\tqtee_note_miss(false, 527u, path);\n'
+                '\t\t\tqtee_trace_cb(\'F\', 527u, -1, path);\n'
                 '\t\t\tqtee_fs_last_errno = ENOENT;\n'
                 '\t\t\tqtee_wr_i32(buf + 100, -1);\n'
                 '\t\t}',
@@ -3307,7 +3496,39 @@ def main():
                 '\t\tqtee_wr_u32(buf, 537u);\n'
                 '\t\tif (idx < 0 || !qtee_vfs_nodes[idx].is_dir) {\n'
                 '\t\t\tqtee_note_miss(false, 537u, path);\n'
+                '\t\t\tqtee_trace_cb(\'F\', 537u, -3, path);\n'
                 '\t\t\tqtee_fs_last_errno = ENOENT;',
+            ),
+            (
+                '\t\t\t\tqtee_wr_u64(buf + 4, (uint64_t)(d + 1u));\n'
+                '\t\t\t\tqtee_wr_i32(buf + 12, 0);\n'
+                '\t\t\t\treturn;',
+                '\t\t\t\tqtee_trace_cb(\'F\', 537u, 0, path);\n'
+                '\t\t\t\tqtee_wr_u64(buf + 4, (uint64_t)(d + 1u));\n'
+                '\t\t\t\tqtee_wr_i32(buf + 12, 0);\n'
+                '\t\t\t\treturn;',
+            ),
+            (
+                '\t\t\tstrlcpy((char *)(buf + 23), child, 256u);\n'
+                '\t\t\tqtee_wr_i32(buf + 279, 0);\n'
+                '\t\t\treturn;',
+                '\t\t\tqtee_trace_cb(\'F\', 538u, 0, child);\n'
+                '\t\t\tstrlcpy((char *)(buf + 23), child, 256u);\n'
+                '\t\t\tqtee_wr_i32(buf + 279, 0);\n'
+                '\t\t\treturn;',
+            ),
+            (
+                '\t\tif (ver >= 2u) {\n'
+                '\t\t\tqtee_wr_u32(buf + 20, 9u); /* UFS */\n'
+                '\t\t\tbzero(buf + 24, 16u);\n'
+                '\t\t}\n'
+                '\t\treturn;',
+                '\t\tif (ver >= 2u) {\n'
+                '\t\t\tqtee_wr_u32(buf + 20, 9u); /* UFS */\n'
+                '\t\t\tbzero(buf + 24, 16u);\n'
+                '\t\t}\n'
+                '\t\tqtee_trace_cb(\'R\', 257u, st, NULL);\n'
+                '\t\treturn;',
             ),
             (
                 '\tcase 258u: { /* RPMB_READ */\n'
@@ -3315,6 +3536,19 @@ def main():
                 '\tcase 258u: { /* RPMB_READ */\n'
                 '\t\tqtee_rpmb_rd_ops++;\n'
                 '\t\tuint32_t num_blks = qtee_rd_u32(buf + 4);',
+            ),
+            (
+                '\t\tqtee_wr_u32(buf + 0, 258u);\n'
+                '\t\tqtee_wr_i32(buf + 4, e == 0 ? 0 : -1);\n'
+                '\t\tqtee_wr_u32(buf + 8, e == 0 ? total_bytes : 0);\n'
+                '\t\tqtee_wr_u32(buf + 12, 20u);\n'
+                '\t\treturn;',
+                '\t\tqtee_trace_cb(\'R\', 258u, e == 0 ? (int32_t)num_blks : -e, NULL);\n'
+                '\t\tqtee_wr_u32(buf + 0, 258u);\n'
+                '\t\tqtee_wr_i32(buf + 4, e == 0 ? 0 : -1);\n'
+                '\t\tqtee_wr_u32(buf + 8, e == 0 ? total_bytes : 0);\n'
+                '\t\tqtee_wr_u32(buf + 12, 20u);\n'
+                '\t\treturn;',
             ),
             (
                 '\tcase 259u: { /* RPMB_WRITE */\n'
@@ -3358,6 +3592,7 @@ def main():
                 '\t\t\tuint16_t wtype = ((uint16_t)wf[510] << 8) | wf[511];\n'
                 '\t\t\tif (wtype == 0x0001u) {\n'
                 '\t\t\t\tprintf("qtee: rpmb write refused key-program frame\\n");\n'
+                '\t\t\t\tqtee_trace_cb(\'R\', 259u, -99, NULL);\n'
                 '\t\t\t\tqtee_wr_u32(buf + 0, 259u);\n'
                 '\t\t\t\tqtee_wr_i32(buf + 4, -1);\n'
                 '\t\t\t\tqtee_wr_u32(buf + 8, 0);\n'
@@ -3366,6 +3601,19 @@ def main():
                 '\t\t\t}\n'
                 '\t\t}',
             ),
+            (
+                '\t\tqtee_wr_u32(buf + 0, 259u);\n'
+                '\t\tqtee_wr_i32(buf + 4, e == 0 ? 0 : -1);\n'
+                '\t\tqtee_wr_u32(buf + 8, e == 0 ? 512u : 0);\n'
+                '\t\tqtee_wr_u32(buf + 12, 20u);\n'
+                '\t\treturn;',
+                '\t\tqtee_trace_cb(\'R\', 259u, e == 0 ? (int32_t)num_blks : -e, NULL);\n'
+                '\t\tqtee_wr_u32(buf + 0, 259u);\n'
+                '\t\tqtee_wr_i32(buf + 4, e == 0 ? 0 : -1);\n'
+                '\t\tqtee_wr_u32(buf + 8, e == 0 ? 512u : 0);\n'
+                '\t\tqtee_wr_u32(buf + 12, 20u);\n'
+                '\t\treturn;',
+            ),
         ],
         "bixi-qtee-seed-persist-rfs-mpss",
     )
@@ -3373,6 +3621,19 @@ def main():
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_qtee_persist.inc"),
         [
+            (
+                '\tcase 12u: /* gpFileCheckVersion -> version=2, err=0 */\n'
+                '\t\tqtee_wr_u32(buf + 0, 12u);\n'
+                '\t\tqtee_wr_u32(buf + 4, 2u);\n'
+                '\t\tqtee_wr_i32(buf + 8, 0);\n'
+                '\t\treturn;',
+                '\tcase 12u: /* gpFileCheckVersion -> version=2, err=0 */\n'
+                '\t\tqtee_trace_cb(\'G\', 12u, 0, NULL);\n'
+                '\t\tqtee_wr_u32(buf + 0, 12u);\n'
+                '\t\tqtee_wr_u32(buf + 4, 2u);\n'
+                '\t\tqtee_wr_i32(buf + 8, 0);\n'
+                '\t\treturn;',
+            ),
             (
                 '\t\tint nidx = qtee_vfs_find(path1);\n'
                 '\t\tif (nidx < 0 || qtee_vfs_nodes[nidx].is_dir) {\n'
@@ -3387,11 +3648,36 @@ def main():
                 '\t\t}\n'
                 '\t\tif (nidx < 0 || qtee_vfs_nodes[nidx].is_dir) {\n'
                 '\t\t\tqtee_note_miss(true, cmd, raw1);\n'
+                '\t\t\tqtee_trace_cb(\'G\', cmd, -2, raw1);\n'
                 '\t\t\tqtee_wr_u32(buf + 0, cmd);\n'
                 '\t\t\tqtee_wr_i32(buf + 4, QTEE_GPFS_LINUX_ENOENT);\n'
                 '\t\t\tqtee_wr_u32(buf + 8, 0);\n'
                 '\t\t\treturn;\n'
                 '\t\t}',
+            ),
+            (
+                '\t\tqtee_wr_u32(buf + 0, cmd);\n'
+                '\t\tqtee_wr_i32(buf + 4, 0);\n'
+                '\t\tqtee_wr_u32(buf + 8, (uint32_t)take);\n'
+                '\t\treturn;',
+                '\t\tqtee_trace_cb(\'G\', cmd, (int32_t)take, raw1);\n'
+                '\t\tqtee_wr_u32(buf + 0, cmd);\n'
+                '\t\tqtee_wr_i32(buf + 4, 0);\n'
+                '\t\tqtee_wr_u32(buf + 8, (uint32_t)take);\n'
+                '\t\treturn;',
+            ),
+            (
+                '\t\tqtee_vfs_note_mutation(n->path, nidx, false);\n'
+                '\t\tqtee_wr_u32(buf + 0, cmd);\n'
+                '\t\tqtee_wr_i32(buf + 4, 0);\n'
+                '\t\tqtee_wr_u32(buf + 8, count);\n'
+                '\t\treturn;',
+                '\t\tqtee_vfs_note_mutation(n->path, nidx, false);\n'
+                '\t\tqtee_trace_cb(\'G\', cmd, (int32_t)count, raw1);\n'
+                '\t\tqtee_wr_u32(buf + 0, cmd);\n'
+                '\t\tqtee_wr_i32(buf + 4, 0);\n'
+                '\t\tqtee_wr_u32(buf + 8, count);\n'
+                '\t\treturn;',
             ),
         ],
         "bixi-qtee-gpfs-pfm-ro-fallback",
@@ -3424,7 +3710,7 @@ def main():
                 '\tuint32_t fids_len;\n'
                 '\tuint32_t fids_cnt;\n'
                 '\tuint32_t fids_has1118;\n'
-                '\tuint32_t fids_first4[4];\n'
+                '\tuint32_t fids_list[16];\n'
                 '\tuint32_t inst_tot;\n'
                 '\tuint32_t inst_ok;\n'
                 '\tint32_t  inst_last_res;\n'
@@ -3438,6 +3724,7 @@ def main():
                 '\tchar     last_miss_fs[48];\n'
                 '\tchar     last_miss_gpfs[48];\n'
                 '\tchar     inst_err_hint[48];\n'
+                '\tchar     cb_trace[256];\n'
                 '};\n'
                 '\n'
                 'void annibale_qtee_get_diag_ext(struct annibale_qtee_diag_ext *out);',
@@ -3507,12 +3794,72 @@ def main():
                 '};',
             ),
             (
+                '\tqtee_time_ops++;\n'
+                '\tclock_get_calendar_nanotime(&sec, &nsec);',
+                '\tqtee_time_ops++;\n'
+                '\tqtee_trace_cb(\'T\', cmd, 0, NULL);\n'
+                '\tclock_get_calendar_nanotime(&sec, &nsec);',
+            ),
+            (
                 '\tprintf("qtee: inbound cb unknown srvr=%u objid=%u op=%u\\n", srvr, objid, op);\n'
                 '\tcb->result = QTEE_OBJ_ERR_BADOBJ;',
                 '\tqtee_diag_ext.unk_cb_cnt++;\n'
                 '\tqtee_diag_ext.unk_cb_last = ((uint32_t)srvr << 16) | (uint32_t)objid;\n'
                 '\tprintf("qtee: inbound cb unknown srvr=%u objid=%u op=%u\\n", srvr, objid, op);\n'
                 '\tcb->result = QTEE_OBJ_ERR_BADOBJ;',
+            ),
+            (
+                '\tif (obj_res != QTEE_OBJ_OK) {\n'
+                '\t\tprintf("qtee: invoke obj=%u op=%u counts=%#x -> resp_type=%llu res=%d r3=%#llx cbs=%u\\n",\n'
+                '\t\t    obj, op, hdr->counts, (unsigned long long)resp_type, obj_res, (unsigned long long)r3, cb_iter);\n'
+                '\t\treturn 0;\n'
+                '\t}\n'
+                '\n'
+                '\tfor (uint32_t i = 0; i < n_bo; i++) {\n'
+                '\t\tuint32_t ai = n_bi + i;\n'
+                '\t\tuint32_t roff = args[ai].b.offset;\n'
+                '\t\tuint32_t rlen = args[ai].b.size;\n'
+                '\t\tif (roff > qtee_in_shm.size || rlen > qtee_in_shm.size - roff) {\n'
+                '\t\t\treturn EPROTO;\n'
+                '\t\t}\n'
+                '\t\tbo[i].raw_len = (size_t)rlen;\n'
+                '\t\tsize_t copy_len = MIN((size_t)rlen, bo[i].size);\n'
+                '\t\tif (copy_len > 0 && bo[i].ptr != NULL) {\n'
+                '\t\t\tmemcpy(bo[i].ptr, qtee_in_shm.va + roff, copy_len);\n'
+                '\t\t}\n'
+                '\t\tbo[i].out_len = copy_len;\n'
+                '\t}\n'
+                '\tfor (uint32_t i = 0; i < n_oo; i++) {\n'
+                '\t\tuint32_t ai = n_bi + n_bo + n_oi + i;\n'
+                '\t\too[i] = (uint32_t)args[ai].handle;\n'
+                '\t}',
+                '\t/* Copy output buffers even on non-zero obj_res (e.g. IPFM op=0 err_str in bo[1]). */\n'
+                '\tfor (uint32_t i = 0; i < n_bo; i++) {\n'
+                '\t\tuint32_t ai = n_bi + i;\n'
+                '\t\tuint32_t roff = args[ai].b.offset;\n'
+                '\t\tuint32_t rlen = args[ai].b.size;\n'
+                '\t\tif (roff > qtee_in_shm.size || rlen > qtee_in_shm.size - roff) {\n'
+                '\t\t\tif (obj_res != QTEE_OBJ_OK) {\n'
+                '\t\t\t\tcontinue;\n'
+                '\t\t\t}\n'
+                '\t\t\treturn EPROTO;\n'
+                '\t\t}\n'
+                '\t\tbo[i].raw_len = (size_t)rlen;\n'
+                '\t\tsize_t copy_len = MIN((size_t)rlen, bo[i].size);\n'
+                '\t\tif (copy_len > 0 && bo[i].ptr != NULL) {\n'
+                '\t\t\tmemcpy(bo[i].ptr, qtee_in_shm.va + roff, copy_len);\n'
+                '\t\t}\n'
+                '\t\tbo[i].out_len = copy_len;\n'
+                '\t}\n'
+                '\tif (obj_res != QTEE_OBJ_OK) {\n'
+                '\t\tprintf("qtee: invoke obj=%u op=%u counts=%#x -> resp_type=%llu res=%d r3=%#llx cbs=%u\\n",\n'
+                '\t\t    obj, op, hdr->counts, (unsigned long long)resp_type, obj_res, (unsigned long long)r3, cb_iter);\n'
+                '\t\treturn 0;\n'
+                '\t}\n'
+                '\tfor (uint32_t i = 0; i < n_oo; i++) {\n'
+                '\t\tuint32_t ai = n_bi + n_bo + n_oi + i;\n'
+                '\t\too[i] = (uint32_t)args[ai].handle;\n'
+                '\t}',
             ),
             (
                 'static int\n'
@@ -3581,19 +3928,108 @@ def main():
                 '\t    strcmp(path + len - slen, suffix) == 0;\n'
                 '}\n'
                 '\n'
+                'static bool\n'
+                'qtee_cbor_read_item(const uint8_t *buf, size_t len, size_t *pos, uint8_t *major_out, uint64_t *val_out)\n'
+                '{\n'
+                '\tif (*pos >= len) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tuint8_t b = buf[(*pos)++];\n'
+                '\tuint8_t major = (uint8_t)(b >> 5);\n'
+                '\tuint8_t ai = (uint8_t)(b & 0x1fu);\n'
+                '\tuint64_t val = 0;\n'
+                '\tif (ai < 24u) {\n'
+                '\t\tval = ai;\n'
+                '\t} else if (ai == 24u) {\n'
+                '\t\tif (*pos + 1u > len) return false;\n'
+                '\t\tval = buf[(*pos)++];\n'
+                '\t} else if (ai == 25u) {\n'
+                '\t\tif (*pos + 2u > len) return false;\n'
+                '\t\tval = ((uint64_t)buf[*pos] << 8) | (uint64_t)buf[*pos + 1u];\n'
+                '\t\t*pos += 2u;\n'
+                '\t} else if (ai == 26u) {\n'
+                '\t\tif (*pos + 4u > len) return false;\n'
+                '\t\tval = ((uint64_t)buf[*pos] << 24) | ((uint64_t)buf[*pos + 1u] << 16) |\n'
+                '\t\t    ((uint64_t)buf[*pos + 2u] << 8) | (uint64_t)buf[*pos + 3u];\n'
+                '\t\t*pos += 4u;\n'
+                '\t} else if (ai == 27u) {\n'
+                '\t\tif (*pos + 8u > len) return false;\n'
+                '\t\tfor (unsigned k = 0; k < 8u; k++) {\n'
+                '\t\t\tval = (val << 8) | (uint64_t)buf[*pos + k];\n'
+                '\t\t}\n'
+                '\t\t*pos += 8u;\n'
+                '\t} else {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\t*major_out = major;\n'
+                '\t*val_out = val;\n'
+                '\treturn true;\n'
+                '}\n'
+                '\n'
+                '/* Parse CPFM IPFM op=5 CBOR {"FIDs": [u16/u32, ...]} response; fallback to LE u32 scan if non-CBOR. */\n'
                 'static void\n'
                 'qtee_pfm_fids_scan(const uint8_t *buf, size_t len, uint32_t *cnt_out,\n'
-                '    bool *has1118_out, uint32_t first4[4])\n'
+                '    bool *has1118_out, uint32_t list16[16])\n'
                 '{\n'
-                '\tuint32_t cnt = 0, words = 0;\n'
+                '\tuint32_t cnt = 0;\n'
                 '\tbool has1118 = false;\n'
-                '\tfor (uint32_t i = 0; i < 4u; i++) {\n'
-                '\t\tfirst4[i] = 0;\n'
+                '\tfor (uint32_t i = 0; i < 16u; i++) {\n'
+                '\t\tlist16[i] = 0;\n'
                 '\t}\n'
+                '\tif (buf == NULL || len == 0) {\n'
+                '\t\tif (cnt_out != NULL) *cnt_out = 0;\n'
+                '\t\tif (has1118_out != NULL) *has1118_out = false;\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tstatic const uint8_t key_fids[5] = { 0x64u, \'F\', \'I\', \'D\', \'s\' };\n'
+                '\tfor (size_t off = 0; off + sizeof(key_fids) < len; off++) {\n'
+                '\t\tif (memcmp(buf + off, key_fids, sizeof(key_fids)) != 0) {\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tsize_t p = off + sizeof(key_fids);\n'
+                '\t\tif (buf[p] == 0x9fu) {\n'
+                '\t\t\t/* Indefinite-length CBOR array terminated by 0xff break byte. */\n'
+                '\t\t\tp++;\n'
+                '\t\t\twhile (p < len && buf[p] != 0xffu) {\n'
+                '\t\t\t\tuint8_t maj = 0;\n'
+                '\t\t\t\tuint64_t v = 0;\n'
+                '\t\t\t\tif (!qtee_cbor_read_item(buf, len, &p, &maj, &v) || maj != 0u) {\n'
+                '\t\t\t\t\tbreak;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t\tuint32_t fid = (v <= 0xffffffffULL) ? (uint32_t)v : 0u;\n'
+                '\t\t\t\tif (cnt < 16u) list16[cnt] = fid;\n'
+                '\t\t\t\tcnt++;\n'
+                '\t\t\t\tif (fid == QTEE_FID_SMART_TRANSMIT) has1118 = true;\n'
+                '\t\t\t}\n'
+                '\t\t\tif (cnt_out != NULL) *cnt_out = cnt;\n'
+                '\t\t\tif (has1118_out != NULL) *has1118_out = has1118;\n'
+                '\t\t\treturn;\n'
+                '\t\t}\n'
+                '\t\tuint8_t amaj = 0;\n'
+                '\t\tuint64_t alen = 0;\n'
+                '\t\tif (!qtee_cbor_read_item(buf, len, &p, &amaj, &alen) || amaj != 4u) {\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tfor (uint64_t i = 0; i < alen && p < len; i++) {\n'
+                '\t\t\tuint8_t maj = 0;\n'
+                '\t\t\tuint64_t v = 0;\n'
+                '\t\t\tif (!qtee_cbor_read_item(buf, len, &p, &maj, &v) || maj != 0u) {\n'
+                '\t\t\t\tbreak;\n'
+                '\t\t\t}\n'
+                '\t\t\tuint32_t fid = (v <= 0xffffffffULL) ? (uint32_t)v : 0u;\n'
+                '\t\t\tif (cnt < 16u) list16[cnt] = fid;\n'
+                '\t\t\tcnt++;\n'
+                '\t\t\tif (fid == QTEE_FID_SMART_TRANSMIT) has1118 = true;\n'
+                '\t\t}\n'
+                '\t\tif (cnt_out != NULL) *cnt_out = cnt;\n'
+                '\t\tif (has1118_out != NULL) *has1118_out = has1118;\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tuint32_t words = 0;\n'
                 '\tfor (size_t off = 0; off + 4u <= len; off += 4u, words++) {\n'
                 '\t\tuint32_t w = qtee_rd_u32(buf + off);\n'
-                '\t\tif (words < 4u) {\n'
-                '\t\t\tfirst4[words] = w;\n'
+                '\t\tif (words < 16u) {\n'
+                '\t\t\tlist16[words] = w;\n'
                 '\t\t}\n'
                 '\t\tif (w != 0u) {\n'
                 '\t\t\tcnt++;\n'
@@ -3617,21 +4053,22 @@ def main():
                 '\tint32_t res = -1;\n'
                 '\tint e = qtee_invoke(cpfm_obj, QTEE_CPFM_OP_GET_FIDS,\n'
                 '\t    NULL, 0, &bo, 1, NULL, 0, NULL, 0, &res);\n'
-                '\tuint32_t cnt = 0, first4[4] = { 0, 0, 0, 0 };\n'
+                '\tuint32_t cnt = 0, list16[16] = { 0 };\n'
                 '\tbool has1118 = false;\n'
                 '\tif (e == 0 && res == QTEE_OBJ_OK && bo.out_len > 0) {\n'
-                '\t\tqtee_pfm_fids_scan(fbuf, bo.out_len, &cnt, &has1118, first4);\n'
+                '\t\tqtee_pfm_fids_scan(fbuf, bo.out_len, &cnt, &has1118, list16);\n'
                 '\t}\n'
                 '\tqtee_diag_ext.fids_res = (e != 0) ? -e : res;\n'
                 '\tqtee_diag_ext.fids_len = (uint32_t)bo.out_len;\n'
                 '\tqtee_diag_ext.fids_cnt = cnt;\n'
                 '\tqtee_diag_ext.fids_has1118 = has1118 ? 1u : 0u;\n'
-                '\tfor (uint32_t i = 0; i < 4u; i++) {\n'
-                '\t\tqtee_diag_ext.fids_first4[i] = first4[i];\n'
+                '\tfor (uint32_t i = 0; i < 16u; i++) {\n'
+                '\t\tqtee_diag_ext.fids_list[i] = list16[i];\n'
                 '\t}\n'
-                '\tprintf("qtee: IPFM op=5 obj=%u e=%d res=%d len=%zu cnt=%u has1118=%u h=%u,%u,%u,%u\\n",\n'
+                '\tprintf("qtee: IPFM op=5 obj=%u e=%d res=%d len=%zu cnt=%u has1118=%u fids=%u,%u,%u,%u,%u,%u,%u,%u\\n",\n'
                 '\t    cpfm_obj, e, (int)res, bo.out_len, cnt, has1118 ? 1u : 0u,\n'
-                '\t    first4[0], first4[1], first4[2], first4[3]);\n'
+                '\t    list16[0], list16[1], list16[2], list16[3],\n'
+                '\t    list16[4], list16[5], list16[6], list16[7]);\n'
                 '\tkfree_data(fbuf, 512u);\n'
                 '\treturn e == 0 && res == QTEE_OBJ_OK && has1118;\n'
                 '}\n'
@@ -3919,6 +4356,7 @@ def main():
                 '\tout->gpfs_miss_cnt = qtee_gpfs_miss_cnt;\n'
                 '\tstrlcpy(out->last_miss_fs, qtee_last_miss_fs, sizeof(out->last_miss_fs));\n'
                 '\tstrlcpy(out->last_miss_gpfs, qtee_last_miss_gpfs, sizeof(out->last_miss_gpfs));\n'
+                '\tstrlcpy(out->cb_trace, qtee_cb_trace, sizeof(out->cb_trace));\n'
                 '}\n'
                 '\n'
                 '#include "annibale_qtee_compat.inc"',
@@ -3941,6 +4379,52 @@ def main():
                 'extern bool annibale_qtee_persist_file_copy(const char *vfs_path, uint8_t **data_out, uint32_t *size_out);\n'
                 '#endif\n'
                 '\n'
+                'static uint32_t tftp_stat_rrq, tftp_stat_wrq, tftp_stat_ok, tftp_stat_miss, tftp_stat_err, tftp_stat_seeded;\n'
+                'static char tftp_miss_ring[192];\n'
+                'static uint32_t tftp_miss_ring_len;\n'
+                'static uint32_t tftp_miss_ring_cnt;\n'
+                '\n'
+                'static void\n'
+                'tftp_note_miss(char tag, const char *name)\n'
+                '{\n'
+                '\tif (tftp_miss_ring_cnt >= 6u || tftp_miss_ring_len + 6u >= sizeof(tftp_miss_ring) || name == NULL) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tsize_t rem = sizeof(tftp_miss_ring) - (size_t)tftp_miss_ring_len;\n'
+                '\tint w = snprintf(tftp_miss_ring + tftp_miss_ring_len, rem, "%s%c:%.28s",\n'
+                '\t    tftp_miss_ring_len > 0 ? " " : "", tag, name);\n'
+                '\tif (w > 0) {\n'
+                '\t\tif ((size_t)w >= rem) {\n'
+                '\t\t\ttftp_miss_ring_len = (uint32_t)(sizeof(tftp_miss_ring) - 1u);\n'
+                '\t\t} else {\n'
+                '\t\t\ttftp_miss_ring_len += (uint32_t)w;\n'
+                '\t\t}\n'
+                '\t\ttftp_miss_ring_cnt++;\n'
+                '\t}\n'
+                '}\n'
+                '\n'
+                'void annibale_tftp_get_diag(char *out, size_t cap);\n'
+                'void\n'
+                'annibale_tftp_get_diag(char *out, size_t cap)\n'
+                '{\n'
+                '\tif (out == NULL || cap == 0) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tuint32_t rrq = __atomic_load_n(&tftp_stat_rrq, __ATOMIC_RELAXED);\n'
+                '\tuint32_t wrq = __atomic_load_n(&tftp_stat_wrq, __ATOMIC_RELAXED);\n'
+                '\tuint32_t ok = __atomic_load_n(&tftp_stat_ok, __ATOMIC_RELAXED);\n'
+                '\tuint32_t miss = __atomic_load_n(&tftp_stat_miss, __ATOMIC_RELAXED);\n'
+                '\tuint32_t err = __atomic_load_n(&tftp_stat_err, __ATOMIC_RELAXED);\n'
+                '\tuint32_t seeded = __atomic_load_n(&tftp_stat_seeded, __ATOMIC_RELAXED);\n'
+                '\tif (tftp_miss_ring[0] != \'\\0\') {\n'
+                '\t\tsnprintf(out, cap, "rrq=%u wrq=%u ok=%u miss=%u err=%u seed=%u [%s]",\n'
+                '\t\t    rrq, wrq, ok, miss, err, seeded, tftp_miss_ring);\n'
+                '\t} else {\n'
+                '\t\tsnprintf(out, cap, "rrq=%u wrq=%u ok=%u miss=%u err=%u seed=%u",\n'
+                '\t\t    rrq, wrq, ok, miss, err, seeded);\n'
+                '\t}\n'
+                '}\n'
+                '\n'
                 'static struct tftp_file *\n'
                 'tftp_file_named(const char *name, bool create)',
             ),
@@ -3951,6 +4435,11 @@ def main():
                 '\t\tfile = tftp_file_named(name, opcode == TFTP_WRQ);\n'
                 '\t}\n'
                 '\tif (file == NULL && readonly) {',
+                '\tif (opcode == TFTP_WRQ) {\n'
+                '\t\t__atomic_add_fetch(&tftp_stat_wrq, 1u, __ATOMIC_RELAXED);\n'
+                '\t} else {\n'
+                '\t\t__atomic_add_fetch(&tftp_stat_rrq, 1u, __ATOMIC_RELAXED);\n'
+                '\t}\n'
                 '\twritable = tftp_is_writable_path(name);\n'
                 '\treadonly = opcode == TFTP_RRQ && tftp_is_readonly_path(name);\n'
                 '\tif (writable) {\n'
@@ -3971,6 +4460,7 @@ def main():
                 '\t\t\t\t\tseeded->borrowed = (psz == 0);\n'
                 '\t\t\t\t\tseeded->node = node;\n'
                 '\t\t\t\t\tfile = seeded;\n'
+                '\t\t\t\t\t__atomic_add_fetch(&tftp_stat_seeded, 1u, __ATOMIC_RELAXED);\n'
                 '\t\t\t\t\tprintf("annibale-tftp: seeded %s from %s (%u B)\\n", name, ppath, psz);\n'
                 '\t\t\t\t} else if (pbuf != NULL && psz > 0) {\n'
                 '\t\t\t\t\tkfree_data(pbuf, psz);\n'
@@ -3981,12 +4471,56 @@ def main():
                 '\t}\n'
                 '\tif (file == NULL && readonly) {',
             ),
+            (
+                '\tif (file == NULL) {\n'
+                '\t\ttftp_send_error(node, port, 1, "file not found");\n'
+                '\t\treturn;\n'
+                '\t}',
+                '\tif (file == NULL) {\n'
+                '\t\t__atomic_add_fetch(&tftp_stat_miss, 1u, __ATOMIC_RELAXED);\n'
+                '\t\ttftp_note_miss(opcode == TFTP_WRQ ? \'W\' : \'R\', name);\n'
+                '\t\ttftp_send_error(node, port, 1, "file not found");\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\t__atomic_add_fetch(&tftp_stat_ok, 1u, __ATOMIC_RELAXED);',
+            ),
+            (
+                '\t\t\tif (!tftp_file_room(s->file, s->file->size + n)) {\n'
+                '\t\t\t\ttftp_send_error(from_node, from_port, 3, "no room");\n'
+                '\t\t\t\ts->active = false;\n'
+                '\t\t\t\treturn;\n'
+                '\t\t\t}',
+                '\t\t\tif (!tftp_file_room(s->file, s->file->size + n)) {\n'
+                '\t\t\t\t__atomic_add_fetch(&tftp_stat_err, 1u, __ATOMIC_RELAXED);\n'
+                '\t\t\t\ttftp_note_miss(\'O\', s->file->name);\n'
+                '\t\t\t\ttftp_send_error(from_node, from_port, 3, "no room");\n'
+                '\t\t\t\ts->active = false;\n'
+                '\t\t\t\treturn;\n'
+                '\t\t\t}',
+            ),
+            (
+                '\t} else if (opcode == TFTP_ERROR) {\n'
+                '\t\tif (tftp_logged++ < 400u) {\n'
+                '\t\t\tprintf("annibale-tftp: %s: client ended with error %u\\n", s->file->name, block);\n'
+                '\t\t}\n'
+                '\t\ts->active = false;\n'
+                '\t}',
+                '\t} else if (opcode == TFTP_ERROR) {\n'
+                '\t\t__atomic_add_fetch(&tftp_stat_err, 1u, __ATOMIC_RELAXED);\n'
+                '\t\ttftp_note_miss(\'E\', s->file->name);\n'
+                '\t\tif (tftp_logged++ < 400u) {\n'
+                '\t\t\tprintf("annibale-tftp: %s: client ended with error %u\\n", s->file->name, block);\n'
+                '\t\t}\n'
+                '\t\ts->active = false;\n'
+                '\t}',
+            ),
         ],
         "bixi-tftp-persist-mpss-seed",
     )
 
-    # 35. Stage 4.2/4.3: Export persistent MPSS crash reason (SMEM 421), qteels counters + per-call
-    #     trace (first 4 + last call with 8B response header), and IPA bringup stage/stop/dpm/qmi.
+    # 35. Stage 4.2/4.3/4.4: Export persistent MPSS crash reason (SMEM 421), SSR live state/outcome,
+    #     qteels counters + per-call trace (first 4 + last call with 8B req + 16B resp header), and
+    #     IPA bringup stage/stop/dpm/qmi.
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_modem_boot.inc"),
         [
@@ -4054,6 +4588,57 @@ def main():
     )
 
     patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_modem_ssr.inc"),
+        [
+            (
+                'static uint32_t mpss_crash_count, mpss_restart_count;\n'
+                'static uint32_t mpss_ssr_force_mode;',
+                'static uint32_t mpss_crash_count, mpss_restart_count;\n'
+                'static uint32_t mpss_ssr_force_mode;\n'
+                'static char bixi_last_ssr_outcome[64];\n'
+                '\n'
+                'void annibale_modem_get_ssr_diag(int *running, int *offline, uint32_t *crashes,\n'
+                '    uint32_t *restarts, char *outcome, size_t cap);\n'
+                'void\n'
+                'annibale_modem_get_ssr_diag(int *running, int *offline, uint32_t *crashes,\n'
+                '    uint32_t *restarts, char *outcome, size_t cap)\n'
+                '{\n'
+                '\tif (running != NULL) *running = mpss_running ? 1 : 0;\n'
+                '\tif (offline != NULL) *offline = mpss_offline ? 1 : 0;\n'
+                '\tif (crashes != NULL) *crashes = mpss_crash_count;\n'
+                '\tif (restarts != NULL) *restarts = mpss_restart_count;\n'
+                '\tif (outcome != NULL && cap > 0) {\n'
+                '\t\tstrlcpy(outcome, bixi_last_ssr_outcome, cap);\n'
+                '\t}\n'
+                '}',
+            ),
+            (
+                '\tmpss_offline = !restart;\n'
+                '\tprintf("annibale-modem: MPSS crash #%u handled: GLINK rx=%u tx=%u, PAS_SHUTDOWN modem=(%lld,%#llx) tries=%u "\n'
+                '\t    "dtb=(%lld,%#llx), load_state off=%d, proxy votes dropped=%d, SMEM lock owner=%#x; %s (restart %u of %u)\\n",\n'
+                '\t    mpss_crash_count, glink_rx, glink_tx, fw_rc, fw_res1, fw_tries, dtb_rc, dtb_res1, load_state_off ? 1 : 0,\n'
+                '\t    votes_dropped ? 1 : 0, lock_owner, outcome, mpss_restart_count, MPSS_SSR_MAX_RESTARTS);\n'
+                '\tif (restart && !modem_start()) {\n'
+                '\t\tmpss_offline = true;\n'
+                '\t\tprintf("annibale-modem: MPSS restart %u did not start the image; left off\\n", mpss_restart_count);\n'
+                '\t}',
+                '\tmpss_offline = !restart;\n'
+                '\tstrlcpy(bixi_last_ssr_outcome, outcome, sizeof(bixi_last_ssr_outcome));\n'
+                '\tprintf("annibale-modem: MPSS crash #%u handled: GLINK rx=%u tx=%u, PAS_SHUTDOWN modem=(%lld,%#llx) tries=%u "\n'
+                '\t    "dtb=(%lld,%#llx), load_state off=%d, proxy votes dropped=%d, SMEM lock owner=%#x; %s (restart %u of %u)\\n",\n'
+                '\t    mpss_crash_count, glink_rx, glink_tx, fw_rc, fw_res1, fw_tries, dtb_rc, dtb_res1, load_state_off ? 1 : 0,\n'
+                '\t    votes_dropped ? 1 : 0, lock_owner, outcome, mpss_restart_count, MPSS_SSR_MAX_RESTARTS);\n'
+                '\tif (restart && !modem_start()) {\n'
+                '\t\tmpss_offline = true;\n'
+                '\t\tstrlcpy(bixi_last_ssr_outcome, "left off: restart start failed", sizeof(bixi_last_ssr_outcome));\n'
+                '\t\tprintf("annibale-modem: MPSS restart %u did not start the image; left off\\n", mpss_restart_count);\n'
+                '\t}',
+            ),
+        ],
+        "bixi-modem-ssr-diag-export",
+    )
+
+    patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_modem_qteels.inc"),
         [
             (
@@ -4071,7 +4656,8 @@ def main():
                 '\tint32_t  rc;\n'
                 '\tuint32_t st;\n'
                 '\tint32_t  send_err;\n'
-                '\tuint8_t  resp_head[8];\n'
+                '\tuint8_t  req_head[8];\n'
+                '\tuint8_t  resp_head[16];\n'
                 '};\n'
                 '\n'
                 'static struct svc_qteels_trace svc_qteels_first[4];\n'
@@ -4089,7 +4675,7 @@ def main():
                 '\n'
                 'static void\n'
                 'svc_qteels_record_trace(uint32_t seq_idx, uint16_t txn, uint8_t sec, uint16_t req_len,\n'
-                '    size_t resp_len, int rc, uint32_t st, int send_err, const uint8_t *resp_buf)\n'
+                '    size_t resp_len, int rc, uint32_t st, int send_err, const uint8_t *req_buf, const uint8_t *resp_buf)\n'
                 '{\n'
                 '\tstruct svc_qteels_trace tr;\n'
                 '\tbzero(&tr, sizeof(tr));\n'
@@ -4101,9 +4687,13 @@ def main():
                 '\ttr.rc = (int32_t)rc;\n'
                 '\ttr.st = st;\n'
                 '\ttr.send_err = (int32_t)send_err;\n'
+                '\tif (req_buf != NULL && req_len > 0) {\n'
+                '\t\tsize_t qh = req_len < 8u ? req_len : 8u;\n'
+                '\t\tmemcpy(tr.req_head, req_buf, qh);\n'
+                '\t}\n'
                 '\tif (resp_buf != NULL && resp_len > 0) {\n'
-                '\t\tsize_t h = resp_len < 8u ? resp_len : 8u;\n'
-                '\t\tmemcpy(tr.resp_head, resp_buf, h);\n'
+                '\t\tsize_t rh = resp_len < 16u ? resp_len : 16u;\n'
+                '\t\tmemcpy(tr.resp_head, resp_buf, rh);\n'
                 '\t}\n'
                 '\tif (seq_idx < 4u) {\n'
                 '\t\tsvc_qteels_first[seq_idx] = tr;\n'
@@ -4118,12 +4708,17 @@ def main():
                 '\t\treturn pos;\n'
                 '\t}\n'
                 '\tint w = snprintf(out + pos, cap - pos,\n'
-                '\t    "%s%s(t%u s%u q%u r%u rc%d st%u se%d h=%02x%02x%02x%02x%02x%02x%02x%02x)",\n'
+                '\t    "%s%s(t%u s%u q%u r%u rc%d st%u se%d qh=%02x%02x%02x%02x%02x%02x%02x%02x "\n'
+                '\t    "rh=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x)",\n'
                 '\t    pos > 0 ? " " : "", pfx, (unsigned)tr->txn, (unsigned)tr->sec,\n'
                 '\t    (unsigned)tr->req_len, (unsigned)tr->resp_len, (int)tr->rc,\n'
                 '\t    (unsigned)tr->st, (int)tr->send_err,\n'
+                '\t    tr->req_head[0], tr->req_head[1], tr->req_head[2], tr->req_head[3],\n'
+                '\t    tr->req_head[4], tr->req_head[5], tr->req_head[6], tr->req_head[7],\n'
                 '\t    tr->resp_head[0], tr->resp_head[1], tr->resp_head[2], tr->resp_head[3],\n'
-                '\t    tr->resp_head[4], tr->resp_head[5], tr->resp_head[6], tr->resp_head[7]);\n'
+                '\t    tr->resp_head[4], tr->resp_head[5], tr->resp_head[6], tr->resp_head[7],\n'
+                '\t    tr->resp_head[8], tr->resp_head[9], tr->resp_head[10], tr->resp_head[11],\n'
+                '\t    tr->resp_head[12], tr->resp_head[13], tr->resp_head[14], tr->resp_head[15]);\n'
                 '\tif (w <= 0) {\n'
                 '\t\treturn pos;\n'
                 '\t}\n'
@@ -4165,7 +4760,7 @@ def main():
                 '\t\tint send_err = svc_qteels_send_ind(item.from_node, item.from_port, ind_status,\n'
                 '\t\t    item.transaction_id, item.is_secure, resp_buf, resp_len);\n'
                 '\t\tsvc_qteels_record_trace(seq_idx, item.transaction_id, item.is_secure, item.req_len,\n'
-                '\t\t    resp_len, rc, ind_status, send_err, resp_buf);\n'
+                '\t\t    resp_len, rc, ind_status, send_err, item.req_data, resp_buf);\n'
                 '\t\tprintf("annibale-modem: qteels txn=%u sec=%u req=%uB -> rc=%d status=%u resp=%zuB send_err=%d\\n",',
             ),
         ],
@@ -4201,10 +4796,11 @@ def main():
         "bixi-ipa-diag-export",
     )
 
-    # 36. Stage 4.2: Keep darwin_nvram +24 MiB BIXILOG1 live blackbox updating while ufs_native=1
+    # 36. Stage 4.2/4.4: Keep darwin_nvram +24 MiB BIXILOG1 live blackbox updating while ufs_native=1
     #     owns the UFS host controller (when Core 0 watch pauses its UEFI BlockIo flushes to avoid
     #     register contention). Strictly bounded to darwin_nvram [+24 MiB, +26 MiB) through XNU's
-    #     existing hardware-whitelisted ufs_write() path, plus export annibale_ufs_native_active().
+    #     existing hardware-whitelisted ufs_write() path, plus append a dedicated 4 KiB live
+    #     cellular/QTEE/SSR/TFTP snapshot footer immune to ring chatter, and export ufs_native_active.
     patch_file(
         os.path.join(k90, "xnu/files/osfmk/arm64/loader_return.c"),
         [
@@ -4313,19 +4909,38 @@ def main():
                 '\n'
                 '#define BIXI_BLACKBOX_AT    (24ULL << 20)\n'
                 '#define BIXI_BLACKBOX_CAP   (2ULL << 20)\n'
+                '#define BIXI_BLACKBOX_TAIL_CAP 4096ULL\n'
                 '\n'
                 'extern uint32_t loader_log_snapshot(char *dst, uint32_t cap, uint32_t *seq_inout);\n'
+                'extern size_t annibale_bb_format_snapshot(char *dst, size_t cap);\n'
                 'static bool bixi_blackbox_started;\n'
+                '\n'
+                'static uint32_t\n'
+                'bixi_blackbox_fnv1a(const void *data, size_t len)\n'
+                '{\n'
+                '\tconst uint8_t *p = (const uint8_t *)data;\n'
+                '\tuint32_t h = 2166136261u;\n'
+                '\tfor (size_t i = 0; i < len; i++) {\n'
+                '\t\th ^= p[i];\n'
+                '\t\th *= 16777619u;\n'
+                '\t}\n'
+                '\treturn h;\n'
+                '}\n'
                 '\n'
                 'static void\n'
                 'bixi_blackbox_thread(__unused void *arg, __unused wait_result_t wr)\n'
                 '{\n'
+                '\tstatic const char footer_hdr[] = "\\n\\n=== BIXI LIVE CELLULAR/QTEE SNAPSHOT ===\\n";\n'
                 '\tuint8_t *buf = kalloc_data(BIXI_BLACKBOX_CAP, Z_WAITOK);\n'
-                '\tuint32_t last_seq = 0;\n'
+                '\tchar *tail = kalloc_data((vm_size_t)BIXI_BLACKBOX_TAIL_CAP, Z_WAITOK);\n'
+                '\tuint32_t last_seq = 0, last_log_len = 0, last_tail_hash = 0;\n'
                 '\tunsigned ticks = 0;\n'
-                '\tif (buf == NULL) {\n'
+                '\tif (buf == NULL || tail == NULL) {\n'
+                '\t\tif (buf != NULL) kfree_data(buf, BIXI_BLACKBOX_CAP);\n'
+                '\t\tif (tail != NULL) kfree_data(tail, (vm_size_t)BIXI_BLACKBOX_TAIL_CAP);\n'
                 '\t\treturn;\n'
                 '\t}\n'
+                '\tuint32_t log_cap = (uint32_t)(BIXI_BLACKBOX_CAP - 16ULL - BIXI_BLACKBOX_TAIL_CAP);\n'
                 '\tfor (;;) {\n'
                 '\t\tIOSleep(ticks < 20u ? 1500u : 3000u);\n'
                 '\t\tticks++;\n'
@@ -4336,11 +4951,33 @@ def main():
                 '\t\tif (ufs_part_bytes(part) < BIXI_BLACKBOX_AT + BIXI_BLACKBOX_CAP) {\n'
                 '\t\t\tbreak;\n'
                 '\t\t}\n'
-                '\t\tuint32_t n = loader_log_snapshot((char *)buf + 16, (uint32_t)(BIXI_BLACKBOX_CAP - 16ULL), &last_seq);\n'
-                '\t\tif (n == 0) {\n'
+                '\t\tuint32_t n = loader_log_snapshot((char *)buf + 16, log_cap, &last_seq);\n'
+                '\t\tif (n > 0) {\n'
+                '\t\t\tlast_log_len = n;\n'
+                '\t\t}\n'
+                '\t\tbzero(tail, (size_t)BIXI_BLACKBOX_TAIL_CAP);\n'
+                '\t\tsize_t tlen = annibale_bb_format_snapshot(tail, (size_t)BIXI_BLACKBOX_TAIL_CAP - sizeof(footer_hdr));\n'
+                '\t\tuint32_t thash = tlen > 0 ? bixi_blackbox_fnv1a(tail, tlen) : 0u;\n'
+                '\t\tif (n == 0 && (tlen == 0 || thash == last_tail_hash)) {\n'
                 '\t\t\tcontinue;\n'
                 '\t\t}\n'
-                '\t\tuint64_t out_len = (uint64_t)n;\n'
+                '\t\tif (last_log_len == 0 && tlen == 0) {\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tuint64_t out_len = (uint64_t)last_log_len;\n'
+                '\t\tif (tlen > 0) {\n'
+                '\t\t\tsize_t hdr_n = sizeof(footer_hdr) - 1u;\n'
+                '\t\t\tif (16ULL + out_len + hdr_n <= BIXI_BLACKBOX_CAP) {\n'
+                '\t\t\t\tmemcpy(buf + 16ULL + out_len, footer_hdr, hdr_n);\n'
+                '\t\t\t\tout_len += hdr_n;\n'
+                '\t\t\t}\n'
+                '\t\t\tsize_t avail = (size_t)(BIXI_BLACKBOX_CAP - 16ULL - out_len);\n'
+                '\t\t\tsize_t take = tlen < avail ? tlen : avail;\n'
+                '\t\t\tif (take > 0) {\n'
+                '\t\t\t\tmemcpy(buf + 16ULL + out_len, tail, take);\n'
+                '\t\t\t\tout_len += take;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
                 '\t\tuint64_t aligned = (16ULL + out_len + 4095ULL) & ~4095ULL;\n'
                 '\t\tif (aligned > BIXI_BLACKBOX_CAP) {\n'
                 '\t\t\taligned = BIXI_BLACKBOX_CAP;\n'
@@ -4352,9 +4989,11 @@ def main():
                 '\t\t\tbzero(buf + 16ULL + out_len, (size_t)(aligned - 16ULL - out_len));\n'
                 '\t\t}\n'
                 '\t\tif (ufs_write(part, BIXI_BLACKBOX_AT, buf, aligned) == 0) {\n'
+                '\t\t\tlast_tail_hash = thash;\n'
                 '\t\t\t(void)annibale_nvram_flush();\n'
                 '\t\t}\n'
                 '\t}\n'
+                '\tkfree_data(tail, (vm_size_t)BIXI_BLACKBOX_TAIL_CAP);\n'
                 '\tkfree_data(buf, BIXI_BLACKBOX_CAP);\n'
                 '}\n'
                 '\n'
@@ -4369,7 +5008,7 @@ def main():
                 '\tif (kernel_thread_start(bixi_blackbox_thread, NULL, &th) == KERN_SUCCESS) {\n'
                 '\t\tbixi_blackbox_started = true;\n'
                 '\t\tthread_deallocate(th);\n'
-                '\t\tprintf("ufs: bixi native blackbox snapshot enabled at darwin_nvram +24MiB\\n");\n'
+                '\t\tprintf("ufs: bixi native blackbox snapshot enabled at darwin_nvram +24MiB (with 4KiB live tail)\\n");\n'
                 '\t}\n'
                 '}',
             ),
@@ -4410,7 +5049,7 @@ def main():
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage4.3"
+        env["LOADER_VERSION"] = "bixi-stage4.4"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")
