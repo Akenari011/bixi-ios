@@ -2415,6 +2415,289 @@ def verify_stage4_2_overlay(k90: Path) -> None:
     print("[PASS] bixi Stage 4.2 overlay wiring (UFS slot0 prime, persist TFTP seed, native blackbox, BB/QTEE diag)")
 
 
+def build_qtee_smarttx_test_source(k90: Path) -> str:
+    qtee_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee.c").read_text(encoding="utf-8")
+    p_start = qtee_c.index("static bool\nqtee_pfm_has_inst_suffix(")
+    p_end = qtee_c.index("static bool\nqtee_pfm_query_fids_locked(", p_start)
+    pfm_helpers = qtee_c[p_start:p_end]
+
+    qteels_inc = (k90 / "xnu/files/bsd/dev/annibale/annibale_modem_qteels.inc").read_text(encoding="utf-8")
+    t_start = qteels_inc.index("static uint32_t svc_qteels_reqs, svc_qteels_ok, svc_qteels_last_st;")
+    t_end = qteels_inc.index("static int\nsvc_qteels_send_ind(", t_start)
+    qteels_trace_helpers = qteels_inc[t_start:t_end]
+
+    header = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#define Z_WAITOK 0
+#define Z_ZERO   1
+#define ANNIBALE_FP_HOST_TEST 1
+#define QTEE_FID_SMART_TRANSMIT 1118u
+
+static void *kalloc_data(size_t sz, int flags) {
+    return (flags & Z_ZERO) ? calloc(1, sz ? sz : 1) : malloc(sz ? sz : 1);
+}
+static void kfree_data(void *p, size_t sz) { (void)sz; free(p); }
+static uint32_t crc32(uint32_t crc, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xedb88320u & (-(crc & 1u)));
+    }
+    return ~crc;
+}
+static int annibale_ufs_part_read(const char *part, uint64_t off, void *buf, uint64_t len) {
+    (void)part; (void)off; (void)buf; (void)len;
+    return ENXIO;
+}
+#ifndef __APPLE__
+static const char *strnstr(const char *hay, const char *ndl, size_t len) {
+    size_t nlen = strlen(ndl);
+    if (nlen == 0) return hay;
+    for (size_t i = 0; i < len && hay[i] != '\0'; i++) {
+        if (i + nlen <= len && strncmp(hay + i, ndl, nlen) == 0) return hay + i;
+    }
+    return NULL;
+}
+#endif
+
+static uint32_t mock_rpmb_spo_calls = 0, mock_rpmb_spi_calls = 0;
+static int ufshc_rpmb_get_info(uint32_t *size_mult, uint32_t *rel_wr) {
+    *size_mult = 128u;
+    *rel_wr = 64u;
+    return 0;
+}
+static int ufshc_rpmb_spo(const void *buf, uint32_t len) {
+    (void)buf; (void)len;
+    mock_rpmb_spo_calls++;
+    return 0;
+}
+static int ufshc_rpmb_spi(void *buf, uint32_t len) {
+    memset(buf, 0x5a, len);
+    mock_rpmb_spi_calls++;
+    return 0;
+}
+
+#include "annibale_qtee_fs.inc"
+#include "annibale_qtee_persist.inc"
+'''
+    main_c = r'''
+int main(void) {
+    (void)qtee_time_ops;
+    /* 1. qtee_pfm_has_inst_suffix(): strictly match /persist/data/pfm/licenses/<id>.pfm.inst */
+    assert(qtee_pfm_has_inst_suffix("/persist/data/pfm/licenses/1118.pfm.inst"));
+    assert(qtee_pfm_has_inst_suffix("/persist/data/pfm/licenses/646281c2.pfm.inst"));
+    assert(!qtee_pfm_has_inst_suffix(NULL));
+    assert(!qtee_pfm_has_inst_suffix(""));
+    assert(!qtee_pfm_has_inst_suffix("/persist/data/pfm/licenses/.pfm.inst"));
+    assert(!qtee_pfm_has_inst_suffix("/persist/data/pfm/licenses/store_0"));
+    assert(!qtee_pfm_has_inst_suffix("/persist/data/pfm/licenses/foo.pfm.inst.err_16"));
+    assert(!qtee_pfm_has_inst_suffix("/persist/data/pfm/licenses/foo.pfm.inst.err_18"));
+    assert(!qtee_pfm_has_inst_suffix("/persist/data/pfm/storage.txt"));
+    assert(!qtee_pfm_has_inst_suffix("/data/pfm/licenses/1118.pfm.inst"));
+
+    /* 2. qtee_pfm_fids_scan(): empty, unaligned tail, with & without FID 1118 */
+    uint32_t cnt = 99u, f4[4] = { 1, 2, 3, 4 };
+    bool has1118 = true;
+    qtee_pfm_fids_scan((const uint8_t *)"", 0u, &cnt, &has1118, f4);
+    assert(cnt == 0u && !has1118 && f4[0] == 0u && f4[3] == 0u);
+
+    uint8_t fid_buf[27]; /* 6 u32 words + 3 trailing bytes */
+    memset(fid_buf, 0, sizeof(fid_buf));
+    qtee_wr_u32(fid_buf + 0, 100u);
+    qtee_wr_u32(fid_buf + 4, 0u);
+    qtee_wr_u32(fid_buf + 8, 200u);
+    qtee_wr_u32(fid_buf + 12, 300u);
+    qtee_wr_u32(fid_buf + 16, 400u);
+    qtee_wr_u32(fid_buf + 20, 1118u);
+    fid_buf[24] = 0x5eu; fid_buf[25] = 0x04u; fid_buf[26] = 0x00u; /* truncated tail ignored */
+    qtee_pfm_fids_scan(fid_buf, sizeof(fid_buf), &cnt, &has1118, f4);
+    assert(cnt == 5u && has1118);
+    assert(f4[0] == 100u && f4[1] == 0u && f4[2] == 200u && f4[3] == 300u);
+
+    qtee_wr_u32(fid_buf + 20, 1119u);
+    qtee_pfm_fids_scan(fid_buf, sizeof(fid_buf), &cnt, &has1118, f4);
+    assert(cnt == 5u && !has1118);
+
+    /* 3. qtee_vfs_find_pfm_fallback(): read-only relative resolution & traversal rejection */
+    static const uint8_t s0_data[8] = { 'S', 'T', 'R', '0', 1, 2, 3, 4 };
+    static const uint8_t st_data[6] = { 'o', 'k', '\n', 0, 0, 0 };
+    static const uint8_t fp_data[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
+    assert(qtee_vfs_create_file("/persist/data/pfm/licenses/store_0", s0_data, sizeof(s0_data)) >= 0);
+    assert(qtee_vfs_create_file("/persist/data/pfm/storage.txt", st_data, sizeof(st_data)) >= 0);
+    assert(qtee_vfs_create_file("/persist/top.bin", fp_data, sizeof(fp_data)) >= 0);
+
+    int i_s0 = qtee_vfs_find_pfm_fallback("store_0");
+    assert(i_s0 >= 0 && strcmp(qtee_vfs_nodes[i_s0].path, "/persist/data/pfm/licenses/store_0") == 0);
+    int i_st = qtee_vfs_find_pfm_fallback("storage.txt");
+    assert(i_st >= 0 && strcmp(qtee_vfs_nodes[i_st].path, "/persist/data/pfm/storage.txt") == 0);
+    int i_top = qtee_vfs_find_pfm_fallback("top.bin");
+    assert(i_top >= 0 && strcmp(qtee_vfs_nodes[i_top].path, "/persist/top.bin") == 0);
+    assert(qtee_vfs_find_pfm_fallback(NULL) == -1);
+    assert(qtee_vfs_find_pfm_fallback("") == -1);
+    assert(qtee_vfs_find_pfm_fallback("/persist/data/pfm/licenses/store_0") == -1);
+    assert(qtee_vfs_find_pfm_fallback("../store_0") == -1);
+    assert(qtee_vfs_find_pfm_fallback("licenses/../../store_0") == -1);
+
+    /* FS listener read-only open hits fallback; write/create does NOT; missing records miss */
+    uint8_t fs_buf[1024];
+    memset(fs_buf, 0, sizeof(fs_buf));
+    qtee_wr_u32(fs_buf + 0, 514u); /* open */
+    strcpy((char *)(fs_buf + 4), "store_0");
+    qtee_wr_u32(fs_buf + 0x104u, 0u); /* O_RDONLY */
+    qtee_listener_dispatch_fs(fs_buf, sizeof(fs_buf));
+    assert((int32_t)qtee_rd_u32(fs_buf + 4) >= 1);
+
+    memset(fs_buf, 0, sizeof(fs_buf));
+    qtee_wr_u32(fs_buf + 0, 514u); /* open O_WRONLY must NOT resolve via fallback */
+    strcpy((char *)(fs_buf + 4), "store_0");
+    qtee_wr_u32(fs_buf + 0x104u, QTEE_LINUX_O_WRONLY);
+    qtee_fs_miss_cnt = 0;
+    qtee_listener_dispatch_fs(fs_buf, sizeof(fs_buf));
+    assert((int32_t)qtee_rd_u32(fs_buf + 4) == -1);
+    assert(qtee_fs_miss_cnt == 1u && strstr(qtee_last_miss_fs, "store_0") != NULL);
+
+    /* GPFS listener gpFileRead (cmd=0) falls back read-only to store_0 and notes miss on unknown */
+    uint8_t gp_buf[2048];
+    memset(gp_buf, 0, sizeof(gp_buf));
+    qtee_wr_u32(gp_buf + 0, 0u); /* gpFileRead */
+    strcpy((char *)(gp_buf + 4), "store_0");
+    qtee_wr_u32(gp_buf + 0x104u, 0u); /* offset */
+    qtee_wr_u32(gp_buf + 0x108u, 8u); /* count */
+    qtee_listener_dispatch_gpfs(gp_buf, sizeof(gp_buf));
+    assert((int32_t)qtee_rd_u32(gp_buf + 4) == 0);
+    assert(qtee_rd_u32(gp_buf + 8) == 8u);
+    assert(memcmp(gp_buf + 12, s0_data, 8u) == 0);
+
+    memset(gp_buf, 0, sizeof(gp_buf));
+    qtee_wr_u32(gp_buf + 0, 0u);
+    strcpy((char *)(gp_buf + 4), "missing_pfm_blob");
+    qtee_wr_u32(gp_buf + 0x108u, 8u);
+    qtee_gpfs_miss_cnt = 0;
+    qtee_listener_dispatch_gpfs(gp_buf, sizeof(gp_buf));
+    assert((int32_t)qtee_rd_u32(gp_buf + 4) == QTEE_GPFS_LINUX_ENOENT);
+    assert(qtee_gpfs_miss_cnt == 1u && strstr(qtee_last_miss_gpfs, "missing_pfm_blob") != NULL);
+
+    /* 4. RPMB listener unconditionally refuses Auth Key Programming (0x0001) and allows 0x0003 */
+    uint8_t rpmb_buf[2048];
+    memset(rpmb_buf, 0, sizeof(rpmb_buf));
+    qtee_wr_u32(rpmb_buf + 0, 259u); /* RPMB_WRITE */
+    qtee_wr_u32(rpmb_buf + 4, 1u);   /* num_blks */
+    qtee_wr_u32(rpmb_buf + 12, 24u); /* req_off */
+    qtee_wr_u32(rpmb_buf + 20, 1u);  /* rel_wr */
+    rpmb_buf[24u + 510u] = 0x00u;
+    rpmb_buf[24u + 511u] = 0x01u;    /* RPMB_REQ_AUTH_KEY_PROGRAM */
+    mock_rpmb_spo_calls = 0; mock_rpmb_spi_calls = 0;
+    qtee_rpmb_wr_ops = 0;
+    qtee_listener_dispatch_rpmb(rpmb_buf, sizeof(rpmb_buf));
+    assert((int32_t)qtee_rd_u32(rpmb_buf + 4) == -1);
+    assert(mock_rpmb_spo_calls == 0u && mock_rpmb_spi_calls == 0u);
+    assert(qtee_rpmb_wr_ops == 1u);
+
+    /* Authenticated Data Write (0x0003) proceeds normally */
+    memset(rpmb_buf, 0, sizeof(rpmb_buf));
+    qtee_wr_u32(rpmb_buf + 0, 259u);
+    qtee_wr_u32(rpmb_buf + 4, 1u);
+    qtee_wr_u32(rpmb_buf + 12, 24u);
+    qtee_wr_u32(rpmb_buf + 20, 1u);
+    rpmb_buf[24u + 510u] = 0x00u;
+    rpmb_buf[24u + 511u] = 0x03u;    /* RPMB_REQ_AUTH_DATA_WRITE */
+    qtee_listener_dispatch_rpmb(rpmb_buf, sizeof(rpmb_buf));
+    assert((int32_t)qtee_rd_u32(rpmb_buf + 4) == 0);
+    assert(mock_rpmb_spo_calls == 2u && mock_rpmb_spi_calls == 1u);
+    assert(qtee_rpmb_wr_ops == 2u);
+
+    /* 5. qteels trace recorder + formatter (first 4 + last + tight cap bounds) */
+    svc_qteels_reqs = 0;
+    memset(svc_qteels_first, 0, sizeof(svc_qteels_first));
+    memset(&svc_qteels_last_tr, 0, sizeof(svc_qteels_last_tr));
+    for (uint32_t i = 0; i < 7u; i++) {
+        uint8_t rh[8] = { (uint8_t)(0x10u + i), 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, (uint8_t)(0xa0u + i) };
+        svc_qteels_record_trace(i, (uint16_t)(100u + i), (uint8_t)(i & 1u), (uint16_t)(32u + i),
+            (size_t)(16u + i), 0, 0u, 0, rh);
+        svc_qteels_reqs++;
+    }
+    char tbuf[512];
+    annibale_qteels_format_trace(tbuf, sizeof(tbuf));
+    assert(strstr(tbuf, "#0(t100 s0 q32 r16 rc0 st0 se0 h=10223344556677a0)") != NULL);
+    assert(strstr(tbuf, "#3(t103 s1 q35 r19 rc0 st0 se0 h=13223344556677a3)") != NULL);
+    assert(strstr(tbuf, "L(t106 s0 q38 r22 rc0 st0 se0 h=16223344556677a6)") != NULL);
+
+    /* Tight cap sentinel checks: zero OOB writes for cap=0, 1, 16, 40 */
+    char tiny[64];
+    memset(tiny, 0xdd, sizeof(tiny));
+    annibale_qteels_format_trace(tiny, 0u);
+    assert((uint8_t)tiny[0] == 0xddu);
+    annibale_qteels_format_trace(tiny, 1u);
+    assert(tiny[0] == '\0' && (uint8_t)tiny[1] == 0xddu);
+    annibale_qteels_format_trace(tiny, 16u);
+    assert(tiny[15] == '\0' && (uint8_t)tiny[16] == 0xddu);
+    annibale_qteels_format_trace(tiny, 40u);
+    assert(tiny[39] == '\0' && (uint8_t)tiny[40] == 0xddu);
+
+    printf("[PASS] bixi Stage 4.3 QTEE PFM suffix/FID1118 scan, RO fallback, RPMB key-prog guard & qteels trace bounds\n");
+    return 0;
+}
+'''
+    return header + "\n" + pfm_helpers + "\n" + qteels_trace_helpers + "\n" + main_c
+
+
+def verify_stage4_3_overlay(k90: Path) -> None:
+    qtee_h = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee.h").read_text(encoding="utf-8")
+    assert "struct annibale_qtee_diag_ext" in qtee_h and "annibale_qtee_get_diag_ext(" in qtee_h
+
+    qtee_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee.c").read_text(encoding="utf-8")
+    for needle in (
+        "#define QTEE_ROOT_OP_GET_ENV    1u",
+        "#define QTEE_CPFM_OP_INSTALL    0u",
+        "#define QTEE_CPFM_OP_GET_FIDS   5u",
+        "#define QTEE_FID_SMART_TRANSMIT 1118u",
+        "qtee_pfm_query_fids_locked(",
+        "qtee_pfm_install_from_vfs_locked(",
+        "qtee_open_ssgtzd_env_locked(",
+        "annibale_qtee_get_diag_ext(",
+    ):
+        assert needle in qtee_c, f"Missing {needle} in annibale_qtee.c"
+    assert "__DECONST(uint8_t *, cbor_ssgtzd)" not in qtee_c, "cbor_ssgtzd should not rely on __DECONST"
+
+    qtee_fs = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee_fs.inc").read_text(encoding="utf-8")
+    assert "strstr(" not in qtee_fs, "annibale_qtee_fs.inc must not call non-XNU strstr()"
+    for needle in (
+        "qtee_vfs_find_pfm_fallback(",
+        "qtee_note_miss(",
+        "qtee: rpmb write refused key-program frame",
+        "qtee_store0_size",
+    ):
+        assert needle in qtee_fs, f"Missing {needle} in annibale_qtee_fs.inc"
+
+    qtee_persist = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee_persist.inc").read_text(encoding="utf-8")
+    assert "qtee_vfs_find_pfm_fallback(raw1)" in qtee_persist
+    assert "qtee_note_miss(true, cmd, raw1)" in qtee_persist
+
+    qteels = (k90 / "xnu/files/bsd/dev/annibale/annibale_modem_qteels.inc").read_text(encoding="utf-8")
+    assert "svc_qteels_record_trace(" in qteels and "annibale_qteels_format_trace(" in qteels
+
+    bb = (k90 / "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp").read_text(encoding="utf-8")
+    for needle in ("annibale-bb: qtee2 gpfs=", "annibale-bb: qtee_miss fs=", "annibale-bb: qteels_trace "):
+        assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
+
+    inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "v0.6.3-stage4-cellular-smarttx-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.3"
+
+    print("[PASS] bixi Stage 4.3 overlay wiring (CPFM FID 1118 install + ssgtzd fallback + RPMB guard + qtee2/qteels blackbox)")
+
+
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
@@ -2474,8 +2757,10 @@ def main() -> None:
         compile_and_run(build_boot_menu_input_test_source(), Path(__file__).resolve().parent, "test_boot_menu_input", td)
         compile_and_run(build_ufs_slot0_prime_test_source(k90), k90 / "xnuloader", "test_ufs_slot0_prime", td)
         compile_and_run(build_loader_log_snapshot_test_source(k90), k90 / "xnu/files/osfmk/arm64", "test_loader_log_snapshot", td)
+        compile_and_run(build_qtee_smarttx_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_qtee_smarttx", td)
         verify_wcn7860_overlay(k90)
         verify_stage4_2_overlay(k90)
+        verify_stage4_3_overlay(k90)
 
 
 if __name__ == "__main__":
