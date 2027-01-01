@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.6.4-stage4-cellular-livebox-fix}"
+BIXI_TAG="${BIXI_TAG:-v0.6.5-stage4-cellular-tzsc-bridge}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -49,7 +49,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================="
-echo " bixi-ios Stage 4.4 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
+echo " bixi-ios Stage 4.5 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
 echo " Release: ${BIXI_TAG} | Zero-PC | Zero-Termux | Zero-Slot-Write"
 echo "================================================================="
 
@@ -153,7 +153,7 @@ fi
 # -------------------------------------------------------------------------
 # [Step 2/6] Fetch bixi Stage 3 kernel/loader & upstream v0.3.15 OSS skeleton
 # -------------------------------------------------------------------------
-echo "[Step 2/6] Downloading bixi Stage 4.1 kernel, boot menu, loader, assembler & v0.3.15 OSS skeleton..."
+echo "[Step 2/6] Downloading bixi Stage 4.5 kernel, boot menu, loader, assembler & v0.3.15 OSS skeleton..."
 curl -fL# "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
 curl -fL# "${BIXI_BASE_URL}/BixiBootMenu.efi"       -o "${WORK}/BixiBootMenu.efi"
 curl -fL# "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
@@ -274,7 +274,7 @@ fi
 # -------------------------------------------------------------------------
 # [Step 6/6] Deploy Stage 3 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
 # -------------------------------------------------------------------------
-echo "[Step 6/6] Deploying Stage 4.1 boot menu, loader & payload onto 512 MiB win_esp..."
+echo "[Step 6/6] Deploying Stage 4.5 boot menu, loader & payload onto 512 MiB win_esp..."
 mkdir -p "${ESP_MNT}"
 umount "${ESP_MNT}" 2>/dev/null || true
 mount -t vfat -o rw /dev/block/by-name/win_esp "${ESP_MNT}"
@@ -303,7 +303,7 @@ sync
 
 echo ""
 echo "================================================================="
-echo " DONE! Xiaomi MIX Flip 2 (bixi) Stage 4.1 iOS 26.6.2 is READY!"
+echo " DONE! Xiaomi MIX Flip 2 (bixi) Stage 4.5 iOS 26.6.2 is READY!"
 echo " Features: 1224x2910 + Island + Audio + Wi-Fi 7/BT + 5G/IPA"
 echo " Next: Reboot into PABL-FB -> select [1] iOS 26.6.2 (23G90)!"
 echo "================================================================="

@@ -2717,7 +2717,7 @@ int main(void) {
     annibale_qteels_format_trace(tiny, 40u);
     assert(tiny[39] == '\0' && (uint8_t)tiny[40] == 0xddu);
 
-    /* 6. annibale_tftp_get_diag(): counters, bounded miss ring (<=6) & tight cap safety */
+    /* 6. annibale_tftp_get_diag(): counters, bounded miss ring (<=6), tail-26 truncation & tight cap safety */
     tftp_stat_rrq = 12u; tftp_stat_wrq = 3u; tftp_stat_ok = 11u;
     tftp_stat_miss = 4u; tftp_stat_err = 1u; tftp_stat_seeded = 2u;
     tftp_miss_ring[0] = '\0'; tftp_miss_ring_len = 0; tftp_miss_ring_cnt = 0;
@@ -2728,16 +2728,319 @@ int main(void) {
     assert(tftp_miss_ring_len < sizeof(tftp_miss_ring));
     char tfbuf[256];
     annibale_tftp_get_diag(tfbuf, sizeof(tfbuf));
-    assert(strstr(tfbuf, "rrq=12 wrq=3 ok=11 miss=4 err=1 seed=2 [R:/readwrite/very_long_missing") != NULL);
+    assert(strstr(tfbuf, "rrq=12 wrq=3 ok=11 miss=4 err=1 seed=2 [R:s_file_name_0123456789.dat") != NULL);
     memset(tiny, 0xee, sizeof(tiny));
     annibale_tftp_get_diag(tiny, 24u);
     assert(tiny[23] == '\0' && (uint8_t)tiny[24] == 0xeeu);
 
-    printf("[PASS] bixi Stage 4.4 QTEE CBOR 14-FID scan, cb_trace, RO fallback, RPMB guard, qteels qh/rh & TFTP diag\n");
+    /* 7. Stage 4.5 qtee_record_storage_line() redaction + qtee_cb_post phase split */
+    qtee_storage_last[0] = '\0';
+    static const char st_sample[] =
+        "1720172301, import, 0x0, 0123456789abcdef0123456789abcdef01234567, 1105 , 48, \n"
+        "1798804738, import, 0x1, deadbeefcafebabe00112233445566778899aabb, 1118 1600 , 48, \n";
+    qtee_record_storage_line((const uint8_t *)st_sample, strlen(st_sample));
+    assert(strstr(qtee_storage_last, "1798804738,import,0x1,***,1118 1600 ,48") != NULL);
+    assert(strstr(qtee_storage_last, "deadbeef") == NULL);
+    assert(strstr(qtee_storage_last, "0123456789ab") == NULL);
+
+    /* Defense-in-depth: >=12-char hex run misplaced in another field must also be masked */
+    static const char st_weird[] = "1798804739, import, 0x0, short, aabbccddeeff001122334455, 48\n";
+    qtee_record_storage_line((const uint8_t *)st_weird, strlen(st_weird));
+    assert(strstr(qtee_storage_last, "aabbccddeeff") == NULL);
+    assert(strstr(qtee_storage_last, "***,***,48") != NULL);
+
+    /* Empty / whitespace-only input must not overwrite last valid redacted line */
+    qtee_record_storage_line((const uint8_t *)"  \r\n\t ", 6u);
+    assert(qtee_storage_last[0] != '\0');
+    qtee_record_storage_line(NULL, 0u);
+
+    /* Post-init cb_post split + extra FS op traces (fstat/mkdir/testdir/rename/unlink) */
+    qtee_cb_post_armed = true;
+    qtee_cb_post[0] = '\0'; qtee_cb_post_len = 0; qtee_cb_post_cnt = 0;
+    size_t pre_trace_len = qtee_cb_trace_len;
+    qtee_trace_cb('F', 526u, 512, "/persist/data/pfm/licenses/check.bin");
+    qtee_trace_cb('F', 528u, 0, "/persist/data/pfm/tmp");
+    qtee_trace_cb('F', 529u, 1, "/persist/data/pfm/tmp");
+    qtee_trace_cb('F', 535u, 0, "/persist/data/pfm/licenses/store_0");
+    qtee_trace_cb('Z', 0u, 64, NULL);
+    assert(qtee_cb_trace_len == pre_trace_len); /* init trace untouched */
+    assert(strstr(qtee_cb_post, "F526(check.bin):512") != NULL);
+    assert(strstr(qtee_cb_post, "F528(tmp):0") != NULL);
+    assert(strstr(qtee_cb_post, "F529(tmp):1") != NULL);
+    assert(strstr(qtee_cb_post, "F535(store_0):0") != NULL);
+    assert(strstr(qtee_cb_post, "Z0:64") != NULL);
+    for (int k = 0; k < 30; k++) {
+        qtee_trace_cb('F', 524u, 0, "/persist/data/pfm/extra_overflow_file_0123456789.bin");
+    }
+    assert(qtee_cb_post_cnt <= 20u);
+    assert(qtee_cb_post_len < sizeof(qtee_cb_post));
+    assert(qtee_cb_post[sizeof(qtee_cb_post) - 1u] == '\0');
+    qtee_cb_post_armed = false;
+
+    printf("[PASS] bixi Stage 4.4/4.5 QTEE CBOR 14-FID scan, cb_trace/cb_post, storage.txt redaction, RO fallback, RPMB guard, qteels qh/rh & TFTP tail diag\n");
     return 0;
 }
 '''
     return header + "\n" + pfm_helpers + "\n" + qteels_trace_helpers + "\n" + tftp_diag_helpers + "\n" + main_c
+
+
+def build_stage4_5_tzsc_diag_test_source(k90: Path) -> str:
+    """Host ASan+UBSan test for annibale_modem_tzsc.inc bidirectional QMI/QRTR bridge & sticky MPSS QRTR services."""
+    qrtr_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_qrtr.c").read_text(encoding="utf-8")
+    qmi_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_qmi.c").read_text(encoding="utf-8")
+
+    # Extract annibale_qmi_find_tlv from annibale_qmi.c
+    tlv_start = qmi_c.index("const uint8_t *\nannibale_qmi_find_tlv(")
+    tlv_end = qmi_c.index("\n}\n", tlv_start) + 3
+    qmi_find_tlv = qmi_c[tlv_start:tlv_end]
+
+    # Extract sticky MPSS service formatter from annibale_qrtr.c
+    msvc_start = qrtr_c.index("void annibale_qrtr_format_mpss_svcs(")
+    msvc_fn = qrtr_c[msvc_start:]
+
+    header = r'''
+#define ANNIBALE_TZSC_HOST_TEST 1
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "annibale_qrtr.h"
+
+static uint32_t qrtr_mpss_seen_svcs[32];
+static uint32_t qrtr_mpss_seen_cnt = 0;
+#define QRTR_MPSS_SEEN_MAX 32u
+
+struct annibale_qrtr_port {
+    uint32_t id;
+    annibale_qrtr_receive_t rx;
+    annibale_qrtr_server_t srv;
+    void *ctx;
+};
+
+static struct annibale_qrtr_port mock_ports[8];
+static uint32_t mock_port_cnt = 0;
+static uint32_t mock_pub_svc = 0, mock_pub_ver = 0, mock_pub_inst = 0;
+static uint32_t mock_lookup_svc = 0;
+static struct annibale_qrtr_port *mock_ssgsca_port = NULL;
+static struct annibale_qrtr_port *mock_la_port = NULL;
+
+static uint32_t mock_sent_cnt = 0;
+static uint32_t mock_sent_node[8], mock_sent_port[8];
+static size_t mock_sent_len[8];
+static uint8_t mock_sent_pkts[8][1200];
+
+static struct annibale_qrtr_port *
+mock_qrtr_open(annibale_qrtr_receive_t rx, annibale_qrtr_server_t srv, void *ctx)
+{
+    assert(mock_port_cnt < 8u);
+    struct annibale_qrtr_port *p = &mock_ports[mock_port_cnt++];
+    p->id = mock_port_cnt;
+    p->rx = rx;
+    p->srv = srv;
+    p->ctx = ctx;
+    if (srv != NULL) mock_ssgsca_port = p;
+    else mock_la_port = p;
+    return p;
+}
+
+static int
+mock_qrtr_send(struct annibale_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t len)
+{
+    assert(port != NULL && data != NULL && len <= sizeof(mock_sent_pkts[0]));
+    if (mock_sent_cnt < 8u) {
+        mock_sent_node[mock_sent_cnt] = node;
+        mock_sent_port[mock_sent_cnt] = to_port;
+        mock_sent_len[mock_sent_cnt] = len;
+        memcpy(mock_sent_pkts[mock_sent_cnt], data, len);
+    }
+    mock_sent_cnt++;
+    return 0;
+}
+
+static int
+mock_qrtr_lookup(struct annibale_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
+{
+    (void)port; (void)version; (void)instance;
+    mock_lookup_svc = service;
+    return 0;
+}
+
+static void mock_qrtr_close(struct annibale_qrtr_port *port) { (void)port; }
+
+const struct annibale_qrtr_ops annibale_qrtr = {
+    .open = mock_qrtr_open,
+    .send = mock_qrtr_send,
+    .lookup = mock_qrtr_lookup,
+    .close = mock_qrtr_close,
+};
+
+int annibale_qrtr_publish(struct annibale_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
+{
+    assert(port != NULL);
+    mock_pub_svc = service;
+    mock_pub_ver = version;
+    mock_pub_inst = instance;
+    return 0;
+}
+
+/* Mock QTEE tzsc primitives simulating two-way tzsc <-> SSGSCA(85) handshake */
+static uint32_t mock_reg_cb_cnt = 0;
+static void (*mock_wake_cb)(void) = NULL;
+static uint8_t mock_tx_q[4][64];
+static size_t mock_tx_len[4];
+static uint32_t mock_tx_head = 0, mock_tx_tail = 0;
+static uint32_t mock_send_msg_cnt = 0;
+static uint8_t mock_last_to_tzsc[64];
+static size_t mock_last_to_tzsc_len = 0;
+
+static void mock_qtee_push_tx(const uint8_t *d, size_t n) {
+    assert(mock_tx_tail < 4u && n <= sizeof(mock_tx_q[0]));
+    memcpy(mock_tx_q[mock_tx_tail], d, n);
+    mock_tx_len[mock_tx_tail] = n;
+    mock_tx_tail++;
+}
+
+int annibale_qtee_tzsc_register_cb(void (*wake_fn)(void)) {
+    mock_reg_cb_cnt++;
+    mock_wake_cb = wake_fn;
+    static const uint8_t hello1[6] = { 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02 };
+    mock_qtee_push_tx(hello1, sizeof(hello1));
+    if (wake_fn != NULL) wake_fn();
+    return 0;
+}
+
+int annibale_qtee_tzsc_send_msg(const uint8_t *data, size_t len) {
+    mock_send_msg_cnt++;
+    assert(len <= sizeof(mock_last_to_tzsc));
+    memcpy(mock_last_to_tzsc, data, len);
+    mock_last_to_tzsc_len = len;
+    static const uint8_t reply2[4] = { 0xca, 0xfe, 0xba, 0xbe };
+    mock_qtee_push_tx(reply2, sizeof(reply2));
+    return 0;
+}
+
+bool annibale_qtee_tzsc_pop_tx(uint8_t *out, size_t cap, size_t *len_out) {
+    if (mock_tx_head >= mock_tx_tail) return false;
+    size_t n = mock_tx_len[mock_tx_head];
+    assert(n <= cap);
+    memcpy(out, mock_tx_q[mock_tx_head], n);
+    *len_out = n;
+    mock_tx_head++;
+    return true;
+}
+
+static inline uint16_t get_16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+const uint8_t *annibale_qmi_find_tlv(const uint8_t *tlvs, size_t tlvs_len, uint8_t type, uint16_t *out_len);
+'''
+    main_c = r'''
+#include "annibale_modem_tzsc.inc"
+
+int main(void) {
+    /* 1. svc_tzsc_start() publishes MINK_QRTR_LA_SERVICE(5009, v1, inst=1) & looks up SSGSCA(85) */
+    svc_tzsc_start();
+    assert(mock_pub_svc == 5009u && mock_pub_ver == 1u && mock_pub_inst == 1u);
+    assert(mock_lookup_svc == 85u);
+    assert(mock_ssgsca_port != NULL && mock_la_port != NULL);
+
+    /* Traffic on 5009 is counted cleanly */
+    uint8_t ping5009[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    mock_la_port->rx(mock_la_port->ctx, 0u, 77u, ping5009, sizeof(ping5009));
+    assert(svc_tzsc_rx5009_cnt == 1u);
+
+    /* 2. SSGSCA(85) arrival triggers tzsc.registerCB + outbound QMI REQ #1 */
+    mock_ssgsca_port->srv(mock_ssgsca_port->ctx, true, 85u, 1u, 0u, 0u, 42u);
+    assert(svc_tzsc_step_once());
+    assert(mock_reg_cb_cnt == 1u);
+    assert(mock_sent_cnt == 1u);
+    assert(mock_sent_node[0] == 0u && mock_sent_port[0] == 42u);
+    assert(mock_sent_len[0] == 14u + 6u);
+    assert(mock_sent_pkts[0][0] == 0x00u);                  /* QMI REQ */
+    assert(mock_sent_pkts[0][1] == 1u && mock_sent_pkts[0][2] == 0u); /* txn=1 */
+    assert(mock_sent_pkts[0][3] == 0x01u && mock_sent_pkts[0][4] == 0x00u); /* msg=0x0001 */
+    assert(mock_sent_pkts[0][5] == 13u && mock_sent_pkts[0][6] == 0u); /* msg_len=3+4+6 */
+    assert(mock_sent_pkts[0][7] == 0x01u);                  /* TLV 0x01 */
+    assert(mock_sent_pkts[0][8] == 10u && mock_sent_pkts[0][9] == 0u); /* tlv_len=4+6 */
+    assert(mock_sent_pkts[0][10] == 6u && mock_sent_pkts[0][11] == 0u); /* dlen=6 */
+    assert(mock_sent_pkts[0][14] == 0xdeu && mock_sent_pkts[0][19] == 0x02u);
+
+    /* 3. SSGSCA QMI RESP (flags=0x02, TLV 0x02 result=0 err=0) */
+    static const uint8_t qmi_resp[] = {
+        0x02, 0x01, 0x00, 0x01, 0x00, 0x07, 0x00,
+        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    mock_ssgsca_port->rx(mock_ssgsca_port->ctx, 0u, 42u, qmi_resp, sizeof(qmi_resp));
+    assert(svc_tzsc_rx_resp_cnt == 1u && svc_tzsc_last_resp_err == 0u);
+
+    /* 4. SSGSCA QMI IND (flags=0x04) with preceding extra TLV 0x10 + TLV 0x01=[u32 5][payload] */
+    static const uint8_t qmi_ind[] = {
+        0x04, 0x01, 0x00, 0x01, 0x00, 0x10, 0x00,
+        0x10, 0x01, 0x00, 0x99,                   /* extra TLV 0x10 (4 B) */
+        0x01, 0x09, 0x00, 0x05, 0x00, 0x00, 0x00, /* TLV 0x01: dlen=5 (7 B hdr) */
+        0x11, 0x22, 0x33, 0x44, 0x55              /* payload (5 B) -> total msg_len=16 */
+    };
+    mock_ssgsca_port->rx(mock_ssgsca_port->ctx, 0u, 42u, qmi_ind, sizeof(qmi_ind));
+    assert(svc_tzsc_rx_ind_cnt == 1u);
+    assert(svc_tzsc_step_once());
+    assert(mock_send_msg_cnt == 1u && mock_last_to_tzsc_len == 5u);
+    assert(mock_last_to_tzsc[0] == 0x11u && mock_last_to_tzsc[4] == 0x55u);
+    /* sendMsg triggered outbound reply #2 which must have been drained immediately */
+    assert(mock_sent_cnt == 2u);
+    assert(mock_sent_len[1] == 14u + 4u);
+    assert(mock_sent_pkts[1][1] == 2u);
+    assert(mock_sent_pkts[1][14] == 0xcau && mock_sent_pkts[1][17] == 0xbeu);
+
+    /* 5. Malformed INDs must be rejected cleanly */
+    const uint8_t *bad_p = NULL;
+    uint32_t bad_l = 0;
+    assert(!svc_tzsc_parse_qmi_ind(qmi_resp, sizeof(qmi_resp), &bad_p, &bad_l));
+    static const uint8_t bad_trunc[] = { 0x04, 0x01, 0x00, 0x01, 0x00, 0x40, 0x00, 0x01, 0x08, 0x00, 0x04, 0, 0, 0 };
+    assert(!svc_tzsc_parse_qmi_ind(bad_trunc, sizeof(bad_trunc), &bad_p, &bad_l));
+    static const uint8_t bad_dlen[] = { 0x04, 0x01, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x05, 0x00, 0x10, 0, 0, 0, 0xaa };
+    assert(!svc_tzsc_parse_qmi_ind(bad_dlen, sizeof(bad_dlen), &bad_p, &bad_l));
+
+    /* 6. annibale_tzsc_format_diag() formatting + tight cap bounds */
+    char diag[256];
+    annibale_tzsc_format_diag(diag, sizeof(diag));
+    assert(strstr(diag, "ssgsca(up=1@0:42 g=1/1)") != NULL);
+    assert(strstr(diag, "tx=2(e=0/0 l=4)") != NULL);
+    assert(strstr(diag, "rx(ind=1 rsp=1/0 fwd=1 rc=0 l=5)") != NULL);
+    assert(strstr(diag, "la5009(e=0 rx=1)") != NULL);
+
+    /* Non-zero QMI RESP result/error formatting */
+    static const uint8_t qmi_resp_err[] = {
+        0x02, 0x02, 0x00, 0x01, 0x00, 0x07, 0x00,
+        0x02, 0x04, 0x00, 0x01, 0x00, 0x19, 0x00
+    };
+    mock_ssgsca_port->rx(mock_ssgsca_port->ctx, 0u, 42u, qmi_resp_err, sizeof(qmi_resp_err));
+    annibale_tzsc_format_diag(diag, sizeof(diag));
+    assert(strstr(diag, "rx(ind=1 rsp=2/0x10019 fwd=1 rc=0 l=5)") != NULL);
+    char tiny[32];
+    memset(tiny, 0xcc, sizeof(tiny));
+    annibale_tzsc_format_diag(tiny, 0u);
+    assert((uint8_t)tiny[0] == 0xccu);
+    annibale_tzsc_format_diag(tiny, 16u);
+    assert(tiny[15] == '\0' && (uint8_t)tiny[16] == 0xccu);
+
+    /* 7. Sticky MPSS QRTR service list formatter (including >32 clamp & tight cap) */
+    uint32_t sample_svcs[] = { 1u, 2u, 3u, 5u, 11u, 85u, 4096u };
+    qrtr_mpss_seen_cnt = 7u;
+    for (uint32_t i = 0; i < 7u; i++) qrtr_mpss_seen_svcs[i] = sample_svcs[i];
+    char msbuf[128];
+    annibale_qrtr_format_mpss_svcs(msbuf, sizeof(msbuf));
+    assert(strcmp(msbuf, "n=7:1,2,3,5,11,85,4096") == 0);
+    memset(tiny, 0xbb, sizeof(tiny));
+    annibale_qrtr_format_mpss_svcs(tiny, 10u);
+    assert(tiny[9] == '\0' && (uint8_t)tiny[10] == 0xbbu);
+
+    printf("[PASS] bixi Stage 4.5 tzsc <-> SSGSCA(85)/5009 bidirectional bridge & sticky MPSS QRTR services\n");
+    return 0;
+}
+'''
+    return header + "\n" + qmi_find_tlv + "\n" + msvc_fn + "\n" + main_c
 
 
 def verify_stage4_3_overlay(k90: Path) -> None:
@@ -2830,10 +3133,65 @@ def verify_stage4_4_overlay(k90: Path) -> None:
     ):
         assert needle in nvram, f"Missing {needle} in annibale_nvram.inc"
 
-    inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.6.4-stage4-cellular-livebox-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.4"
-
     print("[PASS] bixi Stage 4.4 overlay wiring (CBOR FIDs, error bo[] copy, cb_trace, SSR/TFTP diag, 4KiB live blackbox tail)")
+
+
+def verify_stage4_5_overlay(k90: Path) -> None:
+    qtee_h = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee.h").read_text(encoding="utf-8")
+    bb = (k90 / "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp").read_text(encoding="utf-8")
+
+    # Verify struct annibale_qtee_diag_ext matches field-for-field between C header and IOKit C++ mirror
+    h_struct = qtee_h[qtee_h.index("struct annibale_qtee_diag_ext {"):qtee_h.index("};", qtee_h.index("struct annibale_qtee_diag_ext {")) + 2]
+    bb_struct = bb[bb.index("struct annibale_qtee_diag_ext {"):bb.index("};", bb.index("struct annibale_qtee_diag_ext {")) + 2]
+    assert h_struct == bb_struct, "struct annibale_qtee_diag_ext mismatch between annibale_qtee.h and AnnibaleBaseband.cpp"
+
+    for needle in (
+        "annibale_qtee_tzsc_register_cb(",
+        "annibale_qtee_tzsc_send_msg(",
+        "annibale_qtee_tzsc_pop_tx(",
+    ):
+        assert needle in qtee_h, f"Missing {needle} in annibale_qtee.h"
+
+    qtee_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee.c").read_text(encoding="utf-8")
+    for needle in (
+        "qtee_open_named_env_locked(",
+        "qtee_load_tzsc_locked(",
+        "QTEE_TZSC_CB_OBJID",
+        "qtee_cb_post_armed = true;",
+        "annibale_qtee_tzsc_register_cb(",
+        "annibale_qtee_tzsc_send_msg(",
+        "annibale_qtee_tzsc_pop_tx(",
+    ):
+        assert needle in qtee_c, f"Missing {needle} in annibale_qtee.c"
+
+    qtee_fs = (k90 / "xnu/files/bsd/dev/annibale/annibale_qtee_fs.inc").read_text(encoding="utf-8")
+    for needle in ("qtee_record_storage_line(", "qtee_cb_post_armed", "qtee_cb_post[256]"):
+        assert needle in qtee_fs, f"Missing {needle} in annibale_qtee_fs.inc"
+    assert "strstr(" not in qtee_fs, "annibale_qtee_fs.inc must not use strstr()"
+
+    tzsc_inc = (k90 / "xnu/files/bsd/dev/annibale/annibale_modem_tzsc.inc").read_text(encoding="utf-8")
+    for needle in ("QMI_SVC_SSGSCA", "QMI_SVC_MINK_QRTR_LA", "svc_tzsc_start(", "annibale_tzsc_format_diag("):
+        assert needle in tzsc_inc, f"Missing {needle} in annibale_modem_tzsc.inc"
+
+    modem_svc = (k90 / "xnu/files/bsd/dev/annibale/annibale_modem_svc.inc").read_text(encoding="utf-8")
+    assert '#include "annibale_modem_tzsc.inc"' in modem_svc and "svc_tzsc_start();" in modem_svc
+
+    qrtr_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_qrtr.c").read_text(encoding="utf-8")
+    assert "qrtr_mpss_seen_svcs" in qrtr_c and "annibale_qrtr_format_mpss_svcs(" in qrtr_c
+
+    for needle in (
+        "IOMallocData(3584u)",
+        "annibale-bb: tzsc ",
+        "annibale-bb: qtee_st ",
+        "annibale-bb: qtee_cb_post ",
+        "annibale-bb: mpss_svcs ",
+    ):
+        assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
+
+    inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "v0.6.5-stage4-cellular-tzsc-bridge" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.5"
+
+    print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
@@ -2896,10 +3254,18 @@ def main() -> None:
         compile_and_run(build_ufs_slot0_prime_test_source(k90), k90 / "xnuloader", "test_ufs_slot0_prime", td)
         compile_and_run(build_loader_log_snapshot_test_source(k90), k90 / "xnu/files/osfmk/arm64", "test_loader_log_snapshot", td)
         compile_and_run(build_qtee_smarttx_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_qtee_smarttx", td)
+        compile_and_run(
+            build_stage4_5_tzsc_diag_test_source(k90),
+            k90 / "xnu/files/bsd/dev/annibale",
+            "test_stage4_5_tzsc_diag",
+            td,
+            extra_inc=k90 / "xnu/files/bsd/sys",
+        )
         verify_wcn7860_overlay(k90)
         verify_stage4_2_overlay(k90)
         verify_stage4_3_overlay(k90)
         verify_stage4_4_overlay(k90)
+        verify_stage4_5_overlay(k90)
 
 
 if __name__ == "__main__":
