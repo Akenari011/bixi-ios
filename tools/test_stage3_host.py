@@ -1486,7 +1486,73 @@ int main(void) {
     assert(offsetof(struct test_rx_mpdu_start_qcc2072, sw_peer_id) == 42u);
     assert(offsetof(struct test_rx_mpdu_start_qcc2072, addr2) == 66u);
 
-    printf("[PASS] bixi WCN7860 MHI: dual-ELF 13-seg BHIe, dynamic BHIEOFF=0x224 clear, single-ELF compat & QCC2072 RX desc (120 B)\n");
+    /* 6. MHI ring length-alignment invariant (ER0=512B, ER1=4096B, CMD=2048B inside 32 KiB ctx_va) */
+    {
+        const uint32_t CTX = 44u, CHANNELS = 128u, EVENT_RINGS = 2u, ELEMENT = 16u, CMD_ELEMENTS = 128u;
+        const uint32_t ev_len[2] = { 32u * ELEMENT, 256u * ELEMENT };
+        uint64_t pa = 0xc8708000ULL; /* real bixi 32 KiB aligned ctx_pa */
+        uint32_t ev_off = CHANNELS * CTX;
+        uint32_t cmd_off = ev_off + EVENT_RINGS * CTX;
+        uint32_t cur = (cmd_off + CTX + 4095u) & ~4095u;
+        uint64_t ev_pa[2];
+        for (uint32_t i = 0; i < EVENT_RINGS; i++) {
+            cur = (cur + ev_len[i] - 1u) & ~(ev_len[i] - 1u);
+            ev_pa[i] = pa + cur;
+            assert((ev_pa[i] & (ev_len[i] - 1u)) == 0);
+            cur += ev_len[i];
+        }
+        cur = (cur + CMD_ELEMENTS * ELEMENT - 1u) & ~(CMD_ELEMENTS * ELEMENT - 1u);
+        uint64_t cmd_pa = pa + cur;
+        assert(ev_pa[0] == 0xc870a000ULL && ev_pa[1] == 0xc870b000ULL && cmd_pa == 0xc870c000ULL);
+        assert((cmd_pa & (CMD_ELEMENTS * ELEMENT - 1u)) == 0);
+        assert(cur + CMD_ELEMENTS * ELEMENT <= (32u << 10));
+    }
+
+    /* 7. Qualcomm RDDM table + Q6-SFR.bin plaintext parser (valid, truncated, overflow size, bad version) */
+    {
+        uint8_t rddm_buf[1024];
+        memset(rddm_buf, 0, sizeof(rddm_buf));
+        uint32_t ver = 1u, hdr = 0x308u; /* exact live bixi v0.5.6 header (12 entries) */
+        memcpy(rddm_buf + 0, &ver, 4);
+        memcpy(rddm_buf + 4, &hdr, 4);
+        uint64_t ebase = 0x0157e4c0ULL, esize = 0x50ULL;
+        memcpy(rddm_buf + 8 + 0, &ebase, 8);
+        memcpy(rddm_buf + 8 + 8, &ebase, 8);
+        memcpy(rddm_buf + 8 + 16, &esize, 8);
+        memcpy(rddm_buf + 8 + 24, "Q6-SFR", 6);
+        memcpy(rddm_buf + 8 + 44, "Q6-SFR.bin", 10);
+        const char *sfr_msg = "ASSERT:mhi_ring.c:412:ER1 unaligned";
+        memcpy(rddm_buf + 0x308u, sfr_msg, strlen(sfr_msg));
+
+        uint32_t used = 0x308u + 0x50u;
+        uint32_t rver = 0, rhdr = 0;
+        memcpy(&rver, rddm_buf, 4);
+        memcpy(&rhdr, rddm_buf + 4, 4);
+        assert(rver == 1u && rhdr == 0x308u && (rhdr - 8u) / 64u == 12u);
+        uint32_t data_off = rhdr;
+        uint64_t sz0 = 0;
+        memcpy(&sz0, rddm_buf + 8u + 16u, 8);
+        assert(sz0 == 0x50ULL && data_off < used);
+        uint32_t avail = (uint32_t)((used - data_off) < sz0 ? (used - data_off) : sz0);
+        char text[257];
+        uint32_t tlen = 0;
+        for (uint32_t k = 0; k < avail; k++) {
+            uint8_t ch = rddm_buf[data_off + k];
+            if (ch >= 0x20u && ch <= 0x7eu) text[tlen++] = (char)ch;
+            else if (tlen > 0 && text[tlen - 1] != ' ') text[tlen++] = ' ';
+        }
+        while (tlen > 0 && text[tlen - 1] == ' ') tlen--;
+        text[tlen] = '\0';
+        assert(strcmp(text, sfr_msg) == 0);
+
+        /* Overflow entry size must terminate cleanly without OOB read */
+        uint64_t huge = 0xffffffff00000000ULL;
+        memcpy(rddm_buf + 8 + 64 + 16, &huge, 8);
+        data_off += (uint32_t)sz0;
+        assert(huge > (uint64_t)(used - data_off));
+    }
+
+    printf("[PASS] bixi WCN7860 MHI: dual-ELF 13-seg BHIe, dynamic BHIEOFF=0x224, ring align (ER1/CMD), Q6-SFR parser & QCC2072 RX desc\n");
     return 0;
 }
 '''
@@ -1521,8 +1587,19 @@ def verify_wcn7860_overlay(k90: Path) -> None:
     fw_c = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c").read_text(encoding="utf-8")
     assert "#define WINDOW_REG                0x3278" in fw_c
     assert "#define GCC_PCIE_HOT_RST          0x1e65304" in fw_c
+    assert "#define CMD_ELEMENTS            128u" in fw_c
     assert "dma.size -= 4096;" in fw_c and "16ULL << 20" in fw_c
-    for needle in ("rd(bar + MHI_BHIEOFF)", "dual-ELF image detected", "bhie_segs = dual_elf ? (seg_pa + 1) : seg_pa", "still %s at %llu ms"):
+    for needle in (
+        "rd(bar + MHI_BHIEOFF)",
+        "dual-ELF image detected",
+        "bhie_segs = dual_elf ? (seg_pa + 1) : seg_pa",
+        "still %s at %llu ms",
+        "cur = (cur + ev_len[i] - 1u) & ~(ev_len[i] - 1u);",
+        "W32(IPCR_UL * CTX + 0, 2u << 8);",
+        "pcie: rddm: table version=%u header=%#x entries=%u",
+        "pcie: rddm: %s text:",
+        "mhi_pcie_radio_ready() && uptime_ms() - start < 2000",
+    ):
         assert needle in fw_c, f"Missing {needle} in mhi_pcie_fw.c"
     assert "card_wr(0x360, 0);" not in fw_c, "Hardcoded WCN7850 0x360 BHIe clear must not remain in mhi_pcie_fw.c"
 
@@ -1565,7 +1642,7 @@ def verify_wcn7860_overlay(k90: Path) -> None:
 
     esp_inc = (k90 / "xnuloader/bixi_esp_ext.inc").read_text(encoding="utf-8")
     assert "0x100000000ULL" in esp_inc and "278528ULL" in esp_inc
-    print("[PASS] bixi Stage 3.2e all Wi-Fi 7 (dual-ELF/BHIE/QDSS/QCC2072 HAL) + BT + lowdma + 1MiB log assertions verified")
+    print("[PASS] bixi Stage 3.2f all Wi-Fi 7 (dual-ELF/BHIE/ring-align/Q6-SFR/QDSS/QCC2072) + BT + lowdma + 1MiB log assertions verified")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:

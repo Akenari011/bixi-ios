@@ -1247,6 +1247,7 @@ def main():
                 '\n'
                 '\t/* The MSI sink and ath12k pool precede the per-boot MHI allocations. */\n'
                 '\tfirmware_dma_start = dma.used;\n'
+                '\trddm.va = NULL;\n'
                 '\tconf = card->conf;\n'
                 '\troot_port = card->dm_core;\n'
                 '\tbar = bar != 0 ? bar : card->bar0 != 0 ? ml_io_map(card->bar0, BAR_MAP) : 0;\n'
@@ -1276,6 +1277,148 @@ def main():
                 '\t    size, segments, seg_pa[0], bhie_segs[0], bhie_size, entries, dual_elf ? " dual-ELF" : "", table_pa, ctx_pa);',
             ),
             (
+                '#define CMD_ELEMENTS            8u',
+                '#define CMD_ELEMENTS            128u              /* Linux MHI CMD_EL_PER_RING */',
+            ),
+            (
+                '#define W32(at, v) do { v32 = (v); memcpy(ctx_va + (at), &v32, 4); } while (0)\n'
+                '#define W64(at, v) do { v64 = (v); memcpy(ctx_va + (at), &v64, 8); } while (0)\n'
+                '\tfor (uint32_t i = 0; i < EVENT_RINGS; i++) {\n'
+                '\t\tuint32_t at = ev_off + i * CTX;\n'
+                '\n'
+                '\t\tev_base[i] = ev_pa[i] = pa + cur;\n'
+                '\t\tW32(at, i == 0 ? 0 : 1u << 16);             /* interrupt moderation */\n'
+                '\t\tW32(at + 4, 1);                             /* a valid event ring */\n'
+                '\t\tW32(at + 8, i + 1);                         /* its MSI vector */\n'
+                '\t\tW64(at + 12, ev_base[i]);\n'
+                '\t\tW64(at + 20, ev_len[i]);\n'
+                '\t\tW64(at + 28, ev_base[i]);\n'
+                '\t\tW64(at + 36, ev_base[i] + ev_len[i] - ELEMENT);\n'
+                '\t\tcur += ev_len[i];\n'
+                '\t}\n'
+                '\tcmd_base = cmd_pa = pa + cur;',
+                '#define W32(at, v) do { v32 = (v); memcpy(ctx_va + (at), &v32, 4); } while (0)\n'
+                '#define W64(at, v) do { v64 = (v); memcpy(ctx_va + (at), &v64, 8); } while (0)\n'
+                '\t/* Linux mhi_init_dev_ctxt(): pre-populate IPCR channel contexts (DISABLED | MHI_DB_BRST_DISABLE). */\n'
+                '\tW32(IPCR_UL * CTX + 0, 2u << 8);\n'
+                '\tW32(IPCR_UL * CTX + 4, 1u);\n'
+                '\tW32(IPCR_UL * CTX + 8, 1u);\n'
+                '\tW32(IPCR_DL * CTX + 0, 2u << 8);\n'
+                '\tW32(IPCR_DL * CTX + 4, 2u);\n'
+                '\tW32(IPCR_DL * CTX + 8, 1u);\n'
+                '\t/* Linux mhi_alloc_aligned_ring(): every MHI ring base must be aligned to its own ring length. */\n'
+                '\tfor (uint32_t i = 0; i < EVENT_RINGS; i++) {\n'
+                '\t\tuint32_t at = ev_off + i * CTX;\n'
+                '\n'
+                '\t\tcur = (cur + ev_len[i] - 1u) & ~(ev_len[i] - 1u);\n'
+                '\t\tev_base[i] = ev_pa[i] = pa + cur;\n'
+                '\t\tW32(at, i == 0 ? 0 : 1u << 16);             /* interrupt moderation */\n'
+                '\t\tW32(at + 4, 1);                             /* a valid event ring */\n'
+                '\t\tW32(at + 8, i + 1);                         /* its MSI vector */\n'
+                '\t\tW64(at + 12, ev_base[i]);\n'
+                '\t\tW64(at + 20, ev_len[i]);\n'
+                '\t\tW64(at + 28, ev_base[i]);\n'
+                '\t\tW64(at + 36, ev_base[i] + ev_len[i] - ELEMENT);\n'
+                '\t\tcur += ev_len[i];\n'
+                '\t}\n'
+                '\tcur = (cur + CMD_ELEMENTS * ELEMENT - 1u) & ~(CMD_ELEMENTS * ELEMENT - 1u);\n'
+                '\tcmd_base = cmd_pa = pa + cur;',
+            ),
+            (
+                '\trddm.entries = mhi_bhie_table(table, 4096 / sizeof(MhiBhieEntry), seg_pa, RDDM_SIZE, SEGMENT);\n'
+                '\trddm.bhie = bhie;\n'
+                '\t__builtin_arm_dsb(0xf);\n'
+                '\trddm_arm(0x2dd3);',
+                '\trddm.entries = mhi_bhie_table(table, 4096 / sizeof(MhiBhieEntry), seg_pa, RDDM_SIZE, SEGMENT);\n'
+                '\trddm.bhie = bhie;\n'
+                '\t/* Clear undefined POR BHIe RX registers before arming RDDM vector (Linux mhi init.c). */\n'
+                '\tfor (uint32_t off = BHIE_RXVECADDR_LOW; off <= BHIE_RXVECSTATUS; off += 4u) {\n'
+                '\t\twr(bar + bhie + off, 0);\n'
+                '\t}\n'
+                '\t__builtin_arm_dsb(0xf);\n'
+                '\trddm_arm(0x2dd3);',
+            ),
+            (
+                '\tfor (uint32_t at = 0; at < 64 && at < used; at += 16) {\n'
+                '\t\tconst uint8_t *b = rddm.va + at;\n'
+                '\n'
+                '\t\tprintf("pcie: rddm: %04x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\\n", at, b[0], b[1], b[2],\n'
+                '\t\t    b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);\n'
+                '\t}',
+                '\tfor (uint32_t at = 0; at < 64 && at + 16 <= used; at += 16) {\n'
+                '\t\tconst uint8_t *b = rddm.va + at;\n'
+                '\n'
+                '\t\tprintf("pcie: rddm: %04x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\\n", at, b[0], b[1], b[2],\n'
+                '\t\t    b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);\n'
+                '\t}\n'
+                '\t/* Parse Qualcomm RDDM table (version=1, 8 B hdr + N*64 B entries) and print Q6-SFR.bin plaintext. */\n'
+                '\tif (used >= 72u) {\n'
+                '\t\tuint32_t rver = 0, rhdr = 0;\n'
+                '\t\tmemcpy(&rver, rddm.va, 4);\n'
+                '\t\tmemcpy(&rhdr, rddm.va + 4, 4);\n'
+                '\t\tif (rver == 1u && rhdr >= 72u && rhdr <= used && rhdr <= 4096u) {\n'
+                '\t\t\tuint32_t nent = (rhdr - 8u) / 64u;\n'
+                '\t\t\tuint32_t data_off = rhdr;\n'
+                '\t\t\tprintf("pcie: rddm: table version=%u header=%#x entries=%u\\n", rver, rhdr, nent);\n'
+                '\t\t\tfor (uint32_t idx = 0; idx < nent && idx < 32u; idx++) {\n'
+                '\t\t\t\tconst uint8_t *e = rddm.va + 8u + idx * 64u;\n'
+                '\t\t\t\tuint64_t ebase = 0, esize = 0;\n'
+                '\t\t\t\tchar desc[21], fname[21];\n'
+                '\t\t\t\tmemcpy(&ebase, e, 8);\n'
+                '\t\t\t\tmemcpy(&esize, e + 16, 8);\n'
+                '\t\t\t\tmemcpy(desc, e + 24, 20); desc[20] = \'\\0\';\n'
+                '\t\t\t\tmemcpy(fname, e + 44, 20); fname[20] = \'\\0\';\n'
+                '\t\t\t\tprintf("pcie: rddm: entry[%u]: %s (%s) base=%#llx off=%#x size=%#llx\\n",\n'
+                '\t\t\t\t    idx, fname, desc, (unsigned long long)ebase, data_off, (unsigned long long)esize);\n'
+                '\t\t\t\tif (data_off < used && esize > 0 && esize <= 1024u) {\n'
+                '\t\t\t\t\tuint32_t avail = (uint32_t)MIN((uint64_t)(used - data_off), MIN(esize, 256ull));\n'
+                '\t\t\t\t\tchar text[257];\n'
+                '\t\t\t\t\tuint32_t tlen = 0;\n'
+                '\t\t\t\t\tfor (uint32_t k = 0; k < avail; k++) {\n'
+                '\t\t\t\t\t\tuint8_t ch = rddm.va[data_off + k];\n'
+                '\t\t\t\t\t\tif (ch >= 0x20u && ch <= 0x7eu) {\n'
+                '\t\t\t\t\t\t\ttext[tlen++] = (char)ch;\n'
+                '\t\t\t\t\t\t} else if (tlen > 0 && text[tlen - 1] != \' \') {\n'
+                '\t\t\t\t\t\t\ttext[tlen++] = \' \';\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t\twhile (tlen > 0 && text[tlen - 1] == \' \') {\n'
+                '\t\t\t\t\t\ttlen--;\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t\ttext[tlen] = \'\\0\';\n'
+                '\t\t\t\t\tprintf("pcie: rddm: %s text: \\"%s\\"\\n", fname[0] ? fname : desc, text);\n'
+                '\t\t\t\t\tfor (uint32_t h = 0; h < avail && h < 128u; h += 16u) {\n'
+                '\t\t\t\t\t\tconst uint8_t *p = rddm.va + data_off + h;\n'
+                '\t\t\t\t\t\tuint32_t rem = MIN(16u, avail - h);\n'
+                '\t\t\t\t\t\tuint8_t row[16] = { 0 };\n'
+                '\t\t\t\t\t\tmemcpy(row, p, rem);\n'
+                '\t\t\t\t\t\tprintf("pcie: rddm: %s +%03x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\\n",\n'
+                '\t\t\t\t\t\t    fname[0] ? fname : desc, h,\n'
+                '\t\t\t\t\t\t    row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],\n'
+                '\t\t\t\t\t\t    row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15]);\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t\tif (esize > (uint64_t)(used - data_off)) {\n'
+                '\t\t\t\t\tbreak;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t\tdata_off += (uint32_t)esize;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}',
+            ),
+            (
+                '\tif (!contexts(ctx_pa, boot.bhi)) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tmhi_pcie_pause("step 7: the boot loader through BHI");',
+                '\tif (!contexts(ctx_pa, boot.bhi)) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\t/* Arm RDDM BHIe RX vector before boot begins (Linux mhi_prepare_for_power_up). */\n'
+                '\trddm_prepare(boot.bhie);\n'
+                '\tmhi_pcie_pause("step 7: the boot loader through BHI");',
+            ),
+            (
                 '\tlast = phase;\n'
                 '\tstart = since = uptime_ms();\n'
                 '\twhile (phase != MhiDone && phase != MhiFailed && uptime_ms() - start < RUN_LIMIT_MS) {\n'
@@ -1303,7 +1446,10 @@ def main():
                 '\tprintf("pcie: step 7: the end after %llu ms: %s (error %u in %s; execution environment %u, state %u, BHI status "\n'
                 '\t    "%#x error %#x; %u event ring moves)\\n", uptime_ms() - start, phases[MIN(phase, 9u)], boot.error,\n'
                 '\t    phases[MIN(boot.failed_phase, 9u)], mhi_boot_ee(&boot), mhi_boot_state(&boot),\n'
-                '\t    rd(bar + boot.bhi + 0x2c), rd(bar + boot.bhi + 0x30), acks);',
+                '\t    rd(bar + boot.bhi + 0x2c), rd(bar + boot.bhi + 0x30), acks);\n'
+                '\tif (phase == MhiDone) {\n'
+                '\t\trddm_prepare(boot.bhie);\n'
+                '\t}',
                 '\tlast = phase;\n'
                 '\tuint64_t hb = uptime_ms();\n'
                 '\tstart = since = hb;\n'
@@ -1342,7 +1488,20 @@ def main():
                 '\t    phases[MIN(phase, 9u)], boot.error, phases[MIN(boot.failed_phase, 9u)], mhi_boot_ee(&boot),\n'
                 '\t    mhi_boot_state(&boot), rd(bar + boot.bhi + 0x2c), rd(bar + boot.bhi + 0x30),\n'
                 '\t    rd(bar + boot.bhi + 0x34), rd(bar + boot.bhi + 0x38), rd(bar + boot.bhi + 0x3c),\n'
-                '\t    rd(bar + boot.bhie + MHI_BHIE_TXVECSTATUS), acks);',
+                '\t    rd(bar + boot.bhie + MHI_BHIE_TXVECSTATUS), acks);\n'
+                '\tif (phase != MhiDone && (boot.error == MhiErrRddm || boot.error == MhiErrSysErr || mhi_boot_ee(&boot) == MhiEeRddm)) {\n'
+                '\t\trddm_collect();\n'
+                '\t}',
+            ),
+            (
+                '\tfor (start = uptime_ms(); commands_done == before && uptime_ms() - start < 2000;) {\n'
+                '\t\tevents(0);\n'
+                '\t\tms(5);\n'
+                '\t}',
+                '\tfor (start = uptime_ms(); commands_done == before && mhi_pcie_radio_ready() && uptime_ms() - start < 2000;) {\n'
+                '\t\tevents(0);\n'
+                '\t\tms(5);\n'
+                '\t}',
             ),
         ],
         "bixi-wcn7860-mhi-fw-regs",
@@ -2213,7 +2372,7 @@ def main():
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage3.2e"
+        env["LOADER_VERSION"] = "bixi-stage3.2f"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")
