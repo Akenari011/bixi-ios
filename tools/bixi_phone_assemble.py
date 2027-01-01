@@ -67,19 +67,14 @@ def fmt_progress_bar(label: str, done: int, total: int, elapsed: float) -> str:
     if total > 0:
         pct = min(100.0, done * 100.0 / total)
         mb_tot = total / (1 << 20)
-        filled = int(pct / 5.0)
-        bar = "#" * filled + "-" * (20 - filled)
-        if speed > 0.05 and done < total:
-            eta_s = int((total - done) / (speed * (1 << 20)))
-            eta = f"{eta_s // 60:02d}:{eta_s % 60:02d}"
-        else:
-            eta = "--:--"
-        return f"\r  {label} [{bar}] {pct:5.1f}% | {mb_done:7.1f}/{mb_tot:7.1f} MiB | {speed:5.1f} MB/s | ETA {eta}  "
-    return f"\r  {label} {mb_done:7.1f} MiB | {speed:5.1f} MB/s  "
+        filled = int(pct / 10.0)
+        bar = "#" * filled + "-" * (10 - filled)
+        return f"\r{label} [{bar}] {pct:4.1f}% {mb_done:.0f}/{mb_tot:.0f}M {speed:.1f}M/s  "
+    return f"\r{label} {mb_done:.0f}M {speed:.1f}M/s  "
 
 
 class FileProgressMonitor:
-    """Background 1 Hz live progress bar tracking a growing output file."""
+    """Background 1 Hz compact live progress bar for portrait phone terminals."""
 
     def __init__(self, path: Path, total_bytes: int, label: str):
         self.path = path
@@ -99,23 +94,23 @@ class FileProgressMonitor:
         self.thread.join(timeout=2.0)
         cur = self.path.stat().st_size if self.path.exists() else 0
         elapsed = max(0.01, time.monotonic() - self.t0)
-        # Speed based on bytes transferred in this session
         sess = max(0, cur - self.base_bytes)
         mb_done = cur / (1 << 20)
         speed = (sess / elapsed) / (1 << 20) if elapsed > 0.2 else 0.0
+        status = "ERR" if exc_type else "OK"
         if self.total > 0:
             pct = min(100.0, cur * 100.0 / self.total)
-            filled = int(pct / 5.0)
-            bar = "#" * filled + "-" * (20 - filled)
+            filled = int(pct / 10.0)
+            bar = "#" * filled + "-" * (10 - filled)
             sys.stdout.write(
-                f"\r  {self.label} [{bar}] {pct:5.1f}% | {mb_done:7.1f}/{self.total / (1 << 20):7.1f} MiB | {speed:5.1f} MB/s | DONE    \n"
+                f"\r{self.label} [{bar}] {pct:4.1f}% {mb_done:.0f}/{self.total / (1 << 20):.0f}M {speed:.1f}M/s {status}   \n"
             )
         else:
-            sys.stdout.write(f"\r  {self.label} {mb_done:7.1f} MiB | {speed:5.1f} MB/s | DONE    \n")
+            sys.stdout.write(f"\r{self.label} {mb_done:.0f}M {speed:.1f}M/s {status}   \n")
         sys.stdout.flush()
 
     def _run(self):
-        while not self.stop_evt.wait(0.8):
+        while not self.stop_evt.wait(1.0):
             cur = self.path.stat().st_size if self.path.exists() else 0
             elapsed = max(0.01, time.monotonic() - self.t0)
             sess = max(0, cur - self.base_bytes)
@@ -124,16 +119,11 @@ class FileProgressMonitor:
             if self.total > 0:
                 pct = min(100.0, cur * 100.0 / self.total)
                 mb_tot = self.total / (1 << 20)
-                filled = int(pct / 5.0)
-                bar = "#" * filled + "-" * (20 - filled)
-                if speed > 0.05 and cur < self.total:
-                    eta_s = int((self.total - cur) / (speed * (1 << 20)))
-                    eta = f"{eta_s // 60:02d}:{eta_s % 60:02d}"
-                else:
-                    eta = "--:--"
-                line = f"\r  {self.label} [{bar}] {pct:5.1f}% | {mb_done:7.1f}/{mb_tot:7.1f} MiB | {speed:5.1f} MB/s | ETA {eta}  "
+                filled = int(pct / 10.0)
+                bar = "#" * filled + "-" * (10 - filled)
+                line = f"\r{self.label} [{bar}] {pct:4.1f}% {mb_done:.0f}/{mb_tot:.0f}M {speed:.1f}M/s  "
             else:
-                line = f"\r  {self.label} {mb_done:7.1f} MiB | {speed:5.1f} MB/s  "
+                line = f"\r{self.label} {mb_done:.0f}M {speed:.1f}M/s  "
             sys.stdout.write(line)
             sys.stdout.flush()
 
@@ -207,19 +197,91 @@ def find_7z(explicit: str | None) -> str:
     raise SystemExit("ERROR: 7zz/7z not found (pass --seven-zip PATH)")
 
 
+def fetch_aea_key_bytes(raw_aea: Path) -> bytes:
+    """Unwrap Apple AEA1 symmetric key via HPKE (RFC 9180) with retry + curl fallback."""
+    import re
+    from cryptography.hazmat.primitives import hashes, hmac as chmac, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    with open(raw_aea, "rb") as f:
+        head = f.read(65536)
+    m_url = re.search(rb"https://wkms-public\.apple\.com/fcs-keys/[A-Za-z0-9_+/-]+=*", head)
+    m_resp = re.search(rb'\{"enc-request"[^}]*\}', head)
+    if not m_url or not m_resp:
+        raise RuntimeError(f"{raw_aea.name}: missing wkms fcs-key URL or fcs-response in AEA header")
+
+    url = m_url.group().decode("ascii")
+    response = json.loads(m_resp.group())
+
+    pem = None
+    last_err = None
+    for attempt in range(1, 5):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                pem = r.read()
+            if pem and b"PRIVATE KEY" in pem:
+                break
+        except Exception as e:
+            last_err = f"urllib attempt {attempt}: {e}"
+            # Fallback to Android's native curl (uses bionic DNS & system TLS stack)
+            curl_bin = shutil.which("curl")
+            if curl_bin:
+                cp = subprocess.run([curl_bin, "-fsSL", "--max-time", "30", url], capture_output=True)
+                if cp.returncode == 0 and b"PRIVATE KEY" in cp.stdout:
+                    pem = cp.stdout
+                    break
+                last_err += f" | curl rc={cp.returncode}: {cp.stderr.decode('utf-8', 'replace').strip()}"
+            time.sleep(2)
+    if not pem or b"PRIVATE KEY" not in pem:
+        raise RuntimeError(f"Failed to fetch Apple public key from {url}: {last_err}")
+
+    sk = serialization.load_pem_private_key(pem, None)
+    enc = base64.b64decode(response["enc-request"])
+    ct = base64.b64decode(response["wrapped-key"])
+
+    def extract(salt, ikm):
+        h = chmac.HMAC(salt or b"\0" * 32, hashes.SHA256())
+        h.update(ikm)
+        return h.finalize()
+
+    def expand(prk, info, length):
+        out, t, i = b"", b"", 1
+        while len(out) < length:
+            h = chmac.HMAC(prk, hashes.SHA256())
+            h.update(t + info + bytes([i]))
+            t = h.finalize()
+            out += t
+            i += 1
+        return out[:length]
+
+    def labeled_extract(suite, salt, label, ikm):
+        return extract(salt, b"HPKE-v1" + suite + label + ikm)
+
+    def labeled_expand(suite, prk, label, info, length):
+        return expand(prk, length.to_bytes(2, "big") + b"HPKE-v1" + suite + label + info, length)
+
+    kem_suite = b"KEM" + (0x10).to_bytes(2, "big")
+    pk_e = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), enc)
+    dh = sk.exchange(ec.ECDH(), pk_e)
+    pk_rm = sk.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    eae_prk = labeled_extract(kem_suite, b"", b"eae_prk", dh)
+    shared = labeled_expand(kem_suite, eae_prk, b"shared_secret", enc + pk_rm, 32)
+    suite = b"HPKE" + (0x10).to_bytes(2, "big") + (1).to_bytes(2, "big") + (2).to_bytes(2, "big")
+    context = b"\0" + labeled_extract(suite, b"", b"psk_id_hash", b"") + labeled_extract(suite, b"", b"info_hash", b"")
+    secret = labeled_extract(suite, shared, b"secret", b"")
+    key = labeled_expand(suite, secret, b"key", context, 32)
+    nonce = labeled_expand(suite, secret, b"base_nonce", context, 12)
+    return AESGCM(key).decrypt(nonce, ct, b"")
+
+
 def decrypt_aea_inproc(release_dir: Path, raw_aea: Path, out_dmg: Path, lzfse_lib: str | None) -> None:
-    """Invoke upstream tools/ipsw/aea.py in-process with explicit liblzfse.so.1 override."""
+    """Invoke upstream tools/ipsw/aea.py in-process with resilient key fetch & liblzfse override."""
     ipsw_dir = str(release_dir / "tools" / "ipsw")
     if ipsw_dir not in sys.path:
         sys.path.insert(0, ipsw_dir)
 
-    key_b64 = subprocess.run(
-        [sys.executable, str(release_dir / "tools/ipsw/aea-key.py"), str(raw_aea)],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    key_bytes = base64.b64decode(key_b64)
+    key_bytes = fetch_aea_key_bytes(raw_aea)
 
     orig_find = ctypes.util.find_library
 
