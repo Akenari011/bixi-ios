@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.5.1-stage3-zerocopy-fix}"
+BIXI_TAG="${BIXI_TAG:-v0.5.2-stage3-audio-8gb}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -199,6 +199,7 @@ run_py "${WORK}/bixi_phone_assemble.py" build-payload \
     --zap /odm/firmware/gen80000_zap.mbn \
     --iris /odm/firmware/vpu35_4v.mbn \
     --seven-zip "${ENV_DIR}/7zz-musl.sh" \
+    --memsize 200000000 \
     --cmdline "${CMDLINE}" \
     -o "${OUT_DIR}"
 
@@ -212,7 +213,7 @@ mount -t vfat -o rw /dev/block/by-name/win_esp "${ESP_MNT}"
 mkdir -p "${ESP_MNT}/EFI/bixi-ios"
 cp "${WORK}/loader-bixi.efi"      "${ESP_MNT}/EFI/bixi-ios/loader-bixi.efi"
 cp "${OUT_DIR}/bixi-xnu.payload"  "${ESP_MNT}/EFI/bixi-ios/bixi-xnu.payload"
-rm -f "${ESP_MNT}/EFI/bixi-ios/bixi_xnu_last.log"
+rm -f "${ESP_MNT}/bixi-xnu.payload" "${ESP_MNT}/EFI/bixi-ios/bixi_xnu_last.log"
 sync
 ls -lh "${ESP_MNT}/EFI/bixi-ios/"
 sha256sum "${ESP_MNT}/EFI/bixi-ios/loader-bixi.efi" "${ESP_MNT}/EFI/bixi-ios/bixi-xnu.payload"

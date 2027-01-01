@@ -771,6 +771,15 @@ def main():
         "bixi-island-prefer-dma12-pipes",
     )
 
+    # 16. Xiaomi MIX Flip 2 (bixi) triple Cirrus Logic CS35L43 smart amplifier overlay:
+    #     Replaces K90 dual TFA9865 driver with verified bixi B/TF/TB CS35L43 driver on hub_i2c0
+    #     (0x40 RST=GPIO83, 0x41 RST=GPIO107, 0x42 RST=GPIO118, ldob15 1.8V, I2S 48kHz 32-bit stereo).
+    shutil.copy2(
+        os.path.join(ROOT, "tools/bixi_cs35l43_amp.c"),
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_audio_amp.c"),
+    )
+    print("  [INSTALLED] bixi-cs35l43-amp -> xnu/files/bsd/dev/annibale/annibale_audio_amp.c")
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()

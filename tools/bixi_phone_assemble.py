@@ -641,9 +641,11 @@ def cmd_build_payload(args) -> None:
         payload_out = out_dir / "bixi-xnu.payload"
         mkpayload_py = release_dir / "hackios-xnu-kernel/xnuloader/mkpayload.py"
         cmdline = args.cmdline or DEFAULT_BIXI_CMDLINE
+        memsize = (args.memsize or "200000000").lower().replace("0x", "")
         say(f"Packaging final Stage 2 XNUP payload -> {payload_out}...")
+        say(f"  memsize: 0x{memsize}")
         say(f"  cmdline: {cmdline}")
-        run_checked([
+        mkp_cmd = [
             sys.executable, mkpayload_py,
             "-o", payload_out,
             f"kernel={kernel_path}",
@@ -651,7 +653,10 @@ def cmd_build_payload(args) -> None:
             f"ramdisk={root_apfs}",
             "--identity", "v57",
             "--cmdline", cmdline,
-        ])
+        ]
+        if memsize:
+            mkp_cmd += ["--memsize", memsize]
+        run_checked(mkp_cmd)
 
         psz = payload_out.stat().st_size
         if psz > (128 << 20):
@@ -686,6 +691,7 @@ def main() -> None:
     p.add_argument("--zap", default="/odm/firmware/gen80000_zap.mbn")
     p.add_argument("--iris", default="/odm/firmware/vpu35_4v.mbn")
     p.add_argument("--seven-zip", default=None)
+    p.add_argument("--memsize", default="200000000", help="Hex XNU RAM window (default 0x200000000 = 8 GB)")
     p.add_argument("--cmdline", default=DEFAULT_BIXI_CMDLINE)
     p.add_argument("-o", "--output", required=True)
 
