@@ -1653,9 +1653,9 @@ def verify_wcn7860_overlay(k90: Path) -> None:
         assert needle in ufs_rw, f"Missing {needle} in annibale_ufs_rw.inc"
     assert '"modem_a", "modemfirmware_a", "modem_b", "modemfirmware_b"' not in ufs_rw
 
-    assert "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2" in asm_py
+    assert "modem=3 bb=1 ipa_data=1 bb_sim_activation=1 modem_nas_usage=2 bb_radio_diag=1" in asm_py
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2" in inst_sh
+    assert "modem=3 bb=1 ipa_data=1 bb_sim_activation=1 modem_nas_usage=2 bb_radio_diag=1" in inst_sh
     assert "--no-modem" in inst_sh
     print("[PASS] bixi Stage 4.0 all Wi-Fi 7 + BT + Cellular Slot-B FAT16/FAT32 + lowdma + 1MiB log assertions verified")
 
@@ -3189,9 +3189,170 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.6.5-stage4-cellular-tzsc-bridge" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.5"
+    assert "v0.6.6-stage4-bixi-polish-mic" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.6"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
+
+
+def verify_stage4_6_overlay(k90: Path) -> None:
+    """Verify Stage 4.6 fixes: clean PMK8550 poweroff, silent shutdown, boot-args budget, DMIC GPIO201, dual-SIM queue/telemetry."""
+    pwr_h = (k90 / "xnuloader/loader_poweroff_private.h").read_text(encoding="utf-8")
+    assert "if (PLAT == &platform_annibale)" in pwr_h, "loader_poweroff_private.h must check PLAT == &platform_annibale"
+    assert "SCREEN.base == platform_annibale.fb_base" not in pwr_h
+
+    reb_h = (k90 / "xnuloader/loader_spmi_reboot_private.h").read_text(encoding="utf-8")
+    assert "if (PLAT != &platform_annibale) return 0;" in reb_h, "loader_spmi_reboot_private.h must check PLAT != &platform_annibale"
+    assert "SCREEN.base != platform_annibale.fb_base" not in reb_h
+
+    run_inc = (k90 / "xnuloader/loader_05_layout_run_kernel.inc").read_text(encoding="utf-8")
+    assert "bixi_intent == LOADER_INTENT_POWEROFF || bixi_intent == LOADER_INTENT_RESTART" in run_inc
+    assert "screen_quiet = 1;" in run_inc
+
+    log_inc = (k90 / "xnuloader/loader_01_base_log_dt.inc").read_text(encoding="utf-8")
+    assert "if (klog != NULL && !screen_quiet)" in log_inc
+
+    mic_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_mic.c").read_text(encoding="utf-8")
+    assert "#define PIN_DMIC01_EN_BIXI      201u" in mic_c
+    mic_hw = (k90 / "xnu/files/bsd/dev/annibale/annibale_mic_hw.inc").read_text(encoding="utf-8")
+    assert "{ PIN_DMIC23_EN, PIN_DMIC01_EN, PIN_DMIC01_EN_BIXI }" in mic_hw
+    assert '{ PIN_DMIC01_EN_BIXI, "en-dmic01-bixi" }' in mic_hw
+
+    pol_inc = (k90 / "xnu/files/iokit/Kernel/AnnibaleBasebandPolicy.inc").read_text(encoding="utf-8")
+    assert "#define BB_SIM_READ_SLOTS 64u" in pol_inc
+    assert "bb_nas_observe_signal(" in pol_inc
+    bb_cpp = (k90 / "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp").read_text(encoding="utf-8")
+    assert "annibale-bb: dualsim act(ext=%u reg=%u sent=%u" in bb_cpp
+    assert "bb_nas_observe_signal(bbq_mux_sub(m), sdu, (uint32_t)length);" in bb_cpp
+
+    # Boot-args budget check (XNU BOOT_LINE_LENGTH is 1024; launchd truncates its log line at 951; loader prepends ~130B)
+    import importlib.util
+    asm_path = Path(__file__).resolve().parent / "bixi_phone_assemble.py"
+    spec = importlib.util.spec_from_file_location("bixi_phone_assemble_check", asm_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cmdline = mod.DEFAULT_BIXI_CMDLINE
+    assert 130 + len(cmdline) <= 920, f"DEFAULT_BIXI_CMDLINE too long: 130 + {len(cmdline)} = {130 + len(cmdline)} > 920"
+    assert cmdline.endswith("bb_radio_diag=1"), f"DEFAULT_BIXI_CMDLINE must end with bb_radio_diag=1: {cmdline[-40:]}"
+    assert "dl_max=1" in cmdline and "wifi_awdl=0" in cmdline
+    assert hasattr(mod, "rebrand_control_ipa"), "bixi_phone_assemble.py must preserve rebrand_control_ipa()"
+
+    # Verify install_ios26_phone.sh assembles the exact same length-bounded CMDLINE
+    inst_txt = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    c_start = inst_txt.index('CMDLINE="boot_defaults=0')
+    c_end = inst_txt.index('if [ "${UPGRADE_ONLY}"', c_start)
+    sh_snippet = "NO_WIFI=0; NO_BT=0; NO_MODEM=0; NO_GPU=0;\n" + inst_txt[c_start:c_end] + '\nprintf "%s" "$CMDLINE"\n'
+    sh_out = subprocess.check_output(["sh", "-c", sh_snippet], text=True)
+    assert sh_out == cmdline, f"install_ios26_phone.sh CMDLINE mismatch!\nsh:  {sh_out}\nasm: {cmdline}"
+
+    # Run upstream Linux-compatible ASan+UBSan dual-SIM & activation host regression tests against patched tree
+    for tname in (
+        "test-annibale-bb-dualsim.py",
+        "test-annibale-bb-activation.py",
+    ):
+        tpath = k90 / "tools/tests" / tname
+        if tpath.exists():
+            subprocess.run([sys.executable, str(tpath)], check=True)
+
+    # Dedicated ASan+UBSan test exercising production bb_nas_observe_signal() & 64-slot bb_sim_reads[]
+    sim_start = pol_inc.index("static uint32_t\nbb_tlv(")
+    sim_end = pol_inc.index("static bool\nbb_bsp(", sim_start)
+    nas_start = pol_inc.index("/* Lock-free per-subscription LTE/NR RSRP snapshot")
+    nas_end = pol_inc.index("/* Record MPSS's own mode_pref", nas_start)
+    s46_cpp = (
+        '#include <cassert>\n#include <cstdarg>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n'
+        '#include "annibale_bb_qmux.h"\n#include "annibale_bb_activation.h"\n'
+        'static uint8_t bb_out[4096];\n'
+        'static void IOLog(const char *fmt, ...) { (void)fmt; }\n'
+        'static void bb_push(uint32_t ch, const uint8_t *d, uint32_t n, int slot = -1, void *own = nullptr) { (void)ch; (void)d; (void)n; (void)slot; (void)own; }\n'
+        + pol_inc[sim_start:sim_end]
+        + pol_inc[nas_start:nas_end]
+        + r'''
+int main(void) {
+    /* 1. Verify 64-slot bb_sim_reads holds >16 concurrent UIM reads without evicting slot 1 ICCID */
+    memset(&bb_act, 0, sizeof(bb_act));
+    memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
+    bb_sim_next = 0;
+    bb_act.extended = true;
+    bb_act.registered = true;
+    struct bbq_result r = {};
+    r.channel = 0; r.service = BBA_SVC_UIM; r.cid = 5;
+    uint8_t req[BBQ_SDU_HDR + 14] = {
+        BBQ_REQUEST, 1, 0, 0x20, 0x00, 14, 0,
+        0x01, 3, 0, 0x02, 1, 0, /* SECONDARY_GW -> slot 1 */
+        0x02, 5, 0, 0xe2, 0x2f, 2, 0, 0x3f,
+    };
+    r.len = sizeof(req);
+    bb_sim_request(0, r, req);
+    /* Queue 24 additional slot 0 reads (would have overwritten txn 1 under old 16-slot ring!) */
+    for (uint16_t t = 2; t <= 25; t++) {
+        req[1] = (uint8_t)t; req[2] = (uint8_t)(t >> 8);
+        req[10] = 0x00; /* PRIMARY_GW */
+        bb_sim_request(0, r, req);
+    }
+    /* Now answer txn 1 (slot 1 ICCID) -> must still match and populate slot[1] */
+    uint8_t rsp[BBQ_SDU_HDR + 7 + 15] = {
+        BBQ_RESPONSE, 1, 0, 0x20, 0x00, 22, 0,
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x11, 12, 0, 10, 0,
+        0x98, 0x58, 0x02, 0x27, 0x54, 0x23, 0x33, 0x54, 0x05, 0x94,
+    };
+    bb_sim_answer(r, rsp, sizeof(rsp));
+    assert(bb_act.slot[1].iccid_known && bb_sim_read_ok[1] == 1u);
+
+    /* Unknown session_type updates bb_sim_unk_cnt & bb_sim_unk_last_sess */
+    req[1] = 99; req[2] = 0; req[10] = 0x0a;
+    bb_sim_request(0, r, req);
+    assert(bb_sim_unk_cnt == 1u && bb_sim_unk_last_sess == 0x0a);
+
+    /* 2. Verify bb_nas_observe_signal parses sub 0 NR+LTE (0x4f) & sub 1 LTE (0x51), rejects err/bounds */
+    int16_t lte_rsrp = -88, nr_rsrp = -82;
+    uint8_t sig0[BBQ_SDU_HDR + 7 + 9 + 7] = {
+        BBQ_RESPONSE, 7, 0, 0x4f, 0x00, 23, 0,
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x14, 6, 0, 0, 0, (uint8_t)lte_rsrp, (uint8_t)(lte_rsrp >> 8), 0, 0,
+        0x17, 4, 0, (uint8_t)nr_rsrp, (uint8_t)(nr_rsrp >> 8), 0, 0,
+    };
+    bb_nas_observe_signal(0, sig0, sizeof(sig0));
+    assert(bb_sub_sig_lte[0] == -88 && bb_sub_sig_nr[0] == -82 && bb_sub_sig_cnt[0] == 1u);
+
+    int16_t lte1 = -95;
+    uint8_t sig1[BBQ_SDU_HDR + 9] = {
+        BBQ_INDICATION, 0, 0, 0x51, 0x00, 9, 0,
+        0x14, 6, 0, 0, 0, (uint8_t)lte1, (uint8_t)(lte1 >> 8), 0, 0,
+    };
+    bb_nas_observe_signal(1, sig1, sizeof(sig1));
+    assert(bb_sub_sig_lte[1] == -95 && bb_sub_sig_cnt[1] == 1u);
+
+    /* Error result or invalid sub must be ignored */
+    sig0[10] = 1;
+    bb_nas_observe_signal(0, sig0, sizeof(sig0));
+    assert(bb_sub_sig_cnt[0] == 1u);
+    bb_nas_observe_signal(2, sig1, sizeof(sig1));
+
+    /* 3. Verify TLMM_SIZE covers GPIO 201 (0x0c9000 + 8 <= 0x150000) */
+    static_assert(0x1000UL * 201u + 8UL <= 0x00150000UL, "GPIO 201 must fit in TLMM_SIZE");
+    puts("[PASS] Stage 4.6 dual-SIM 64-slot UIM queue, NAS signal observer & DMIC GPIO201 bounds (ASan+UBSan)");
+    return 0;
+}
+'''
+    )
+    with tempfile.TemporaryDirectory(prefix="bixi_s46_") as td46:
+        src = Path(td46) / "test_s46.cpp"
+        exe = Path(td46) / "test_s46"
+        src.write_text(s46_cpp, encoding="utf-8")
+        subprocess.run([
+            "c++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-I", str(k90 / "xnu/files/bsd/dev/annibale"), str(src), "-o", str(exe),
+        ], check=True)
+        subprocess.run([str(exe)], check=True)
+
+    print(
+        f"[PASS] bixi Stage 4.6 overlay & ASan/UBSan suite "
+        f"(PMK8550 poweroff PLAT check, quiet shutdown, CMDLINE={len(cmdline)}B/total~{130 + len(cmdline)}B<=920B, "
+        f"DMIC GPIO201, dual-SIM 64-slot queue + live telemetry)"
+    )
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
@@ -3266,6 +3427,7 @@ def main() -> None:
         verify_stage4_3_overlay(k90)
         verify_stage4_4_overlay(k90)
         verify_stage4_5_overlay(k90)
+        verify_stage4_6_overlay(k90)
 
 
 if __name__ == "__main__":

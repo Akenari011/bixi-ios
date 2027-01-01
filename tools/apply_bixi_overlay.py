@@ -3137,6 +3137,36 @@ def main():
                 '\t    "annibale-bb: live radio nas0=%d/%u nas1=%d/%u dms=%d(sets=%u) stops=%u ipa=%d ssr(run=%d off=%d cr=%u rs=%u \'%s\')\\n",\n'
                 '\t    nas0, rat0, nas1, rat1, dms_m, dms_s, stops, annibale_ipa_data_ready() ? 1 : 0,\n'
                 '\t    m_run, m_off, m_cr, m_rs, ssr_buf));\n'
+                '\t{\n'
+                '\t\tunsigned a_ext = __atomic_load_n(&bb_act.extended, __ATOMIC_RELAXED) ? 1u : 0u;\n'
+                '\t\tunsigned a_reg = __atomic_load_n(&bb_act.registered, __ATOMIC_RELAXED) ? 1u : 0u;\n'
+                '\t\tuint32_t a_sent = __atomic_load_n(&bb_act.sent, __ATOMIC_RELAXED);\n'
+                '\t\tunsigned s0_ic = __atomic_load_n(&bb_act.slot[0].iccid_known, __ATOMIC_RELAXED) ? 1u : 0u;\n'
+                '\t\tunsigned s0_im = __atomic_load_n(&bb_act.slot[0].imsi_known, __ATOMIC_RELAXED) ? 1u : 0u;\n'
+                '\t\tunsigned s1_ic = __atomic_load_n(&bb_act.slot[1].iccid_known, __ATOMIC_RELAXED) ? 1u : 0u;\n'
+                '\t\tunsigned s1_im = __atomic_load_n(&bb_act.slot[1].imsi_known, __ATOMIC_RELAXED) ? 1u : 0u;\n'
+                '\t\tuint32_t ok0 = __atomic_load_n(&bb_sim_read_ok[0], __ATOMIC_RELAXED);\n'
+                '\t\tuint32_t ok1 = __atomic_load_n(&bb_sim_read_ok[1], __ATOMIC_RELAXED);\n'
+                '\t\tuint32_t abs0 = __atomic_load_n(&bb_sim_absent_clears[0], __ATOMIC_RELAXED);\n'
+                '\t\tuint32_t abs1 = __atomic_load_n(&bb_sim_absent_clears[1], __ATOMIC_RELAXED);\n'
+                '\t\tuint32_t unk_c = __atomic_load_n(&bb_sim_unk_cnt, __ATOMIC_RELAXED);\n'
+                '\t\tint unk_s = __atomic_load_n(&bb_sim_unk_last_sess, __ATOMIC_RELAXED);\n'
+                '\t\tunsigned cs0 = (unsigned)__atomic_load_n(&bb_serving[0].cs, __ATOMIC_RELAXED);\n'
+                '\t\tunsigned ps0 = (unsigned)__atomic_load_n(&bb_serving[0].ps, __ATOMIC_RELAXED);\n'
+                '\t\tunsigned cs1 = (unsigned)__atomic_load_n(&bb_serving[1].cs, __ATOMIC_RELAXED);\n'
+                '\t\tunsigned ps1 = (unsigned)__atomic_load_n(&bb_serving[1].ps, __ATOMIC_RELAXED);\n'
+                '\t\tint sl0 = __atomic_load_n(&bb_sub_sig_lte[0], __ATOMIC_RELAXED);\n'
+                '\t\tint sn0 = __atomic_load_n(&bb_sub_sig_nr[0], __ATOMIC_RELAXED);\n'
+                '\t\tuint32_t sc0 = __atomic_load_n(&bb_sub_sig_cnt[0], __ATOMIC_RELAXED);\n'
+                '\t\tint sl1 = __atomic_load_n(&bb_sub_sig_lte[1], __ATOMIC_RELAXED);\n'
+                '\t\tint sn1 = __atomic_load_n(&bb_sub_sig_nr[1], __ATOMIC_RELAXED);\n'
+                '\t\tuint32_t sc1 = __atomic_load_n(&bb_sub_sig_cnt[1], __ATOMIC_RELAXED);\n'
+                '\t\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
+                '\t\t    "annibale-bb: dualsim act(ext=%u reg=%u sent=%u s0=%u/%u s1=%u/%u ok=%u/%u abs=%u/%u unk=%u/%d) "\n'
+                '\t\t    "nas(s0=%u/%u s1=%u/%u) sig(s0=%d/%d#%u s1=%d/%d#%u)\\n",\n'
+                '\t\t    a_ext, a_reg, a_sent, s0_ic, s0_im, s1_ic, s1_im, ok0, ok1, abs0, abs1, unk_c, unk_s,\n'
+                '\t\t    cs0, ps0, cs1, ps1, sl0, sn0, sc0, sl1, sn1, sc1));\n'
+                '\t}\n'
                 '\tpos = bixi_snap_append(cap, pos, snprintf(dst + pos, cap - pos,\n'
                 '\t    "annibale-bb: diag ufs_native=%d qtee(rdy=%d pfm=%llu/%llu/%llu res=%d rpmb=%llu fs=%llu time=%llu) "\n'
                 '\t    "qteels(req=%u ok=%u rc=%d st=%u) ipa(st=%d stop=%d dpm=%d qmi=%d)\\n",\n'
@@ -3202,6 +3232,17 @@ def main():
                 '\tIOFreeData(aux, 1536u);\n'
                 '\tIOFreeData(qext, sizeof(*qext));\n'
                 '\treturn pos;',
+            ),
+            (
+                '\t\t\tif (r.service == BBQ_SERVICE_NAS) {\n'
+                '\t\t\t\tbb_nas_serving(bbq_mux_sub(m), r.slot, sdu, (uint32_t)length);\n'
+                '\t\t\t\tbb_nas_observe_pref(bbq_mux_sub(m), sdu, (uint32_t)length);\n'
+                '\t\t\t}',
+                '\t\t\tif (r.service == BBQ_SERVICE_NAS) {\n'
+                '\t\t\t\tbb_nas_serving(bbq_mux_sub(m), r.slot, sdu, (uint32_t)length);\n'
+                '\t\t\t\tbb_nas_observe_pref(bbq_mux_sub(m), sdu, (uint32_t)length);\n'
+                '\t\t\t\tbb_nas_observe_signal(bbq_mux_sub(m), sdu, (uint32_t)length);\n'
+                '\t\t\t}',
             ),
         ],
         "bixi-bb-report-radio-and-qtee-diag",
@@ -6134,11 +6175,224 @@ svc_tzsc_start(void)
         "bixi-qrtr-sticky-mpss-svcs",
     )
 
+    # 39. Stage 4.6: Fix bixi power-off & SPMI reboot platform detection.
+    #     K90's loader checked `SCREEN.base == platform_annibale.fb_base` (0xb8000000), which is
+    #     always false on bixi (GOP inner OLED framebuffer sits at 0xfc800000). Consequently,
+    #     loader_handle_poweroff() skipped PMK8550 pon_hlos@1300 PS_HOLD SHUTDOWN configuration,
+    #     PSCI_SYSTEM_OFF failed, and the phone stalled forever in loader_poweroff_halt() (wfe).
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_poweroff_private.h"),
+        [
+            (
+                '\tif (SCREEN.base == platform_annibale.fb_base) {',
+                '\tif (PLAT == &platform_annibale) {',
+            ),
+        ],
+        "bixi-poweroff-platform-check",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_spmi_reboot_private.h"),
+        [
+            (
+                '\tif (SCREEN.base != platform_annibale.fb_base) return 0;',
+                '\tif (PLAT != &platform_annibale) return 0;',
+            ),
+        ],
+        "bixi-spmi-reboot-platform-check",
+    )
+
+    # 40. Stage 4.6: Suppress 2 MiB text console log dump on normal iOS power-off / restart.
+    #     With ufs_native=1, kernel_resources_held is set on return, so write_logs() fell into
+    #     the `bio == NULL` path and printed the entire 2 MiB == KERNEL LOG == onto the OLED
+    #     screen on every shutdown. Set screen_quiet=1 immediately upon recognizing a clean
+    #     LOADER_INTENT_POWEROFF / LOADER_INTENT_RESTART return, and skip screen log echo when
+    #     screen_quiet is set (staged_data + native UFS blackbox remain 100% intact; panics and
+    #     exceptions still print normally).
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_05_layout_run_kernel.inc"),
+        [
+            (
+                '\tuint64_t reason = loader_ctx[CTX_REASON];\n'
+                '\tif (usb_handed_off) {',
+                '\tuint64_t reason = loader_ctx[CTX_REASON];\n'
+                '\tif ((reason == 0 || reason == LOADER_RETURN_DEVICE_HELD) &&\n'
+                '\t    (loader_ctx[CTX_ELR] & ~0xffULL) == LOADER_INTENT_MAGIC) {\n'
+                '\t\tuint64_t bixi_intent = loader_ctx[CTX_ELR] & 0xff;\n'
+                '\t\tif (bixi_intent == LOADER_INTENT_POWEROFF || bixi_intent == LOADER_INTENT_RESTART) {\n'
+                '\t\t\tscreen_quiet = 1;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tif (usb_handed_off) {',
+            ),
+        ],
+        "bixi-quiet-clean-shutdown",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_01_base_log_dt.inc"),
+        [
+            (
+                '\t\tif (klog != NULL) {\n'
+                '\t\t\tprint("\\n== KERNEL LOG ==\\n");',
+                '\t\tif (klog != NULL && !screen_quiet) {\n'
+                '\t\t\tprint("\\n== KERNEL LOG ==\\n");',
+            ),
+        ],
+        "bixi-no-klog-screen-spam-when-quiet",
+    )
+
+    # 41. Stage 4.6: bixi internal microphone (DMIC0/1 enable pin).
+    #     v0.6.5 on-device dmic pin probe showed dmic23dat (lpi gpio9) and dmic45dat (lpi gpio13)
+    #     streaming live ~50% PDM while dmic01dat (lpi gpio7) stayed stuck at 0/2000 (causing
+    #     DC rail -32768 / loudest sample 32768 on TX_CDC_DMA_TX_3 DEC1 DMIC0).
+    #     bixi DTS cdc_dmic_enable_pinctrl binds cdc_dmic01_enable_active to TLMM gpio201
+    #     (gpio182 = dmic23_en, gpio183 = dmic45_en). Drive gpio201 high alongside 182/183.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_mic.c"),
+        [
+            (
+                '#define PIN_DMIC23_EN           182u\n'
+                '#define PIN_DMIC01_EN           183u',
+                '#define PIN_DMIC23_EN           182u\n'
+                '#define PIN_DMIC01_EN           183u\n'
+                '#define PIN_DMIC01_EN_BIXI      201u /* bixi DTS cdc_dmic01_enable_active */',
+            ),
+        ],
+        "bixi-dmic01-gpio201-def",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_mic_hw.inc"),
+        [
+            (
+                '\tstatic const unsigned en_pins[] = { PIN_DMIC23_EN, PIN_DMIC01_EN };',
+                '\tstatic const unsigned en_pins[] = { PIN_DMIC23_EN, PIN_DMIC01_EN, PIN_DMIC01_EN_BIXI };',
+            ),
+            (
+                '\t\t\tstatic const struct { unsigned pin; const char *name; } en_probes[] = {\n'
+                '\t\t\t\t{ PIN_DMIC01_EN, "en-dmic01" }, { PIN_DMIC23_EN, "en-dmic23" },\n'
+                '\t\t\t};',
+                '\t\t\tstatic const struct { unsigned pin; const char *name; } en_probes[] = {\n'
+                '\t\t\t\t{ PIN_DMIC01_EN, "en-dmic01" }, { PIN_DMIC23_EN, "en-dmic23" },\n'
+                '\t\t\t\t{ PIN_DMIC01_EN_BIXI, "en-dmic01-bixi" },\n'
+                '\t\t\t};',
+            ),
+        ],
+        "bixi-dmic01-gpio201-drive",
+    )
+
+    # 42. Stage 4.6: Dual-SIM UIM read queue hardening (16 -> 64 slots) & lock-free per-sub
+    #     activation/signal telemetry (zero PII: flags & RSRP only, never ICCID/IMSI digits).
+    patch_file(
+        os.path.join(k90, "xnu/files/iokit/Kernel/AnnibaleBasebandPolicy.inc"),
+        [
+            (
+                'static struct {\n'
+                '\tuint8_t used, qmux, cid, sim_slot;\n'
+                '\tuint16_t txn, file;\n'
+                '} bb_sim_reads[16];\n'
+                'static uint32_t bb_sim_next;',
+                '#define BB_SIM_READ_SLOTS 64u\n'
+                'static struct {\n'
+                '\tuint8_t used, qmux, cid, sim_slot;\n'
+                '\tuint16_t txn, file;\n'
+                '} bb_sim_reads[BB_SIM_READ_SLOTS];\n'
+                'static uint32_t bb_sim_next;\n'
+                'static uint32_t bb_sim_read_ok[BBA_SLOTS];\n'
+                'static uint32_t bb_sim_absent_clears[BBA_SLOTS];\n'
+                'static uint32_t bb_sim_unk_cnt;\n'
+                'static int bb_sim_unk_last_sess = -1;',
+            ),
+            (
+                '\tif (sim_slot >= 0 && sim_slot < (int)BBA_SLOTS) {\n'
+                '\t\tbb_sim_reads[bb_sim_next++ % 16u] = {',
+                '\tif (sim_slot >= 0 && sim_slot < (int)BBA_SLOTS) {\n'
+                '\t\tbb_sim_reads[bb_sim_next++ % BB_SIM_READ_SLOTS] = {',
+            ),
+            (
+                '\t\tconst uint8_t *sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &slen);\n'
+                '\t\tif (logged_unknown++ < 8u) {\n'
+                '\t\t\tIOLog("annibale-bb: UIM read file 0x%x ignored: unknown session_type=%d\\n", file,\n'
+                '\t\t\t    sess != BBQ_NULL && slen >= 1u ? (int)sess[0] : -1);\n'
+                '\t\t}',
+                '\t\tconst uint8_t *sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &slen);\n'
+                '\t\tint st = sess != BBQ_NULL && slen >= 1u ? (int)sess[0] : -1;\n'
+                '\t\t__atomic_add_fetch(&bb_sim_unk_cnt, 1u, __ATOMIC_RELAXED);\n'
+                '\t\t__atomic_store_n(&bb_sim_unk_last_sess, st, __ATOMIC_RELAXED);\n'
+                '\t\tif (logged_unknown++ < 8u) {\n'
+                '\t\t\tIOLog("annibale-bb: UIM read file 0x%x ignored: unknown session_type=%d\\n", file, st);\n'
+                '\t\t}',
+            ),
+            (
+                '\t\t\tif ((absent & (1u << s)) != 0 && (bb_act.slot[s].iccid_known || bb_act.slot[s].imsi_known)) {\n'
+                '\t\t\t\tbb_act.slot[s].iccid_known = false;',
+                '\t\t\tif ((absent & (1u << s)) != 0 && (bb_act.slot[s].iccid_known || bb_act.slot[s].imsi_known)) {\n'
+                '\t\t\t\t__atomic_add_fetch(&bb_sim_absent_clears[s], 1u, __ATOMIC_RELAXED);\n'
+                '\t\t\t\tbb_act.slot[s].iccid_known = false;',
+            ),
+            (
+                '\t\tmemcpy(have, value, size);\n'
+                '\t\t*known = true;\n'
+                '\t\tbb_activation_indicate();',
+                '\t\tmemcpy(have, value, size);\n'
+                '\t\t*known = true;\n'
+                '\t\t__atomic_add_fetch(&bb_sim_read_ok[q.sim_slot], 1u, __ATOMIC_RELAXED);\n'
+                '\t\tbb_activation_indicate();',
+            ),
+            (
+                '/* Record MPSS\'s own mode_pref (TLV 0x11) from successful NAS 0x34 responses so 4G/5G toggles preserve supported RAT bits. */',
+                '/* Lock-free per-subscription LTE/NR RSRP snapshot from NAS 0x4f responses & 0x51 indications. */\n'
+                'static int bb_sub_sig_lte[BBQ_NAS_SUBS];\n'
+                'static int bb_sub_sig_nr[BBQ_NAS_SUBS];\n'
+                'static uint32_t bb_sub_sig_cnt[BBQ_NAS_SUBS];\n'
+                '\n'
+                'static void\n'
+                'bb_nas_observe_signal(unsigned sub, const uint8_t *sdu, uint32_t n)\n'
+                '{\n'
+                '\tif (sub >= BBQ_NAS_SUBS || n < BBQ_SDU_HDR) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tuint32_t tlen = bbq_rd16(sdu + 5);\n'
+                '\tuint32_t msg = bbq_rd16(sdu + 3);\n'
+                '\tif (BBQ_SDU_HDR + tlen != n) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tbool is_rsp = (sdu[0] == BBQ_RESPONSE && msg == 0x4fu);\n'
+                '\tbool is_ind = (sdu[0] == BBQ_INDICATION && msg == 0x51u);\n'
+                '\tif (!is_rsp && !is_ind) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tconst uint8_t *tlvs = sdu + BBQ_SDU_HDR;\n'
+                '\tuint32_t vlen = 0;\n'
+                '\tif (is_rsp) {\n'
+                '\t\tconst uint8_t *res = bbq_tlv(tlvs, tlen, 0x02u, &vlen);\n'
+                '\t\tif (res == NULL || vlen != 4u || bbq_rd16(res) != 0u || bbq_rd16(res + 2) != 0u) {\n'
+                '\t\t\treturn;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tconst uint8_t *lte = bbq_tlv(tlvs, tlen, 0x14u, &vlen);\n'
+                '\tif (lte != NULL && vlen >= 6u) {\n'
+                '\t\t__atomic_store_n(&bb_sub_sig_lte[sub], (int)(int16_t)bbq_rd16(lte + 2), __ATOMIC_RELAXED);\n'
+                '\t}\n'
+                '\tconst uint8_t *nr = bbq_tlv(tlvs, tlen, 0x17u, &vlen);\n'
+                '\tif (nr != NULL && vlen >= 4u) {\n'
+                '\t\t__atomic_store_n(&bb_sub_sig_nr[sub], (int)(int16_t)bbq_rd16(nr), __ATOMIC_RELAXED);\n'
+                '\t}\n'
+                '\t__atomic_add_fetch(&bb_sub_sig_cnt[sub], 1u, __ATOMIC_RELAXED);\n'
+                '}\n'
+                '\n'
+                '/* Record MPSS\'s own mode_pref (TLV 0x11) from successful NAS 0x34 responses so 4G/5G toggles preserve supported RAT bits. */',
+            ),
+        ],
+        "bixi-bb-dualsim-telemetry-and-queue64",
+    )
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage4.5"
+        env["LOADER_VERSION"] = "bixi-stage4.6"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")

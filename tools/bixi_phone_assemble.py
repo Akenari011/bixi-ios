@@ -73,14 +73,14 @@ DEFAULT_BIXI_CMDLINE = (
     "boot_defaults=0 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 "
     "autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 "
     "ufs=2 ufs_native=1 ufs_native_auto_hibern8=2 cpufreq=1 "
-    "adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 "
-    "adreno8_speed=14 adreno8_secure_preflight=4 gpu_log=0 gpu_coherent=1 metal=1 "
+    "adreno8=23 adreno8_keep=1 adreno8_pause=0 adreno8_watch=0 "
+    "adreno8_speed=14 adreno8_secure_preflight=4 gpu_coherent=1 metal=1 "
     "touchscreen=2 touch_poll_us=4000 buttons=1 battery=1 hv_haptic=4 "
-    "fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4 "
+    "fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4 "
     "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
     "pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0 wifi_card_sleep=0 "
     "bt=4 bt_no_ibs=1 bt_baud=3200000 "
-    "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2 bb_radio_diag=1"
+    "modem=3 bb=1 ipa_data=1 bb_sim_activation=1 modem_nas_usage=2 bb_radio_diag=1"
 )
 
 
