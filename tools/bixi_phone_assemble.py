@@ -1106,7 +1106,7 @@ def inject_bixi_oslog_dylib(staging: Path, oslog_dylib: str | None) -> bool:
     lib_dst = staging / "lib/libbixi-oslog.dylib"
     inject_conf = staging / "etc/inject.conf"
     entry_prefix = "/annibale/lib/libbixi-oslog.dylib "
-    entry_line = "/annibale/lib/libbixi-oslog.dylib audiomxd VoiceMemos CommCenter systemstatusd SpringBoard"
+    entry_line = "/annibale/lib/libbixi-oslog.dylib audiomxd VoiceMemos mediaserverd corespeechd CommCenter systemstatusd SpringBoard"
 
     existing_lines: list[str] = []
     if inject_conf.is_file():

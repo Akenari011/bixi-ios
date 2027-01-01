@@ -190,7 +190,7 @@ jobs:
           cp "$KBIN" out/mach.development.bixi
           xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fblocks \
             -dynamiclib -install_name /annibale/lib/libbixi-oslog.dylib \
-            -Wall -Wextra -Werror -Wl,-undefined,dynamic_lookup \
+            -Wall -Wextra -Werror -lobjc -Wl,-undefined,dynamic_lookup \
             -o out/libbixi-oslog.dylib tools/bixi_oslog_diag.c
           codesign --force --sign - out/libbixi-oslog.dylib
           codesign --verify --strict out/libbixi-oslog.dylib

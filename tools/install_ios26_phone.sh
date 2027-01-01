@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.6.8-stage4-bixi-userland-diag}"
+BIXI_TAG="${BIXI_TAG:-v0.6.9-stage4-bixi-diag-v2}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"

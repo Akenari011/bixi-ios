@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.6.8-stage4-bixi-userland-diag" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.8"
+    assert "v0.6.9-stage4-bixi-diag-v2" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.9"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -3536,7 +3536,7 @@ int main(void) {
 
 
 def verify_stage4_8_oslog_diag() -> None:
-    """Stage 4.8: ASan+UBSan test for tools/bixi_oslog_diag.c redaction/filtering & idempotent inject.conf wiring."""
+    """Stage 4.8/4.9: ASan+UBSan test for tools/bixi_oslog_diag.c filtering, sliding window, redaction & inject.conf."""
     tools_dir = Path(__file__).resolve().parent
     diag_c = tools_dir / "bixi_oslog_diag.c"
     assert diag_c.is_file(), "tools/bixi_oslog_diag.c missing"
@@ -3547,23 +3547,46 @@ def verify_stage4_8_oslog_diag() -> None:
         f'#include "{diag_c}"\n'
         r'''
 int main(void) {
-    /* Profile selection */
+    /* 1. Profile selection (7 target processes) */
     assert(bixi_select_profile("audiomxd") != NULL);
     assert(bixi_select_profile("VoiceMemos") != NULL);
+    assert(bixi_select_profile("mediaserverd") != NULL);
+    assert(bixi_select_profile("corespeechd") != NULL);
     assert(bixi_select_profile("CommCenter") != NULL);
     assert(bixi_select_profile("systemstatusd") != NULL);
     assert(bixi_select_profile("SpringBoard") != NULL);
     assert(bixi_select_profile("bluetoothd") == NULL);
     assert(bixi_select_profile(NULL) == NULL);
 
-    /* Keyword matching */
-    const struct bixi_diag_profile *am = bixi_select_profile("audiomxd");
-    assert(bixi_match_words("[VirtualAudio] EXCEPTION: could not get input device", am->keywords));
-    assert(!bixi_match_words("[VirtualAudio] unrelated heartbeat ok", am->keywords));
-    const struct bixi_diag_profile *cc = bixi_select_profile("CommCenter");
-    assert(bixi_match_words("[ct.sub] secondary slot 2 CUniq signal=-74", cc->keywords));
+    /* 2. Noise denylist blocks even ERROR/FAULT startup chatter */
+    const struct bixi_diag_profile *vm = bixi_select_profile("VoiceMemos");
+    assert(!bixi_should_emit_text(vm, true, 1, "[com.apple.iokit.cfplugin:default] no factories for plugin"));
+    assert(!bixi_should_emit_text(vm, true, 1, "[com.apple.iohid:default] IOCreatePlugInInterfaceForService:0xe00002c7"));
+    assert(bixi_should_emit_text(vm, true, 1, "[com.apple.voicememos] Recording failed: kAudioHardwareUnsupportedOperationError"));
 
-    /* Privacy redaction: IMEI(15), IMSI(15), ICCID(20), phone(11), MAC, while preserving 0x hex & short ints */
+    /* 3. Warmup skips non-error audiomxd startup chatter, passes after 18s and always passes real errors */
+    const struct bixi_diag_profile *am = bixi_select_profile("audiomxd");
+    assert(!bixi_should_emit_text(am, true, 2, "HALS_UCPlugIn::Construct_New: couldn't create the IUnknown interface"));
+    assert(!bixi_should_emit_text(am, false, 5, "[VirtualAudio] Routing setup during early boot"));
+    assert(bixi_should_emit_text(am, true, 5, "[VirtualAudio] EXCEPTION: could not get input device"));
+    assert(bixi_should_emit_text(am, false, 20, "[VirtualAudio] Routing PlayAndRecord could not get input device"));
+    assert(!bixi_should_emit_text(am, false, 20, "unrelated heartbeat ok"));
+
+    const struct bixi_diag_profile *cc = bixi_select_profile("CommCenter");
+    assert(bixi_should_emit_text(cc, false, 1, "[ct.sub] secondary slot 2 CUniq signal=-74"));
+
+    /* 4. Sliding window resets cleanly and never permanently silences late user actions */
+    struct bixi_rate_window rw;
+    memset(&rw, 0, sizeof(rw));
+    for (unsigned i = 0; i < 3; i++) {
+        assert(bixi_window_allow(&rw, 100u, 5u, 3u));
+    }
+    assert(!bixi_window_allow(&rw, 102u, 5u, 3u));
+    assert(rw.win_dropped == 1u);
+    assert(bixi_window_allow(&rw, 105u, 5u, 3u));
+    assert(rw.win_count == 1u && rw.total_emitted == 4u);
+
+    /* 5. Privacy redaction: IMEI(15), IMSI(15), ICCID(20), phone(11), MAC, while preserving 0x hex & short ints */
     char out[256];
     const char *raw = "sub 1 iccid=89860123456789012345 imei=862827071234567 tel=13800138000 mac=aa:bb:cc:dd:ee:ff err=0xe00002c7 rsrp=-74 rate=48000\nnext";
     size_t n = bixi_redact_line(raw, out, sizeof(out));
@@ -3585,7 +3608,7 @@ int main(void) {
     assert(tn < sizeof(tiny) && tiny[tn] == '\0');
     assert(strcmp(tiny, "<num>") == 0);
 
-    puts("[PASS] Stage 4.8 bixi_oslog_diag privacy redaction, profile & keyword tests (ASan+UBSan)");
+    puts("[PASS] Stage 4.9 bixi_oslog_diag noise denylist, sliding window, warmup & redaction tests (ASan+UBSan)");
     return 0;
 }
 '''
@@ -3616,10 +3639,11 @@ int main(void) {
         fake_dylib = td_p / "libbixi-oslog.dylib"
         fake_dylib.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
 
+        expected_line = "/annibale/lib/libbixi-oslog.dylib audiomxd VoiceMemos mediaserverd corespeechd CommCenter systemstatusd SpringBoard"
         assert mod.inject_bixi_oslog_dylib(staging, str(fake_dylib)) is True
         assert mod.inject_bixi_oslog_dylib(staging, str(fake_dylib)) is True
         lines = (staging / "etc/inject.conf").read_text(encoding="utf-8").splitlines()
-        assert lines.count("/annibale/lib/libbixi-oslog.dylib audiomxd VoiceMemos CommCenter systemstatusd SpringBoard") == 1
+        assert lines.count(expected_line) == 1
         assert (staging / "lib/libbixi-oslog.dylib").is_file()
 
         assert mod.inject_bixi_oslog_dylib(staging, None) is False
@@ -3629,7 +3653,7 @@ int main(void) {
 
     inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
     assert "libbixi-oslog.dylib" in inst_sh and "--oslog-dylib" in inst_sh
-    print("[PASS] bixi Stage 4.8 userland oslog diagnostic wiring & idempotent inject.conf")
+    print("[PASS] bixi Stage 4.9 userland oslog diagnostic wiring & idempotent inject.conf")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
