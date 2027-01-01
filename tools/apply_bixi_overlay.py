@@ -248,14 +248,95 @@ def main():
         "slot-write-guard-lun",
     )
 
-    # 5. Kernel framebuffer island bounds aligned to bixi 1224x2912 inner OLED
+    # 5. Kernel framebuffer island bounds & adaptive resolution support for bixi 1224x2910 / 1224x2912 inner OLED
+    #    (while preserving backward compatibility with 1206x2622). Centers the 376 px sensor pill at x=(W-376)/2.
     patch_file(
         os.path.join(k90, "xnu/files/iokit/Kernel/MiniFramebufferIsland.h"),
         [
+            (
+                '#define FB_ISLAND_DISPLAY_WIDTH         1206u   /* ArtworkDeviceSubType 2622, 3 pixels a point */\n'
+                '#define FB_ISLAND_DISPLAY_HEIGHT        2622u',
+                '#define FB_ISLAND_DISPLAY_WIDTH         1224u   /* bixi native 1:1 @3x (408 x 970 pt) */\n'
+                '#define FB_ISLAND_DISPLAY_HEIGHT        2910u',
+            ),
             ('#define FB_ISLAND_HOLE_PANEL_WIDTH      1156u', '#define FB_ISLAND_HOLE_PANEL_WIDTH      1224u'),
             ('#define FB_ISLAND_HOLE_PANEL_HEIGHT     2510u', '#define FB_ISLAND_HOLE_PANEL_HEIGHT     2912u'),
+            (
+                '/* The shape on a display of W x H pixels for a runtime config; false if disabled, invalid, or non-island display. */\n'
+                'static inline bool\n'
+                'fb_island_shape_for_config(uint32_t W, uint32_t H, const struct fb_island_config * cfg, struct fb_island_shape * s)\n'
+                '{\n'
+                '\tif (W != FB_ISLAND_DISPLAY_WIDTH || H != FB_ISLAND_DISPLAY_HEIGHT || s == NULL) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (cfg == NULL) {\n'
+                '\t\tint64_t x = ((int64_t) W - FB_ISLAND_WIDTH) / 2;\n'
+                '\n'
+                '\t\ts->island = fb_island_capsule_of(x * FB_ISLAND_Q, (int64_t) FB_ISLAND_TOP * FB_ISLAND_Q,\n'
+                '\t\t    (x + FB_ISLAND_WIDTH) * FB_ISLAND_Q, (int64_t) (FB_ISLAND_TOP + FB_ISLAND_HEIGHT) * FB_ISLAND_Q);\n'
+                '\t} else {\n'
+                '\t\tif (!cfg->enabled || !fb_island_config_valid(cfg)) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\ts->island = fb_island_capsule_r(\n'
+                '\t\t    (int64_t) cfg->x * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) cfg->y * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) (cfg->x + cfg->w) * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) (cfg->y + cfg->h) * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) cfg->r * FB_ISLAND_Q);\n'
+                '\t}',
+                'static inline bool\n'
+                'fb_island_display_supported(uint32_t W, uint32_t H)\n'
+                '{\n'
+                '\treturn (W == 1224u && (H == 2910u || H == 2912u)) || (W == 1206u && H == 2622u);\n'
+                '}\n'
+                '\n'
+                '/* The shape on a display of W x H pixels for a runtime config; false if disabled, invalid, or non-island display. */\n'
+                'static inline bool\n'
+                'fb_island_shape_for_config(uint32_t W, uint32_t H, const struct fb_island_config * cfg, struct fb_island_shape * s)\n'
+                '{\n'
+                '\tif (!fb_island_display_supported(W, H) || s == NULL) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (cfg == NULL) {\n'
+                '\t\tint64_t x = ((int64_t) W - FB_ISLAND_WIDTH) / 2;\n'
+                '\n'
+                '\t\ts->island = fb_island_capsule_of(x * FB_ISLAND_Q, (int64_t) FB_ISLAND_TOP * FB_ISLAND_Q,\n'
+                '\t\t    (x + FB_ISLAND_WIDTH) * FB_ISLAND_Q, (int64_t) (FB_ISLAND_TOP + FB_ISLAND_HEIGHT) * FB_ISLAND_Q);\n'
+                '\t} else {\n'
+                '\t\tif (!cfg->enabled || !fb_island_config_valid(cfg)) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\tint32_t ix = cfg->x;\n'
+                '\t\tif (ix == FB_ISLAND_DEF_X && cfg->w == FB_ISLAND_DEF_W && W != FB_ISLAND_DISPLAY_WIDTH) {\n'
+                '\t\t\tix = ((int32_t) W - cfg->w) / 2;\n'
+                '\t\t}\n'
+                '\t\tif (ix < 0 || ix + cfg->w > (int32_t) W) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\ts->island = fb_island_capsule_r(\n'
+                '\t\t    (int64_t) ix * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) cfg->y * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) (ix + cfg->w) * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) (cfg->y + cfg->h) * FB_ISLAND_Q,\n'
+                '\t\t    (int64_t) cfg->r * FB_ISLAND_Q);\n'
+                '\t}',
+            ),
         ],
-        "kernel-panel-1224x2912",
+        "kernel-panel-1224x2912-island",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/iokit/Kernel/MiniFramebufferRows.inc"),
+        [
+            (
+                '\tbool want_mask = !fbd_island_masked() && gFBIslandCfg.enabled &&\n'
+                '\t    fWidth == FB_ISLAND_DISPLAY_WIDTH && fHeight == FB_ISLAND_DISPLAY_HEIGHT;',
+                '\tbool want_mask = !fbd_island_masked() && gFBIslandCfg.enabled &&\n'
+                '\t    fb_island_display_supported(fWidth, fHeight);',
+            ),
+        ],
+        "kernel-rows-island-adaptive",
     )
 
     # 6. Fix upstream minicrypto mc_ce_arm64.c bugs caught on live bixi boot:
@@ -405,7 +486,7 @@ def main():
     )
     print("  [INSTALLED] bixi-s3910-touch -> xnu/files/bsd/dev/annibale/annibale_goodix.c")
 
-    # 9. Safe bixi kernel boot defaults (keep adreno8_return=0; disable K90 QFS4008 mesa=1, K90 sensors, K90 BDF/BT)
+    # 9. Safe bixi kernel boot defaults (1224x2910 native aspect, WCN7860 Wi-Fi 7 defaults; disable K90-only mesa/sensors/BT)
     patch_file(
         os.path.join(k90, "xnu/files/pexpert/gen/annibale_boot_defaults.h"),
         [
@@ -420,8 +501,10 @@ def main():
                 '\t"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 " \\\n'
                 '\t"ufs_native_auto_hibern8=2 " \\\n'
                 '\t"bt=4 mesa=1"',
-                '\t"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=4 fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
+                '\t"fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4 fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
                 '\t"fb_idle_probe=0 " \\\n'
+                '\t"pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 " \\\n'
+                '\t"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 " \\\n'
                 '\t"ufs_native_auto_hibern8=2 " \\\n'
                 '\t"battery=1 hv_haptic=4 mesa=0"',
             ),
@@ -779,6 +862,213 @@ def main():
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_audio_amp.c"),
     )
     print("  [INSTALLED] bixi-cs35l43-amp -> xnu/files/bsd/dev/annibale/annibale_audio_amp.c")
+
+    # 17. Xiaomi MIX Flip 2 (bixi) WCN7860 (peach_v2, PCI 17cb:110e) power rails & AOP PDC config:
+    #     Verified directly against live bixi DT (qcom,cnss-peach@b0000000) and mainline sm8750-xiaomi-bixi.dts:
+    #     - Drops K90-only smpd1; aligns 2 PHY + 7 WLAN rails (ldof1/ldog3/ldof3/ldof2/ldok6/smpf5/smpd4/smpg3/smpi7)
+    #     - Replaces K90 21-entry PDC table (which touched s1d) with bixi's 4-entry s5f qcom,pdc_init_table.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/mhi/mhi_pcie_power.c"),
+        [
+            (
+                'static const struct supply {\n'
+                '\tconst char *name, *what;\n'
+                '\tuint32_t mv, min_uv, max_uv;\n'
+                '\tbool ldo;\n'
+                '} supplies[] = {\n'
+                '\t{ "ldof1", "PHY vdda-phy (L1F)", 880, 880000, 920000, true },\n'
+                '\t{ "ldog3", "PHY vdda-pll (L3G)", 1200, 1200000, 1256000, true },\n'
+                '\t{ "ldof3", "card vdd-wlan-io (L3F)", 1800, 1800000, 1800000, true },\n'
+                '\t{ "ldof2", "card vdd-wlan-io12 (L2F)", 1200, 1200000, 1200000, true },\n'
+                '\t{ "ldok6", "card vdd-wlan-ant-share (L6K)", 1800, 1800000, 1800000, true },\n'
+                '\t{ "smpf5", "card vdd-wlan (S5F)", 954, 932000, 1000000, false },\n'
+                '\t{ "smpd4", "card vdd-wlan-aon (S4D)", 976, 976000, 1036000, false },\n'
+                '\t{ "smpd1", "card vdd-wlan-dig (S1D)", 976, 916000, 1100000, false },\n'
+                '\t{ "smpg3", "card vdd-wlan-rfa1 (S3G)", 1866, 1864000, 2000000, false },\n'
+                '\t{ "smpi7", "card vdd-wlan-rfa2 (S7I)", 1316, 1316000, 1340000, false },\n'
+                '};',
+                '/* Xiaomi MIX Flip 2 (bixi) WCN7860 live DT supplies (no smpd1; smpg3 kept HPM via pcie_smps_hpm=1) */\n'
+                'static const struct supply {\n'
+                '\tconst char *name, *what;\n'
+                '\tuint32_t mv, min_uv, max_uv;\n'
+                '\tbool ldo;\n'
+                '} supplies[] = {\n'
+                '\t{ "ldof1", "PHY vdda-phy (L1F)", 880, 880000, 920000, true },\n'
+                '\t{ "ldog3", "PHY vdda-pll (L3G)", 1200, 1200000, 1256000, true },\n'
+                '\t{ "ldof3", "card vdd-wlan-io (L3F)", 1800, 1800000, 1800000, true },\n'
+                '\t{ "ldof2", "card vdd-wlan-io12 (L2F)", 1200, 1200000, 1200000, true },\n'
+                '\t{ "ldok6", "card vdd-wlan-ant-share (L6K)", 1800, 1800000, 1860000, true },\n'
+                '\t{ "smpf5", "card vdd-wlan-dig (S5F)", 876, 876000, 1000000, false },\n'
+                '\t{ "smpd4", "card vdd-wlan-aon (S4D)", 876, 876000, 1036000, false },\n'
+                '\t{ "smpg3", "card vdd-wlan-rfa1 (S3G)", 1866, 1860000, 2000000, false },\n'
+                '\t{ "smpi7", "card vdd-wlan-rfa2 (S7I)", 1316, 1312000, 1340000, false },\n'
+                '};',
+            ),
+            (
+                'static const char *const pdc_messages[] = {\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1856}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s3g.v, dwnval: 1844}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1316}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s7i.v, dwnval: 972}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s1d.m, enable: 1}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s1d.v, enable: 1}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s1d.v, upval: 916}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s1d.v, dwnval: 880}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 976}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s4d.v, dwnval: 536}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s5f.m, enable: 1}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s5f.v, enable: 1}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s5f.v, upval: 932}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s5f.v, dwnval: 444}",\n'
+                '\t/* the OL CPR voltages */\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s1d.v, upval: 914}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s5f.v, upval: 954}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s5f.v, dwnval: 414}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 974}",\n'
+                '\t"{class: wlan_pdc, ss: bb, res: s4d.v, dwnval: 586}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",\n'
+                '};',
+                '/* Xiaomi MIX Flip 2 (bixi) live DT qcom,pdc_init_table (qcom,cnss-peach@b0000000) */\n'
+                'static const char *const pdc_messages[] = {\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 876}",\n'
+                '\t"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}",\n'
+                '};',
+            ),
+        ],
+        "bixi-wcn7860-power-and-pdc",
+    )
+
+    # 18. WCN7860 (17cb:110e) PCI ID, QCC2072/WCN7860 window & hot-reset registers, and aux_ucode/board firmware mapping
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/mhi/mhi_pcie.c"),
+        [
+            (
+                '#define WCN7850_DEVICE            0x1107',
+                '#define WCN7850_DEVICE            0x110e            /* bixi WCN7860 (peach_v2) */',
+            ),
+            (
+                'const uint8_t *\n'
+                'mhi_pcie_radio_file(const char *name, uint64_t *size)\n'
+                '{\n'
+                '\tstatic char board[32] = "bdwlan.elf";\n'
+                '\tconst char *last = strrchr(name, \'/\'), *file = NULL;\n'
+                '\tuint32_t firmware = 0;\n'
+                '\tint disk = 0;\n'
+                '\n'
+                '\tlast = last == NULL ? name : last + 1;\n'
+                '\tif (strcmp(last, "board.bin") == 0) {\n'
+                '\t\t(void)PE_parse_boot_argn("pcie_bdf", board, sizeof(board));\n'
+                '\t\tfile = board;\n'
+                '\t} else if (strcmp(last, "regdb.bin") == 0) {\n'
+                '\t\tfile = "regdb.bin";\n'
+                '\t} else if (strcmp(last, "m3.bin") == 0) {\n'
+                '\t\t(void)PE_parse_boot_argn("pcie_fw", &firmware, sizeof(firmware));\n'
+                '\t\tfile = firmware == 3 ? "lfw-m3.bin" : "phy_ucode20.elf";\n'
+                '\t}\n'
+                '\tprintf("pcie: the driver asks for %s: %s\\n", last, file == NULL ? "not there" : file);\n'
+                '\treturn file == NULL ? NULL : annibale_image_file("fw", file, size, &disk);\n'
+                '}',
+                'const uint8_t *\n'
+                'mhi_pcie_radio_file(const char *name, uint64_t *size)\n'
+                '{\n'
+                '\tstatic char board[32] = "bd_o8.elf";\n'
+                '\tconst char *last = strrchr(name, \'/\'), *file = NULL;\n'
+                '\tuint32_t firmware = 0;\n'
+                '\tint disk = 0;\n'
+                '\n'
+                '\tlast = last == NULL ? name : last + 1;\n'
+                '\tif (strcmp(last, "board.bin") == 0) {\n'
+                '\t\t(void)PE_parse_boot_argn("pcie_bdf", board, sizeof(board));\n'
+                '\t\tfile = board;\n'
+                '\t\tconst uint8_t *data = annibale_image_file("fw", file, size, &disk);\n'
+                '\t\tif (data != NULL || strcmp(file, "bdwlan.elf") == 0) {\n'
+                '\t\t\tprintf("pcie: the driver asks for %s: %s\\n", last, file);\n'
+                '\t\t\treturn data;\n'
+                '\t\t}\n'
+                '\t\tfile = "bdwlan.elf";\n'
+                '\t} else if (strcmp(last, "regdb.bin") == 0) {\n'
+                '\t\tfile = "regdb.bin";\n'
+                '\t} else if (strcmp(last, "m3.bin") == 0) {\n'
+                '\t\t(void)PE_parse_boot_argn("pcie_fw", &firmware, sizeof(firmware));\n'
+                '\t\tfile = firmware == 3 ? "lfw-m3.bin" : "phy_ucode20.elf";\n'
+                '\t} else if (strcmp(last, "aux_ucode.bin") == 0) {\n'
+                '\t\tfile = "aux_ucode20.elf";\n'
+                '\t}\n'
+                '\tprintf("pcie: the driver asks for %s: %s\\n", last, file == NULL ? "not there" : file);\n'
+                '\treturn file == NULL ? NULL : annibale_image_file("fw", file, size, &disk);\n'
+                '}',
+            ),
+        ],
+        "bixi-wcn7860-mhi-pcie",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c"),
+        [
+            (
+                '#define WINDOW_REG                0x310c',
+                '#define WINDOW_REG                0x3278            /* WCN7860 / QCC2072 */',
+            ),
+            (
+                '#define GCC_PCIE_HOT_RST          0x1e40304',
+                '#define GCC_PCIE_HOT_RST          0x1e65304         /* WCN7860 / QCC2072 */',
+            ),
+        ],
+        "bixi-wcn7860-mhi-fw-regs",
+    )
+
+    # 19. ath12k WCN7860 (17cb:110e) bus glue + upstream 0009 fuzz=0 fix + 0015-bixi-wcn7860.patch
+    patch_file(
+        os.path.join(k90, "wifi/lx/ath12k/lx_pci.c"),
+        [
+            (
+                '#define WCN7850_WINDOW_REG\t0x310c\t\t/* wifi7/pci.c: WINDOW_REG_ADDRESS */',
+                '#define WCN7850_WINDOW_REG\t0x3278\t\t/* WCN7860 / QCC2072 WINDOW_REG_ADDRESS_QCC2072 */',
+            ),
+            (
+                '#define WCN7850_DEVICE\t\t0x1107',
+                '#define WCN7850_DEVICE\t\t0x110e\t\t/* bixi WCN7860 (peach_v2) */',
+            ),
+            (
+                '\tab->hw_rev = ATH12K_HW_WCN7850_HW20;',
+                '\tab->hw_rev = ATH12K_HW_QCC2072_HW10;\t/* WCN7860 hw2.0 (patched in 0015-bixi-wcn7860.patch) */',
+            ),
+        ],
+        "bixi-wcn7860-lx-pci",
+    )
+
+    # Normalize 0009-p2p-roc-reuse.patch to symmetric 3+3 context so both GNU patch and BSD patch pass --fuzz=0
+    patch_0009 = os.path.join(k90, "wifi/lx/ath12k/patches/0009-p2p-roc-reuse.patch")
+    patch_0009_clean = (
+        "--- a/mac.c\n"
+        "+++ b/mac.c\n"
+        "@@ -5395,6 +5395,10 @@\n"
+        " \tif (!arvif || arvif->is_started)\n"
+        " \t\tgoto work_complete;\n"
+        " \n"
+        "+\t/* The P2P interface owns its scan link until remove_interface. */\n"
+        "+\tif (ar->scan.is_roc && arvif->ahvif->vif->type == NL80211_IFTYPE_P2P_DEVICE)\n"
+        "+\t\tgoto work_complete;\n"
+        "+\n"
+        " \tath12k_dbg(ar->ab, ATH12K_DBG_MAC, \"mac clean scan vdev (link id %u)\",\n"
+        " \t\t   arvif->link_id);\n"
+        " \n"
+    )
+    if open(patch_0009, "r", encoding="utf-8").read() != patch_0009_clean:
+        with open(patch_0009, "w", encoding="utf-8") as f:
+            f.write(patch_0009_clean)
+        print("  [PATCHED] normalize-0009-p2p-roc-reuse-fuzz0")
+    else:
+        print("  [OK/IDEMPOTENT] normalize-0009-p2p-roc-reuse-fuzz0")
+
+    shutil.copy2(
+        os.path.join(ROOT, "tools/0015-bixi-wcn7860.patch"),
+        os.path.join(k90, "wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch"),
+    )
+    print("  [INSTALLED] 0015-bixi-wcn7860.patch -> wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch")
 
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")

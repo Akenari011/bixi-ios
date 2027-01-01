@@ -1,0 +1,107 @@
+--- a/wifi7/hw.c
++++ b/wifi7/hw.c
+@@ -667,7 +667,7 @@
+ 		.dp_primary_link_only = true,
+ 	},
+ 	{
+-		.name = "qcc2072 hw1.0",
++		.name = "wcn7860 hw2.0",
+ 		.hw_rev = ATH12K_HW_QCC2072_HW10,
+ 
+ 		.fw = {
+@@ -678,7 +678,7 @@
+ 			.download_aux_ucode = true,
+ 		},
+ 
+-		.max_radios = 1,
++		.max_radios = 2,
+ 		.single_pdev_only = true,
+ 		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850,
+ 		.internal_sleep_clock = true,
+@@ -721,8 +721,7 @@
+ 
+ 		.wmi_init = ath12k_wifi7_wmi_init_wcn7850,
+ 
+-		.qmi_cnss_feature_bitmap = BIT(CNSS_QDSS_CFG_MISS_V01) |
+-					   BIT(CNSS_PCIE_PERST_NO_PULL_V01) |
++		.qmi_cnss_feature_bitmap = BIT(CNSS_PCIE_PERST_NO_PULL_V01) |
+ 					   BIT(CNSS_AUX_UC_SUPPORT_V01),
+ 
+ 		.rfkill_pin = 0,
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -2101,12 +2101,21 @@
+ 	tlv_filter.offset_valid = true;
+ 	tlv_filter.rx_packet_offset = hal_rx_desc_sz;
+ 
+-	tlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);
+-
+-	tlv_filter.rx_mpdu_start_offset =
+-		ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();
+-	tlv_filter.rx_msdu_end_offset =
+-		ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();
++	if (ab->hw_rev == ATH12K_HW_QCC2072_HW10) {
++		tlv_filter.rx_header_offset =
++			offsetof(struct hal_rx_desc_qcc2072, pkt_hdr_tlv);
++		tlv_filter.rx_mpdu_start_offset =
++			ath12k_hal_rx_desc_get_mpdu_start_offset_qcc2072();
++		tlv_filter.rx_msdu_end_offset =
++			ath12k_hal_rx_desc_get_msdu_end_offset_qcc2072();
++	} else {
++		tlv_filter.rx_header_offset =
++			offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);
++		tlv_filter.rx_mpdu_start_offset =
++			ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();
++		tlv_filter.rx_msdu_end_offset =
++			ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();
++	}
+ 
+ 	/* TODO: Selectively subscribe to required qwords within msdu_end
+ 	 * and mpdu_start and setup the mask in below msg
+@@ -2221,45 +2230,7 @@
+ 
+ int ath12k_dp_rxdma_ring_sel_config_qcc2072(struct ath12k_base *ab)
+ {
+-	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+-	struct htt_rx_ring_tlv_filter tlv_filter = {};
+-	u32 ring_id;
+-	int ret = 0;
+-	u32 hal_rx_desc_sz = ab->hal.hal_desc_sz;
+-	int i;
+-
+-	ring_id = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;
+-
+-	tlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;
+-	tlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;
+-	tlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+-				       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
+-				       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;
+-	tlv_filter.offset_valid = true;
+-	tlv_filter.rx_packet_offset = hal_rx_desc_sz;
+-
+-	tlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_qcc2072, pkt_hdr_tlv);
+-
+-	tlv_filter.rx_mpdu_start_offset =
+-		ath12k_hal_rx_desc_get_mpdu_start_offset_qcc2072();
+-	tlv_filter.rx_msdu_end_offset =
+-		ath12k_hal_rx_desc_get_msdu_end_offset_qcc2072();
+-
+-	/*
+-	 * TODO: Selectively subscribe to required qwords within msdu_end
+-	 * and mpdu_start and setup the mask in below msg
+-	 * and modify the rx_desc struct
+-	 */
+-
+-	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
+-		ring_id = dp->rx_mac_buf_ring[i].ring_id;
+-		ret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,
+-						       HAL_RXDMA_BUF,
+-						       DP_RXDMA_REFILL_RING_SIZE,
+-						       &tlv_filter);
+-	}
+-
+-	return ret;
++	return wcn7850_rx_filter(ab, -1, NULL);
+ }
+ 
+ void ath12k_wifi7_dp_rx_process_reo_status(struct ath12k_dp *dp)

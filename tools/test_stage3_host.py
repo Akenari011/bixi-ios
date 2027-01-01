@@ -575,6 +575,119 @@ int main(void) {
 '''
 
 
+ISLAND_TEST_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "MiniFramebufferIsland.h"
+
+int main(void) {
+    /* 1. Verify bixi native 1224x2910 defaults */
+    assert(FB_ISLAND_DISPLAY_WIDTH == 1224u);
+    assert(FB_ISLAND_DISPLAY_HEIGHT == 2910u);
+    assert(FB_ISLAND_DEF_X == 424);
+    assert(FB_ISLAND_DEF_Y == 44);
+    assert(FB_ISLAND_DEF_W == 376);
+    assert(FB_ISLAND_DEF_H == 107);
+    assert(FB_ISLAND_HOLE_PANEL_WIDTH == 1224u);
+    assert(FB_ISLAND_HOLE_PANEL_HEIGHT == 2912u);
+
+    struct fb_island_config cfg = FB_ISLAND_CONFIG_INIT;
+    struct fb_island_shape shape;
+    int32_t x0, y0, w, h;
+
+    /* 2. Native 1224x2910 (default): centered at x=424..800 (mid 612) */
+    assert(fb_island_display_supported(1224u, 2910u));
+    assert(fb_island_shape_for_config(1224u, 2910u, &cfg, &shape));
+    assert(shape.island.l == 424LL * FB_ISLAND_Q);
+    assert(shape.island.r == 800LL * FB_ISLAND_Q);
+    assert(shape.island.t == 44LL * FB_ISLAND_Q);
+    assert(shape.island.b == 151LL * FB_ISLAND_Q);
+    assert(fb_island_box(&shape, 1224u, 2910u, 1224u, 2912u, &x0, &y0, &w, &h));
+    assert(x0 == 424 && w == 376 && y0 >= 43 && y0 <= 45 && h >= 106 && h <= 109);
+
+    /* Build actual mask bitmap on 1224x2912 panel grid and verify center is opaque black (255) & corners clear */
+    uint64_t bytes = fb_island_bytes(w, h);
+    uint8_t *store = (uint8_t *)calloc(1, (size_t)bytes + 8u);
+    assert(store != NULL);
+    struct fb_island_mask mask;
+    fb_island_build(&mask, &shape, 1224u, 2910u, 1224u, 2912u, x0, y0, w, h, store);
+    assert(mask.cover[(h / 2) * w + (w / 2)] == 255u);
+    assert(mask.cover[0] == 0u);
+    assert(mask.cover[w - 1] == 0u);
+    free(store);
+
+    /* 3. Native 1224x2912 also supported */
+    assert(fb_island_display_supported(1224u, 2912u));
+    assert(fb_island_shape_for_config(1224u, 2912u, &cfg, &shape));
+    assert(shape.island.l == 424LL * FB_ISLAND_Q);
+
+    /* 4. Legacy 1206x2622 auto-recenters default config to x=415..791 (mid 603) */
+    assert(fb_island_display_supported(1206u, 2622u));
+    assert(fb_island_shape_for_config(1206u, 2622u, &cfg, &shape));
+    assert(shape.island.l == 415LL * FB_ISLAND_Q);
+    assert(shape.island.r == 791LL * FB_ISLAND_Q);
+
+    /* 5. Non-island display (1125x2436 notch) stays disabled */
+    assert(!fb_island_display_supported(1125u, 2436u));
+    assert(!fb_island_shape_for_config(1125u, 2436u, &cfg, &shape));
+
+    /* 6. Custom sysctl rect parsing & bounds check */
+    struct fb_island_config custom = FB_ISLAND_CONFIG_INIT;
+    assert(fb_island_parse_rect("400,48,420,110,55", &custom));
+    assert(custom.x == 400 && custom.w == 420 && custom.r == 55);
+    assert(fb_island_shape_for_config(1224u, 2910u, &custom, &shape));
+    assert(shape.island.l == 400LL * FB_ISLAND_Q && shape.island.r == 820LL * FB_ISLAND_Q);
+    assert(fb_island_parse_rect("default", &custom));
+    assert(custom.x == 424 && custom.w == 376);
+    /* Out-of-width custom rect rejected */
+    assert(!fb_island_parse_rect("1000,44,376,107,54", &custom));
+
+    printf("[PASS] bixi Dynamic Island adaptive geometry (1224x2910, 1224x2912, 1206x2622 + mask build)\n");
+    return 0;
+}
+'''
+
+
+def verify_wcn7860_overlay(k90: Path) -> None:
+    import re
+
+    pwr = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie_power.c").read_text(encoding="utf-8")
+    m_sup = re.search(r"supplies\[\]\s*=\s*\{(.*?)\};", pwr, re.S)
+    assert m_sup, "supplies[] not found in mhi_pcie_power.c"
+    rows = re.findall(r'\{\s*"([^"]+)",\s*"[^"]+",\s*(\d+),\s*(\d+),\s*(\d+),\s*(true|false)\s*\}', m_sup.group(1))
+    names = [r[0] for r in rows]
+    assert len(rows) == 9, f"Expected 9 bixi WCN7860 supplies, got {len(rows)}: {names}"
+    assert "smpd1" not in names, "K90-only smpd1 must not appear in bixi supplies[]"
+    for name, mv_s, lo_s, hi_s, _ldo in rows:
+        mv, lo, hi = int(mv_s), int(lo_s), int(hi_s)
+        assert lo <= mv * 1000 <= hi, f"Rail {name}: {mv} mV outside [{lo}, {hi}] uV"
+
+    m_pdc = re.search(r"pdc_messages\[\]\s*=\s*\{(.*?)\};", pwr, re.S)
+    assert m_pdc, "pdc_messages[] not found in mhi_pcie_power.c"
+    msgs = re.findall(r'"([^"]+)"', m_pdc.group(1))
+    assert len(msgs) == 4, f"Expected 4 bixi PDC messages, got {len(msgs)}"
+    assert all("s5f" in m and "s1d" not in m for m in msgs), f"Unexpected PDC messages: {msgs}"
+
+    pcie_c = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie.c").read_text(encoding="utf-8")
+    assert "0x110e" in pcie_c and "aux_ucode20.elf" in pcie_c and "bd_o8.elf" in pcie_c and "bdwlan.elf" in pcie_c
+
+    fw_c = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c").read_text(encoding="utf-8")
+    assert "#define WINDOW_REG                0x3278" in fw_c
+    assert "#define GCC_PCIE_HOT_RST          0x1e65304" in fw_c
+
+    lx_pci = (k90 / "wifi/lx/ath12k/lx_pci.c").read_text(encoding="utf-8")
+    assert "0x3278" in lx_pci and "0x110e" in lx_pci and "ATH12K_HW_QCC2072_HW10" in lx_pci
+
+    p0015 = k90 / "wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch"
+    assert p0015.is_file() and "wcn7860 hw2.0" in p0015.read_text(encoding="utf-8")
+    print("[PASS] bixi WCN7860 (17cb:110e) power rails, 4-entry PDC, BAR/hot-reset regs & ath12k overlay verified")
+
+
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
@@ -598,8 +711,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="bixi_s3_test_") as td_str:
         td = Path(td_str)
         compile_and_run(DPU_TEST_C, k90 / "xnu/files/iokit/Kernel", "test_dpu_upscale", td)
+        compile_and_run(ISLAND_TEST_C, k90 / "xnu/files/iokit/Kernel", "test_island_adaptive", td)
         compile_and_run(CHARGER_HAPTIC_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_charger_haptic", td)
         compile_and_run(CS35L43_AMP_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_cs35l43_amp", td)
+        verify_wcn7860_overlay(k90)
 
 
 if __name__ == "__main__":

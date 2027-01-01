@@ -93,14 +93,15 @@ jobs:
           git -C .work/ref-k90-kernel fetch --depth 1 origin "$UPSTREAM_K90_COMMIT"
           git -C .work/ref-k90-kernel checkout --detach FETCH_HEAD
 
-      - name: Compute cache keys for XNU deps & incremental build
+      - name: Compute cache keys for XNU deps, ath12k & incremental build
         id: cache_keys
         run: |
           source config/bixi.conf
           XCODE_VER="$(xcodebuild -version | tr '\n' '-' | sed 's/[^A-Za-z0-9._-]//g')"
           echo "k90_commit=${UPSTREAM_K90_COMMIT:0:12}" >> "$GITHUB_OUTPUT"
           echo "xcode_ver=${XCODE_VER}" >> "$GITHUB_OUTPUT"
-          echo "overlay_hash=$(shasum -a 256 tools/apply_bixi_overlay.py tools/bixi_s3910_touch.c | shasum -a 256 | awk '{print substr($1,1,12)}')" >> "$GITHUB_OUTPUT"
+          echo "overlay_hash=$(shasum -a 256 tools/apply_bixi_overlay.py tools/bixi_s3910_touch.c tools/bixi_cs35l43_amp.c tools/0015-bixi-wcn7860.patch | shasum -a 256 | awk '{print substr($1,1,12)}')" >> "$GITHUB_OUTPUT"
+          echo "wifi_hash=$(shasum -a 256 tools/0015-bixi-wcn7860.patch tools/apply_bixi_overlay.py | shasum -a 256 | awk '{print substr($1,1,12)}')" >> "$GITHUB_OUTPUT"
 
       - name: Restore cached XNU Stage 1/2 deps & SDK
         id: cache_deps
@@ -108,6 +109,15 @@ jobs:
         with:
           path: .work/ref-k90-kernel/xnu-deps
           key: xnu26-deps-${{ steps.cache_keys.outputs.xcode_ver }}-${{ steps.cache_keys.outputs.k90_commit }}
+
+      - name: Restore cached ath12k Wi-Fi 7 build (Linux 7.0.14 + FreeBSD 15.1 + AWDL + ath12k.o)
+        id: cache_ath12k
+        uses: actions/cache@v4
+        with:
+          path: .work/ref-k90-kernel/xnu-deps/build/ath12k
+          key: xnu26-ath12k-${{ steps.cache_keys.outputs.xcode_ver }}-${{ steps.cache_keys.outputs.k90_commit }}-${{ steps.cache_keys.outputs.wifi_hash }}
+          restore-keys: |
+            xnu26-ath12k-${{ steps.cache_keys.outputs.xcode_ver }}-${{ steps.cache_keys.outputs.k90_commit }}-
 
       - name: Restore cached XNU source tree & incremental BUILD objects
         id: cache_src
@@ -157,16 +167,19 @@ jobs:
             bash xnu26/deps-macos.sh --stage2
           fi
 
-      - name: Compile bixi XNU 12377.121.6 kernel (incremental, NO_WIFI=1)
+      - name: Compile bixi XNU 12377.121.6 kernel (incremental, with WCN7860 ath12k.o)
         working-directory: .work/ref-k90-kernel
-        run: NO_WIFI=1 bash xnu26/build-macos.sh
+        run: bash xnu26/build-macos.sh
 
-      - name: Package Stage 1/2 XNUP kernel payload & checksums
+      - name: Package Stage 3 XNUP kernel payload & verify ath12k linkage
         run: |
           source config/bixi.conf
           mkdir -p out
           KBIN=".work/ref-k90-kernel/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
           ls -lh "$KBIN"
+          nm -g "$KBIN" | grep -q " _lx_start$" || { echo "ERROR: _lx_start missing from kernel (ath12k.o not linked!)"; exit 1; }
+          strings "$KBIN" | grep -q "wcn7860 hw2.0" || { echo "ERROR: wcn7860 hw2.0 string missing from kernel!"; exit 1; }
+          echo "[VERIFIED] ath12k WCN7860 (wcn7860 hw2.0 + _lx_start) linked into mach.development.bixi"
           cp "$KBIN" out/mach.development.bixi
           python3 .work/ref-k90-kernel/xnuloader/mkpayload.py \
             -o out/bixi-stage1-xnu.payload \

@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -44,14 +45,25 @@ DARWIN_OFFSETS_4K = {
     "systemos": 2382336,
     "appos": 3666944,
 }
-# Hardware-verified Stage 3.1 SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
+# Required local WCN7860 (peach_v2) firmware files on bixi (/vendor/firmware_mnt/image/peach/)
+BIXI_WIFI_REQUIRED_FW = (
+    "amss20.bin",
+    "aux_ucode20.elf",
+    "phy_ucode20.elf",
+    "regdb.bin",
+    "bdwlan.elf",
+)
+BIXI_WIFI_OPTIONAL_FW = ("bd_o8.elf",)
+BIXI_AMSS20_EXPECTED_SIZE = 6930496
+
+# Hardware-verified Stage 3.2b SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
 #   - Core 7 + 7 cores (Core 0 stays with UEFI loader for live blackbox & block fallback)
 #   - Native UFS 4.0 (ufs_native=1) + CPUCP SCMI cpufreq=1 (unlocks TSENS & 1100 MHz Adreno 830)
 #   - Adreno 830 hardware Metal (adreno8=23, adreno8_return=0, metal=1, apple3=1)
 #   - Synaptics S3910 inner touch (touchscreen=2, timed TLMM SPI) + PMK8550/PM8550 buttons=1
-#   - Dual-cell BQ27Z561 battery (battery=1, 3900+1265=5165 mAh + bixi JEITA) + PMIH010X 170 Hz haptic (hv_haptic=4)
-#   - DPU 12.0 A/B flip + QSEED3LITE zero-copy 120 Hz scanout (fb_flip=2 fb_direct=1, 1206x2622 -> 1224x2912)
-#   - K90-only peripherals (QFS4008 mesa, K90 sensors/pcie/bt/cam) explicitly off
+#   - Dual-cell BQ27Z561 battery (5165 mAh + bixi JEITA) + PMIH010X 170 Hz haptic + 3x CS35L43 audio
+#   - Native-aspect 1224x2910 (@3x 408x970 pt) DPU 12.0 A/B zero-copy 120 Hz + centered Dynamic Island
+#   - WCN7860 (peach_v2, 17cb:110e) Wi-Fi 7 via PCIe0 + ath12k (pcie_smps_hpm=1 prevents PM8550VE-G flicker)
 DEFAULT_BIXI_CMDLINE = (
     "boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 "
     "autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 "
@@ -59,7 +71,9 @@ DEFAULT_BIXI_CMDLINE = (
     "adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 "
     "adreno8_speed=14 adreno8_secure_preflight=4 gpu_coherent=1 metal=1 "
     "touchscreen=2 touch_poll_us=4000 buttons=1 battery=1 hv_haptic=4 "
-    "fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=4"
+    "fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4 "
+    "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
+    "pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0"
 )
 
 
@@ -533,14 +547,105 @@ def load_bixi_firmware(args, recipes) -> dict[str, bytes]:
             else:
                 say(f"  [FW SKIP] {name} ({p} absent)")
         else:
-            say(f"  [FW SKIP] {name} (source={src}, disabled on Stage 2 first desktop bring-up)")
+            # Skip K90-specific modem/bt/camera recipes (bixi WCN7860 firmware is loaded directly below)
+            say(f"  [FW SKIP] {name} (K90 recipe source={src}; bixi uses local WCN7860 peach firmware)")
     return fw
+
+
+def load_bixi_wifi_firmware(wifi_fw_dir: Path, required: bool = True) -> dict[str, bytes]:
+    """Read Xiaomi MIX Flip 2 (bixi) local WCN7860 (peach_v2) firmware files directly from device."""
+    out: dict[str, bytes] = {}
+    if not wifi_fw_dir.is_dir():
+        if required:
+            raise SystemExit(f"ERROR: WCN7860 firmware directory not found: {wifi_fw_dir}")
+        say(f"  [WIFI FW SKIP] {wifi_fw_dir} absent")
+        return out
+
+    for fname in BIXI_WIFI_REQUIRED_FW:
+        fp = wifi_fw_dir / fname
+        if not fp.is_file():
+            if required:
+                raise SystemExit(f"ERROR: Missing required bixi WCN7860 firmware: {fp}")
+            say(f"  [WIFI FW MISS] {fp}")
+            return {}
+        data = fp.read_bytes()
+        if fname == "amss20.bin" and len(data) != BIXI_AMSS20_EXPECTED_SIZE:
+            say(
+                f"  [WIFI FW WARN] amss20.bin size is {len(data)} B "
+                f"(expected {BIXI_AMSS20_EXPECTED_SIZE} B for WCN7860 hw2.0; proceeding)"
+            )
+        out[fname] = data
+        say(f"  [WIFI FW OK] fw/{fname} <- {fp} ({len(data)} B)")
+
+    for fname in BIXI_WIFI_OPTIONAL_FW:
+        fp = wifi_fw_dir / fname
+        if fp.is_file():
+            data = fp.read_bytes()
+            out[fname] = data
+            say(f"  [WIFI FW OK] fw/{fname} <- {fp} ({len(data)} B)")
+
+    return out
+
+
+def validate_mac(mac: str) -> str:
+    mac = mac.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac):
+        raise ValueError(f"invalid MAC format: {mac!r}")
+    octets = [int(x, 16) for x in mac.split(":")]
+    if all(b == 0 for b in octets) or all(b == 0xFF for b in octets) or (octets[0] & 1):
+        raise ValueError(f"non-unicast/zero MAC rejected: {mac!r}")
+    return mac
+
+
+def detect_permanent_wifi_mac() -> str | None:
+    """Query permanent wlan0 factory MAC on Android via ethtool -P wlan0 (without printing full MAC)."""
+    for cmd in (["ethtool", "-P", "wlan0"], ["/system/bin/ethtool", "-P", "wlan0"]):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        except OSError:
+            continue
+        if res.returncode != 0:
+            continue
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if line.lower().startswith("permanent address:"):
+                cand = line.split(":", 1)[1].strip()
+                try:
+                    return validate_mac(cand)
+                except ValueError:
+                    pass
+    return None
+
+
+def finalize_cmdline(cmdline: str, auto_wifi_mac: bool, explicit_mac: str | None) -> str:
+    tokens = cmdline.split()
+    has_mac = any(t.startswith("wifi_mac=") for t in tokens)
+    if explicit_mac:
+        mac = validate_mac(explicit_mac)
+        tokens = [t for t in tokens if not t.startswith("wifi_mac=")]
+        tokens.append(f"wifi_mac={mac}")
+        say(f"  [WIFI MAC] Using explicit wifi_mac={mac[:8]}:xx:xx:xx")
+    elif auto_wifi_mac and not has_mac:
+        mac = detect_permanent_wifi_mac()
+        if mac:
+            tokens.append(f"wifi_mac={mac}")
+            say(f"  [WIFI MAC] Detected permanent wlan0 MAC ({mac[:8]}:xx:xx:xx)")
+        else:
+            say("  [WIFI MAC WARN] Could not read permanent wlan0 MAC via ethtool -P wlan0; continuing without wifi_mac=")
+    return " ".join(tokens)
+
+
+def mask_cmdline_for_log(cmdline: str) -> str:
+    return re.sub(
+        r"(wifi_mac=[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}):[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}",
+        r"\1:xx:xx:xx",
+        cmdline,
+    )
 
 
 def run_mkapfs_inproc(mkapfs_py: Path, mkapfs_args: list[str]) -> None:
     """Run upstream mkapfs.py in-process with ThreadPoolExecutor (Android lacks /dev/shm for sem_open)."""
     import concurrent.futures
-    import importlib.util
     import runpy
 
     apfs_dir = str(mkapfs_py.parent)
@@ -556,6 +661,136 @@ def run_mkapfs_inproc(mkapfs_py: Path, mkapfs_args: list[str]) -> None:
     finally:
         sys.argv = orig_argv
         concurrent.futures.ProcessPoolExecutor = orig_pool
+
+
+def extract_ramdisk_from_xnup(payload_path: Path, dst_apfs: Path) -> None:
+    """Extract the embedded `ramdisk` (root.apfs) entry from an existing XNUP payload container."""
+    with open(payload_path, "rb") as f:
+        hdr = f.read(8)
+        if len(hdr) < 8 or hdr[:4] != b"XNUP":
+            raise SystemExit(f"ERROR: {payload_path} is not a valid XNUP payload (magic={hdr[:4]!r})")
+        body_size = struct.unpack("<I", hdr[4:8])[0]
+        end_off = 8 + body_size
+        pos = 8
+        while pos + 24 <= end_off:
+            f.seek(pos)
+            eh = f.read(24)
+            if len(eh) < 24:
+                break
+            raw_name = eh[:16]
+            if raw_name[0] == 0:
+                break
+            name = raw_name.split(b"\x00", 1)[0].decode("ascii", "replace")
+            size, _res = struct.unpack("<II", eh[16:24])
+            data_pos = pos + 24
+            if name == "ramdisk":
+                f.seek(data_pos)
+                data = f.read(size)
+                if len(data) != size or data[32:36] != b"NXSB":
+                    raise SystemExit(f"ERROR: ramdisk entry in {payload_path} corrupt or not APFS (size={len(data)})")
+                dst_apfs.write_bytes(data)
+                say(f"[OK] Extracted existing root.apfs ({size / (1 << 20):.2f} MiB) from {payload_path}")
+                return
+            pos = data_pos + ((size + 15) & ~15)
+    raise SystemExit(f"ERROR: no `ramdisk` entry found inside {payload_path}")
+
+
+def extract_apfs_tree(release_dir: Path, apfs_path: Path, volume_name: str, dst_dir: Path) -> int:
+    """Losslessly unpack an existing root.apfs helper volume to dst_dir preserving symlinks & permissions."""
+    apfs_dir = str(release_dir / "hackios-xnu-userland/tools/apfs")
+    if apfs_dir not in sys.path:
+        sys.path.insert(0, apfs_dir)
+    import apfs  # noqa: E402
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    c = apfs.Container(str(apfs_path))
+    count = 0
+    try:
+        v = apfs.pick_volume(c, volume_name)
+        dir_modes: list[tuple[Path, int]] = []
+        for rel, _name, fid, dt in apfs.walk(v, apfs.ROOT_DIR_INO_NUM):
+            rel_clean = rel.lstrip("/")
+            if not rel_clean:
+                continue
+            target_p = dst_dir / rel_clean
+            ino = v.inode(fid)
+            if ino is None:
+                continue
+            mode = ino.mode & 0o7777
+            if dt == 4:
+                target_p.mkdir(parents=True, exist_ok=True)
+                dir_modes.append((target_p, mode))
+            elif ino.is_link:
+                target_p.parent.mkdir(parents=True, exist_ok=True)
+                link_target = (ino.symlink_target_bytes() or b"").decode("utf-8", "surrogateescape")
+                if target_p.is_symlink() or target_p.exists():
+                    target_p.unlink()
+                os.symlink(link_target, target_p)
+            elif ino.is_reg:
+                target_p.parent.mkdir(parents=True, exist_ok=True)
+                target_p.write_bytes(ino.contents())
+                os.chmod(target_p, mode)
+            count += 1
+        for dpath, mode in reversed(dir_modes):
+            os.chmod(dpath, mode)
+    finally:
+        c.close()
+    return count
+
+
+def verify_apfs_fw_files(release_dir: Path, apfs_path: Path, volume_name: str, expected: dict[str, int]) -> None:
+    """Read back injected fw/* files from the generated APFS volume to verify integrity."""
+    apfs_dir = str(release_dir / "hackios-xnu-userland/tools/apfs")
+    if apfs_dir not in sys.path:
+        sys.path.insert(0, apfs_dir)
+    import apfs  # noqa: E402
+
+    c = apfs.Container(str(apfs_path))
+    try:
+        v = apfs.pick_volume(c, volume_name)
+        for fname, want_sz in expected.items():
+            hit = v.lookup(f"/fw/{fname}")
+            if hit is None:
+                raise SystemExit(f"ERROR: verification failed: /fw/{fname} missing in {apfs_path}")
+            ino = v.inode(hit[0])
+            if ino is None or ino.size != want_sz:
+                got = -1 if ino is None else ino.size
+                raise SystemExit(f"ERROR: verification failed: /fw/{fname} size {got} != {want_sz}")
+    finally:
+        c.close()
+
+
+def package_xnup_payload(
+    release_dir: Path,
+    kernel_path: Path,
+    flashboot: Path,
+    root_apfs: Path,
+    payload_out: Path,
+    cmdline: str,
+    memsize: str,
+) -> None:
+    mkpayload_py = release_dir / "hackios-xnu-kernel/xnuloader/mkpayload.py"
+    memsize_hex = (memsize or "200000000").lower().replace("0x", "")
+    say(f"Packaging final XNUP payload -> {payload_out}...")
+    say(f"  memsize: 0x{memsize_hex}")
+    say(f"  cmdline: {mask_cmdline_for_log(cmdline)}")
+    mkp_cmd = [
+        sys.executable, mkpayload_py,
+        "-o", payload_out,
+        f"kernel={kernel_path}",
+        f"rdimage={flashboot}",
+        f"ramdisk={root_apfs}",
+        "--identity", "v57",
+        "--cmdline", cmdline,
+    ]
+    if memsize_hex:
+        mkp_cmd += ["--memsize", memsize_hex]
+    run_checked(mkp_cmd)
+
+    psz = payload_out.stat().st_size
+    if psz > (128 << 20):
+        raise SystemExit(f"ERROR: payload size {psz} exceeds 128 MiB PAYLOAD_CONTAINER_MAX!")
+    say(f"[DONE] {payload_out} = {psz / (1 << 20):.2f} MiB ({psz} bytes), sha256={sha256_file(payload_out)}")
 
 
 def cmd_build_payload(args) -> None:
@@ -583,6 +818,7 @@ def cmd_build_payload(args) -> None:
         ios_files = extract_ios_refs(seven, ipsw_dir, refs, work)
         skeleton = build_var_skeleton(seven, release_dir, ipsw_dir, work)
         fw_map = load_bixi_firmware(args, recipes)
+        wifi_fw_map = load_bixi_wifi_firmware(Path(args.wifi_fw_dir), required=not args.no_wifi_fw)
 
         staging = work / "root"
         staging.mkdir(mode=0o755)
@@ -603,7 +839,7 @@ def cmd_build_payload(args) -> None:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(src_f, dest)
 
-        # Materialize recipes (plists, patched binaries, var.skel, launchd cache, available firmware)
+        # Materialize recipes (plists, patched binaries, var.skel, launchd cache, zap/iris firmware)
         jobs_dir = staging / "LaunchDaemons"
         patch = localfiles.binary_patcher(release_dir)
         order = sorted(recipes, key=lambda r: r["kind"] == "cache")
@@ -632,36 +868,107 @@ def cmd_build_payload(args) -> None:
             if dest.exists():
                 os.chmod(dest, mode)
 
+        # Inject local bixi WCN7860 (peach_v2) firmware files into fw/
+        fw_dir = staging / "fw"
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        for fname, fdata in wifi_fw_map.items():
+            fp = fw_dir / fname
+            fp.write_bytes(fdata)
+            os.chmod(fp, 0o644)
+
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
         say(f"Building compressed helper APFS volume -> {root_apfs}...")
         run_mkapfs_inproc(mkapfs_py, ["-z", "--plain", "fw", "-o", str(root_apfs), f"{manifest['volume']}={staging}"])
+        if wifi_fw_map:
+            verify_apfs_fw_files(release_dir, root_apfs, manifest["volume"], {k: len(v) for k, v in wifi_fw_map.items()})
         say(f"[OK] root.apfs = {root_apfs.stat().st_size / (1 << 20):.2f} MiB (sha256={sha256_file(root_apfs)[:16]}...)")
 
-        payload_out = out_dir / "bixi-xnu.payload"
-        mkpayload_py = release_dir / "hackios-xnu-kernel/xnuloader/mkpayload.py"
-        cmdline = args.cmdline or DEFAULT_BIXI_CMDLINE
-        memsize = (args.memsize or "200000000").lower().replace("0x", "")
-        say(f"Packaging final Stage 2 XNUP payload -> {payload_out}...")
-        say(f"  memsize: 0x{memsize}")
-        say(f"  cmdline: {cmdline}")
-        mkp_cmd = [
-            sys.executable, mkpayload_py,
-            "-o", payload_out,
-            f"kernel={kernel_path}",
-            f"rdimage={flashboot}",
-            f"ramdisk={root_apfs}",
-            "--identity", "v57",
-            "--cmdline", cmdline,
-        ]
-        if memsize:
-            mkp_cmd += ["--memsize", memsize]
-        run_checked(mkp_cmd)
+        cmdline = finalize_cmdline(args.cmdline or DEFAULT_BIXI_CMDLINE, args.auto_wifi_mac, args.wifi_mac)
+        package_xnup_payload(
+            release_dir=release_dir,
+            kernel_path=kernel_path,
+            flashboot=flashboot,
+            root_apfs=root_apfs,
+            payload_out=out_dir / "bixi-xnu.payload",
+            cmdline=cmdline,
+            memsize=args.memsize,
+        )
 
-        psz = payload_out.stat().st_size
-        if psz > (128 << 20):
-            raise SystemExit(f"ERROR: payload size {psz} exceeds 128 MiB PAYLOAD_CONTAINER_MAX!")
-        say(f"[DONE] {payload_out} = {psz / (1 << 20):.2f} MiB ({psz} bytes), sha256={sha256_file(payload_out)}")
+
+def cmd_repack_payload(args) -> None:
+    """Fast zero-IPSW-redownload upgrade: unpack existing root.apfs (or ESP payload), inject bixi WCN7860 fw/, repack with new kernel."""
+    release_dir = Path(args.release).resolve()
+    kernel_path = Path(args.kernel).resolve()
+    out_dir = Path(args.output).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if not kernel_path.is_file():
+        raise SystemExit(f"ERROR: kernel not found: {kernel_path}")
+    flashboot = release_dir / "payload/flashboot.apfs"
+    if not flashboot.is_file():
+        raise SystemExit(f"ERROR: flashboot.apfs not found: {flashboot}")
+
+    manifest, _ = load_release(release_dir)
+    vol_name = manifest["volume"]
+
+    wifi_fw_map = load_bixi_wifi_firmware(Path(args.wifi_fw_dir), required=not args.no_wifi_fw)
+
+    with tempfile.TemporaryDirectory(prefix="bixi_repack_") as td:
+        work = Path(td)
+        src_apfs = work / "old_root.apfs"
+        if args.existing_root_apfs and Path(args.existing_root_apfs).is_file():
+            shutil.copyfile(args.existing_root_apfs, src_apfs)
+            say(f"[OK] Using existing root.apfs: {args.existing_root_apfs}")
+        elif args.existing_payload and Path(args.existing_payload).is_file():
+            extract_ramdisk_from_xnup(Path(args.existing_payload), src_apfs)
+        else:
+            raise SystemExit(
+                "ERROR: provide --existing-root-apfs or --existing-payload (e.g. existing ESP bixi-xnu.payload)"
+            )
+
+        staging = work / "root"
+        say("Unpacking existing helper APFS volume (preserving all iOS 26 userland patches & permissions)...")
+        n_entries = extract_apfs_tree(release_dir, src_apfs, vol_name, staging)
+        say(f"[OK] Unpacked {n_entries} entries from existing root.apfs")
+
+        fw_dir = staging / "fw"
+        fw_dir.mkdir(parents=True, exist_ok=True)
+
+        # Ensure GPU ZAP & VPU Iris firmware remain present
+        for local_src, dst_name in ((args.zap, "gen80000_zap.mbn"), (args.iris, "vpu35_4v.mbn")):
+            lp = Path(local_src)
+            dp = fw_dir / dst_name
+            if not dp.is_file() and lp.is_file():
+                dp.write_bytes(lp.read_bytes())
+                os.chmod(dp, 0o644)
+                say(f"  [FW OK] fw/{dst_name} <- {lp} ({dp.stat().st_size} B)")
+
+        # Inject / refresh bixi WCN7860 Wi-Fi 7 firmware
+        for fname, fdata in wifi_fw_map.items():
+            fp = fw_dir / fname
+            fp.write_bytes(fdata)
+            os.chmod(fp, 0o644)
+
+        root_apfs = out_dir / "root.apfs"
+        mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
+        say(f"Rebuilding compressed helper APFS volume with WCN7860 firmware -> {root_apfs}...")
+        run_mkapfs_inproc(mkapfs_py, ["-z", "--plain", "fw", "-o", str(root_apfs), f"{vol_name}={staging}"])
+        if wifi_fw_map:
+            verify_apfs_fw_files(release_dir, root_apfs, vol_name, {k: len(v) for k, v in wifi_fw_map.items()})
+            say(f"[VERIFIED] All {len(wifi_fw_map)} WCN7860 firmware files readable inside new root.apfs")
+        say(f"[OK] root.apfs = {root_apfs.stat().st_size / (1 << 20):.2f} MiB (sha256={sha256_file(root_apfs)[:16]}...)")
+
+        cmdline = finalize_cmdline(args.cmdline or DEFAULT_BIXI_CMDLINE, args.auto_wifi_mac, args.wifi_mac)
+        package_xnup_payload(
+            release_dir=release_dir,
+            kernel_path=kernel_path,
+            flashboot=flashboot,
+            root_apfs=root_apfs,
+            payload_out=out_dir / "bixi-xnu.payload",
+            cmdline=cmdline,
+            memsize=args.memsize,
+        )
 
 
 def main() -> None:
@@ -684,13 +991,32 @@ def main() -> None:
     p.add_argument("--device", default="/dev/block/by-name/darwin_var")
     p.add_argument("--force", action="store_true", help="Overwrite existing APFS volume")
 
-    p = sub.add_parser("build-payload", help="Build bixi root.apfs & Stage 2 XNUP bixi-xnu.payload")
+    p = sub.add_parser("build-payload", help="Build bixi root.apfs & XNUP bixi-xnu.payload from IPSW")
     p.add_argument("--release", required=True)
     p.add_argument("--ipsw-dir", required=True)
-    p.add_argument("--kernel", required=True, help="Path to bixi Stage 2 mach.development.bixi")
+    p.add_argument("--kernel", required=True, help="Path to bixi mach.development.bixi")
     p.add_argument("--zap", default="/odm/firmware/gen80000_zap.mbn")
     p.add_argument("--iris", default="/odm/firmware/vpu35_4v.mbn")
+    p.add_argument("--wifi-fw-dir", default="/vendor/firmware_mnt/image/peach")
+    p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 firmware extraction")
+    p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--seven-zip", default=None)
+    p.add_argument("--memsize", default="200000000", help="Hex XNU RAM window (default 0x200000000 = 8 GB)")
+    p.add_argument("--cmdline", default=DEFAULT_BIXI_CMDLINE)
+    p.add_argument("-o", "--output", required=True)
+
+    p = sub.add_parser("repack-payload", help="Fast zero-IPSW upgrade: inject WCN7860 fw/ into existing root.apfs & repack with new kernel")
+    p.add_argument("--release", required=True)
+    p.add_argument("--kernel", required=True, help="Path to new bixi mach.development.bixi")
+    p.add_argument("--existing-root-apfs", default=None, help="Existing root.apfs path")
+    p.add_argument("--existing-payload", default=None, help="Existing ESP bixi-xnu.payload (extracts ramdisk if root.apfs missing)")
+    p.add_argument("--zap", default="/odm/firmware/gen80000_zap.mbn")
+    p.add_argument("--iris", default="/odm/firmware/vpu35_4v.mbn")
+    p.add_argument("--wifi-fw-dir", default="/vendor/firmware_mnt/image/peach")
+    p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 firmware injection")
+    p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--memsize", default="200000000", help="Hex XNU RAM window (default 0x200000000 = 8 GB)")
     p.add_argument("--cmdline", default=DEFAULT_BIXI_CMDLINE)
     p.add_argument("-o", "--output", required=True)
@@ -704,6 +1030,8 @@ def main() -> None:
         cmd_format_var(args)
     elif args.cmd == "build-payload":
         cmd_build_payload(args)
+    elif args.cmd == "repack-payload":
+        cmd_repack_payload(args)
 
 
 if __name__ == "__main__":
