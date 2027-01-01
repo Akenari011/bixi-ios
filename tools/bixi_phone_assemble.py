@@ -59,15 +59,15 @@ BIXI_AMSS20_EXPECTED_SIZE = 6930496
 # Local WCN7860 Bluetooth firmware files on bixi (/vendor/bt_firmware/image/)
 BIXI_BT_REQUIRED_FW = ("gngbtfw20.mbn", "gngbtnv20.bin")
 
-# Hardware-verified Stage 3.2e SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
+# Hardware-verified Stage 4.0 SpringBoard + Cellular baseline for Xiaomi MIX Flip 2 (bixi):
 #   - Core 7 + 7 cores (Core 0 stays with UEFI loader for live blackbox & block fallback)
 #   - Native UFS 4.0 (ufs_native=1) + CPUCP SCMI cpufreq=1 (unlocks TSENS & 1100 MHz Adreno 830)
-#   - Adreno 830 hardware Metal (adreno8=23, adreno8_return=0, gpu_log=0, metal=1, apple3=1)
+#   - Adreno 830 hardware Metal (adreno8=23, adreno8_return=0, gpu_log=0, metal=1)
 #   - Synaptics S3910 inner touch (touchscreen=2, timed TLMM SPI) + PMK8550/PM8550 buttons=1
 #   - Dual-cell BQ27Z561 battery (5165 mAh + bixi JEITA) + PMIH010X 170 Hz haptic + 3x CS35L43 audio
 #   - Native-aspect 1224x2910 (@3x 408x970 pt) DPU 12.0 A/B zero-copy 120 Hz + centered Dynamic Island
-#   - WCN7860 (peach_v2, 17cb:110e) Wi-Fi 7 (PCIe0 + ath12k, wifi_card_sleep=0) +
-#     Bluetooth (UART14 + gngbtfw20.mbn, bt=4, bt_no_ibs=1, bt_baud=3200000)
+#   - WCN7860 (peach_v2, 17cb:110e) Wi-Fi 7 + Bluetooth 5.4 (bt=4, bt_no_ibs=1, bt_baud=3200000)
+#   - SM8750 X80 MPSS + IPA 5.5 + AppleBaseband/CommCenter bridge (modem=3 bb=1 ipa_data=1)
 DEFAULT_BIXI_CMDLINE = (
     "boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 "
     "autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 "
@@ -78,7 +78,8 @@ DEFAULT_BIXI_CMDLINE = (
     "fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4 "
     "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
     "pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0 wifi_card_sleep=0 "
-    "bt=4 bt_no_ibs=1 bt_baud=3200000"
+    "bt=4 bt_no_ibs=1 bt_baud=3200000 "
+    "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2"
 )
 
 
@@ -975,6 +976,18 @@ def cmd_repack_payload(args) -> None:
         say("Unpacking existing helper APFS volume (preserving all iOS 26 userland patches & permissions)...")
         n_entries = extract_apfs_tree(release_dir, src_apfs, vol_name, staging)
         say(f"[OK] Unpacked {n_entries} entries from existing root.apfs")
+
+        for rel_bb in (
+            "lib/CommCenter",
+            "lib/libannibale-bb.dylib",
+            "LaunchDaemons/com.apple.CommCenter.plist",
+            "etc/com.apple.AppleBasebandManager.plist",
+        ):
+            bb_p = staging / rel_bb
+            if bb_p.is_file():
+                say(f"  [CELL OK] {rel_bb} ({bb_p.stat().st_size} B)")
+            else:
+                say(f"  [CELL WARN] {rel_bb} missing from existing root.apfs")
 
         fw_dir = staging / "fw"
         fw_dir.mkdir(parents=True, exist_ok=True)

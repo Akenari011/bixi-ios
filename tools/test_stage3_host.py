@@ -1642,7 +1642,209 @@ def verify_wcn7860_overlay(k90: Path) -> None:
 
     esp_inc = (k90 / "xnuloader/bixi_esp_ext.inc").read_text(encoding="utf-8")
     assert "0x100000000ULL" in esp_inc and "278528ULL" in esp_inc
-    print("[PASS] bixi Stage 3.2f all Wi-Fi 7 (dual-ELF/BHIE/ring-align/Q6-SFR/QDSS/QCC2072) + BT + lowdma + 1MiB log assertions verified")
+
+    ufs_rw = (k90 / "xnu/files/bsd/dev/annibale/annibale_ufs_rw.inc").read_text(encoding="utf-8")
+    for needle in (
+        '"modem_b", "modemfirmware_b", "modem_a", "modemfirmware_a"',
+        'bool is_fat32 = (root_ents == 0 && spf16 == 0);',
+        'ufs_fat_next_cluster',
+        "ufs: fw '%s' matched on %s (%s, %u bytes)",
+    ):
+        assert needle in ufs_rw, f"Missing {needle} in annibale_ufs_rw.inc"
+    assert '"modem_a", "modemfirmware_a", "modem_b", "modemfirmware_b"' not in ufs_rw
+
+    assert "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2" in asm_py
+    inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2" in inst_sh
+    assert "--no-modem" in inst_sh
+    print("[PASS] bixi Stage 4.0 all Wi-Fi 7 + BT + Cellular Slot-B FAT16/FAT32 + lowdma + 1MiB log assertions verified")
+
+
+UFS_SLOT_B_FAT_TEST_HEADER_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define Z_WAITOK 0
+static void *kalloc_data(size_t sz, int flags) { (void)flags; return calloc(1, sz); }
+static void kfree_data(void *p, size_t sz) { (void)sz; free(p); }
+
+struct mock_part {
+    const char *name;
+    uint8_t *img;
+    size_t size;
+};
+static struct mock_part mock_parts[4];
+
+static int annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64_t len) {
+    for (int i = 0; i < 4; i++) {
+        if (mock_parts[i].name && strcmp(mock_parts[i].name, part_name) == 0) {
+            if (offset > mock_parts[i].size || len > mock_parts[i].size - offset) return -1;
+            memcpy(buf, mock_parts[i].img + offset, (size_t)len);
+            return 0;
+        }
+    }
+    return -1;
+}
+'''
+
+UFS_SLOT_B_FAT_TEST_MAIN_C = r'''
+static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xff); p[1] = (uint8_t)(v >> 8); }
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xff); p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)((v >> 16) & 0xff); p[3] = (uint8_t)((v >> 24) & 0xff);
+}
+
+static void put_lfn_entry(uint8_t *ent, uint8_t seq, const char *s, size_t start, size_t total) {
+    memset(ent, 0xff, 32);
+    ent[0] = seq;
+    ent[11] = 0x0f;
+    ent[12] = 0; ent[13] = 0; ent[26] = 0; ent[27] = 0;
+    static const uint8_t pos[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    for (size_t i = 0; i < 13; i++) {
+        size_t idx = start + i;
+        uint16_t ch = idx < total ? (uint8_t)s[idx] : (idx == total ? 0x0000u : 0xffffu);
+        wr16(ent + pos[i], ch);
+    }
+}
+
+/* Build a minimal 4K-sector FAT16 volume with /image/ipa_fws.mdt */
+static uint8_t *make_fat16_vol(const char *payload, size_t *sz_out) {
+    const uint32_t bps = 4096, spc = 1, rsvd = 1, nfats = 1, spf = 1, root_ents = 128;
+    const uint32_t fat_off = rsvd * bps;
+    const uint32_t root_off = fat_off + nfats * spf * bps;
+    const uint32_t root_sz = root_ents * 32; /* 4096 */
+    const uint32_t data_off = root_off + root_sz;
+    const size_t total = data_off + 16 * bps;
+    uint8_t *img = calloc(1, total);
+    wr16(img + 11, bps); img[13] = spc; wr16(img + 14, rsvd); img[16] = nfats;
+    wr16(img + 17, root_ents); wr16(img + 22, spf);
+
+    /* Root dir: "IMAGE      " subdir at cluster 2 */
+    uint8_t *re = img + root_off;
+    memcpy(re, "IMAGE      ", 11); re[11] = 0x10; wr16(re + 26, 2);
+    wr16(img + fat_off + 2 * 2, 0xffff);
+
+    /* Dir cluster 2: "IPA_FWS MDT" at cluster 3 -> 5 (fragmented!) */
+    uint8_t *de = img + data_off;
+    memcpy(de, "IPA_FWS MDT", 11); de[11] = 0x20; wr16(de + 26, 3);
+    uint32_t plen = (uint32_t)strlen(payload);
+    wr32(de + 28, plen);
+    wr16(img + fat_off + 3 * 2, 5);
+    wr16(img + fat_off + 5 * 2, 0xffff);
+    memcpy(img + data_off + (3 - 2) * bps, payload, plen > bps ? bps : plen);
+    if (plen > bps) memcpy(img + data_off + (5 - 2) * bps, payload + bps, plen - bps);
+    *sz_out = total;
+    return img;
+}
+
+/* Build a minimal 512B-sector FAT32 volume with /image/modem_dtb.mdt (LFN!) & /image/modem.mdt (fragmented 3 clusters) */
+static uint8_t *make_fat32_vol(const uint8_t *modem_data, uint32_t modem_len, const char *dtb_str, size_t *sz_out) {
+    const uint32_t bps = 512, spc = 2, rsvd = 8, nfats = 1, spf32 = 8, root_clus = 2;
+    const uint32_t csize = bps * spc; /* 1024 */
+    const uint32_t fat_off = rsvd * bps;
+    const uint32_t data_off = fat_off + nfats * spf32 * bps;
+    const size_t total = data_off + 32 * csize;
+    uint8_t *img = calloc(1, total);
+    wr16(img + 11, bps); img[13] = spc; wr16(img + 14, rsvd); img[16] = nfats;
+    wr16(img + 17, 0); wr16(img + 22, 0); /* FAT32 markers */
+    wr32(img + 36, spf32); wr32(img + 44, root_clus);
+
+    /* Root cluster 2 -> subdir "IMAGE" at cluster 3 */
+    wr32(img + fat_off + 2 * 4, 0x0fffffffu);
+    uint8_t *re = img + data_off + (2 - 2) * csize;
+    memcpy(re, "IMAGE      ", 11); re[11] = 0x10; wr16(re + 26, 3); wr16(re + 20, 0);
+
+    /* IMAGE dir cluster 3 -> LFN "modem_dtb.mdt" at cluster 4, 8.3 "MODEM   MDT" at clusters 6->9->7 */
+    wr32(img + fat_off + 3 * 4, 0x0fffffffu);
+    uint8_t *de = img + data_off + (3 - 2) * csize;
+    const char *lfn = "modem_dtb.mdt";
+    put_lfn_entry(de + 0, 0x41, lfn, 0, strlen(lfn));
+    memcpy(de + 32, "MODEM_~1MDT", 11); de[32 + 11] = 0x20;
+    wr16(de + 32 + 26, 4); wr16(de + 32 + 20, 0); wr32(de + 32 + 28, (uint32_t)strlen(dtb_str));
+    wr32(img + fat_off + 4 * 4, 0x0fffffffu);
+    memcpy(img + data_off + (4 - 2) * csize, dtb_str, strlen(dtb_str));
+
+    memcpy(de + 64, "MODEM   MDT", 11); de[64 + 11] = 0x20;
+    wr16(de + 64 + 26, 6); wr16(de + 64 + 20, 0); wr32(de + 64 + 28, modem_len);
+    wr32(img + fat_off + 6 * 4, 9);
+    wr32(img + fat_off + 9 * 4, 7);
+    wr32(img + fat_off + 7 * 4, 0x0fffffffu);
+    memcpy(img + data_off + (6 - 2) * csize, modem_data, csize);
+    memcpy(img + data_off + (9 - 2) * csize, modem_data + csize, csize);
+    memcpy(img + data_off + (7 - 2) * csize, modem_data + 2 * csize, modem_len - 2 * csize);
+
+    *sz_out = total;
+    return img;
+}
+
+static bool sink_collect(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len) {
+    uint8_t *dst = (uint8_t *)ctx;
+    memcpy(dst + offset, data, len);
+    return true;
+}
+
+int main(void) {
+    /* Slot A has OLD payload, Slot B has NEW payload -> must pick Slot B first! */
+    char old_ipa[5000], new_ipa[5000];
+    memset(old_ipa, 'A', sizeof(old_ipa) - 1); old_ipa[sizeof(old_ipa) - 1] = 0;
+    memset(new_ipa, 'B', sizeof(new_ipa) - 1); new_ipa[sizeof(new_ipa) - 1] = 0;
+    memcpy(new_ipa, "SLOTB-IPA-4K", 12);
+
+    uint8_t modem_blob[2500];
+    for (size_t i = 0; i < sizeof(modem_blob); i++) modem_blob[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+    const char *dtb_blob = "BIXI-SLOTB-FAT32-DTB";
+
+    size_t sz_ma, sz_mb, sz_mfb;
+    uint8_t *img_ma = make_fat16_vol(old_ipa, &sz_ma);
+    uint8_t *img_mb = make_fat16_vol(new_ipa, &sz_mb);
+    uint8_t *img_mfb = make_fat32_vol(modem_blob, sizeof(modem_blob), dtb_blob, &sz_mfb);
+
+    mock_parts[0] = (struct mock_part){ "modem_a", img_ma, sz_ma };
+    mock_parts[1] = (struct mock_part){ "modem_b", img_mb, sz_mb };
+    mock_parts[2] = (struct mock_part){ "modemfirmware_b", img_mfb, sz_mfb };
+    mock_parts[3] = (struct mock_part){ NULL, NULL, 0 };
+
+    /* 1. FAT16 4K-sector fragmented read must hit modem_b (not modem_a) */
+    uint8_t out_ipa[5120] = { 0 };
+    uint64_t got_sz = 0;
+    assert(annibale_ufs_fat16_fw_read("ipa_fws.mdt", &got_sz, out_ipa, sizeof(out_ipa)));
+    assert(got_sz == strlen(new_ipa));
+    assert(memcmp(out_ipa, new_ipa, (size_t)got_sz) == 0);
+
+    /* 2. FAT32 512B-sector LFN lookup ("modem_dtb.mdt") must succeed on modemfirmware_b */
+    uint8_t out_dtb[128] = { 0 };
+    assert(annibale_ufs_fat16_fw_read("modem_dtb.mdt", &got_sz, out_dtb, sizeof(out_dtb)));
+    assert(got_sz == strlen(dtb_blob));
+    assert(memcmp(out_dtb, dtb_blob, (size_t)got_sz) == 0);
+
+    /* 3. FAT32 fragmented 3-cluster streaming read ("modem.mdt") must match byte-for-byte */
+    uint8_t out_modem[2500] = { 0 };
+    assert(annibale_ufs_fat16_fw_stream("modem.mdt", &got_sz, sizeof(out_modem), sink_collect, out_modem));
+    assert(got_sz == sizeof(modem_blob));
+    assert(memcmp(out_modem, modem_blob, sizeof(modem_blob)) == 0);
+
+    /* 4. Fallback to Slot A when Slot B is absent */
+    mock_parts[1].name = NULL;
+    memset(out_ipa, 0, sizeof(out_ipa));
+    assert(annibale_ufs_fat16_fw_read("ipa_fws.mdt", &got_sz, out_ipa, sizeof(out_ipa)));
+    assert(memcmp(out_ipa, old_ipa, (size_t)got_sz) == 0);
+
+    free(img_ma); free(img_mb); free(img_mfb);
+    printf("[PASS] bixi UFS Slot-B priority + FAT16 (4K) + FAT32 (LFN & fragmented) firmware reader\n");
+    return 0;
+}
+'''
+
+
+def build_ufs_fat_test_source(k90: Path) -> str:
+    txt = (k90 / "xnu/files/bsd/dev/annibale/annibale_ufs_rw.inc").read_text(encoding="utf-8")
+    start = txt.index("static bool\nufs_fat83_name(")
+    end = txt.index("extern vm_offset_t ml_io_map(", start)
+    return UFS_SLOT_B_FAT_TEST_HEADER_C + "\n" + txt[start:end] + "\n" + UFS_SLOT_B_FAT_TEST_MAIN_C
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
@@ -1699,6 +1901,7 @@ def main() -> None:
         compile_and_run(BT_SLEEP_NO_IBS_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_bt_sleep_no_ibs", td, extra_inc=stub_dir)
         compile_and_run(LOWDMA_ALIGN_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_lowdma_align", td, extra_inc=stub_dir)
         compile_and_run(WIFI_WCN7860_MHI_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_wifi_wcn7860_mhi", td, extra_inc=stub_dir)
+        compile_and_run(build_ufs_fat_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_ufs_slot_b_fat", td, extra_inc=stub_dir)
         verify_wcn7860_overlay(k90)
 
 
