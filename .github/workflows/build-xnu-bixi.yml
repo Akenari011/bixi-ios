@@ -90,26 +90,71 @@ jobs:
           git -C .work/ref-k90-kernel fetch --depth 1 origin "$UPSTREAM_K90_COMMIT"
           git -C .work/ref-k90-kernel checkout --detach FETCH_HEAD
 
+      - name: Compute cache keys for XNU deps & incremental build
+        id: cache_keys
+        run: |
+          source config/bixi.conf
+          XCODE_VER="$(xcodebuild -version | tr '\n' '-' | sed 's/[^A-Za-z0-9._-]//g')"
+          echo "k90_commit=${UPSTREAM_K90_COMMIT:0:12}" >> "$GITHUB_OUTPUT"
+          echo "xcode_ver=${XCODE_VER}" >> "$GITHUB_OUTPUT"
+          echo "overlay_hash=$(shasum -a 256 tools/apply_bixi_overlay.py tools/bixi_s3910_touch.c | shasum -a 256 | awk '{print substr($1,1,12)}')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached XNU Stage 1/2 deps & SDK
+        id: cache_deps
+        uses: actions/cache@v4
+        with:
+          path: .work/ref-k90-kernel/xnu-deps
+          key: xnu26-deps-${{ steps.cache_keys.outputs.xcode_ver }}-${{ steps.cache_keys.outputs.k90_commit }}
+
+      - name: Restore cached XNU source tree & incremental BUILD objects
+        id: cache_src
+        uses: actions/cache@v4
+        with:
+          path: .work/ref-k90-kernel/xnu-src
+          key: xnu26-src-${{ steps.cache_keys.outputs.xcode_ver }}-${{ steps.cache_keys.outputs.k90_commit }}-${{ steps.cache_keys.outputs.overlay_hash }}
+          restore-keys: |
+            xnu26-src-${{ steps.cache_keys.outputs.xcode_ver }}-${{ steps.cache_keys.outputs.k90_commit }}-
+
       - name: Apply bixi overlay
         run: python3 tools/apply_bixi_overlay.py --k90-dir .work/ref-k90-kernel
 
-      - name: Fetch Apple OSS xnu-12377.121.6 & apply patches
+      - name: Fetch Apple OSS xnu-12377.121.6 & apply patches (skip if cached)
         working-directory: .work/ref-k90-kernel
-        run: bash xnu26/apply.sh
+        run: |
+          if [ -d xnu-src/xnu-12377.121.6 ]; then
+            echo "[CACHE HIT] xnu-src/xnu-12377.121.6 already present; build-macos.sh will sync changed overlay files incrementally."
+          else
+            bash xnu26/apply.sh
+          fi
 
-      - name: Prepare XNU Stage 1 SDK & OSS headers (no KDK required)
+      - name: Prepare XNU Stage 1 SDK & OSS headers (skip if cached)
         working-directory: .work/ref-k90-kernel
-        run: bash xnu26/deps-macos.sh --stage1
+        run: |
+          if [ "${{ steps.cache_deps.outputs.cache-hit }}" = "true" ] && [ -d xnu-deps/26/sdk ]; then
+            echo "[CACHE HIT] Skipping deps-macos.sh --stage1"
+          else
+            bash xnu26/deps-macos.sh --stage1
+          fi
 
-      - name: Export & install XNU kernel headers
+      - name: Export & install XNU kernel headers (skip if deps cached)
         working-directory: .work/ref-k90-kernel
-        run: NO_WIFI=1 bash xnu26/build-macos.sh exporthdrs installhdrs
+        run: |
+          if [ "${{ steps.cache_deps.outputs.cache-hit }}" = "true" ] && [ -f xnu-deps/26/lib/libfirehose_kernel.a ]; then
+            echo "[CACHE HIT] Skipping exporthdrs/installhdrs"
+          else
+            NO_WIFI=1 bash xnu26/build-macos.sh exporthdrs installhdrs
+          fi
 
-      - name: Build Stage 2 static kernel libs (libfirehose_kernel & libpthread_kext)
+      - name: Build Stage 2 static kernel libs (skip if cached)
         working-directory: .work/ref-k90-kernel
-        run: bash xnu26/deps-macos.sh --stage2
+        run: |
+          if [ "${{ steps.cache_deps.outputs.cache-hit }}" = "true" ] && [ -f xnu-deps/26/lib/libfirehose_kernel.a ] && [ -f xnu-deps/26/lib/libpthread_kext.a ]; then
+            echo "[CACHE HIT] Skipping deps-macos.sh --stage2"
+          else
+            bash xnu26/deps-macos.sh --stage2
+          fi
 
-      - name: Compile bixi XNU 12377.121.6 kernel (Stage 1 bring-up, NO_WIFI=1)
+      - name: Compile bixi XNU 12377.121.6 kernel (incremental, NO_WIFI=1)
         working-directory: .work/ref-k90-kernel
         run: NO_WIFI=1 bash xnu26/build-macos.sh
 
