@@ -532,6 +532,27 @@ def load_bixi_firmware(args, recipes) -> dict[str, bytes]:
     return fw
 
 
+def run_mkapfs_inproc(mkapfs_py: Path, mkapfs_args: list[str]) -> None:
+    """Run upstream mkapfs.py in-process with ThreadPoolExecutor (Android lacks /dev/shm for sem_open)."""
+    import concurrent.futures
+    import importlib.util
+    import runpy
+
+    apfs_dir = str(mkapfs_py.parent)
+    if apfs_dir not in sys.path:
+        sys.path.insert(0, apfs_dir)
+
+    orig_pool = concurrent.futures.ProcessPoolExecutor
+    orig_argv = sys.argv
+    concurrent.futures.ProcessPoolExecutor = concurrent.futures.ThreadPoolExecutor
+    sys.argv = [str(mkapfs_py)] + [str(a) for a in mkapfs_args]
+    try:
+        runpy.run_path(str(mkapfs_py), run_name="__main__")
+    finally:
+        sys.argv = orig_argv
+        concurrent.futures.ProcessPoolExecutor = orig_pool
+
+
 def cmd_build_payload(args) -> None:
     release_dir = Path(args.release).resolve()
     ipsw_dir = Path(args.ipsw_dir).resolve()
@@ -609,10 +630,7 @@ def cmd_build_payload(args) -> None:
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
         say(f"Building compressed helper APFS volume -> {root_apfs}...")
-        run_checked(
-            [sys.executable, mkapfs_py, "-z", "--plain", "fw", "-o", root_apfs, f"{manifest['volume']}={staging}"],
-            stdout=subprocess.DEVNULL,
-        )
+        run_mkapfs_inproc(mkapfs_py, ["-z", "--plain", "fw", "-o", str(root_apfs), f"{manifest['volume']}={staging}"])
         say(f"[OK] root.apfs = {root_apfs.stat().st_size / (1 << 20):.2f} MiB (sha256={sha256_file(root_apfs)[:16]}...)")
 
         payload_out = out_dir / "bixi-xnu.payload"
