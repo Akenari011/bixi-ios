@@ -301,11 +301,139 @@ def main():
     else:
         print("  [OK/IDEMPOTENT] fix-mc-ce-neon-clobbers-and-sha512")
 
+    # 7. Hook periodic Core 0 blackbox flushing into xnuloader watch loop
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_03_ufs_block_watch.inc"),
+        [
+            (
+                'static void usb_hp_watch_idle(uint64_t started, uint64_t budget, uint64_t last_pet);',
+                'static void usb_hp_watch_idle(uint64_t started, uint64_t budget, uint64_t last_pet);\n'
+                'static void bixi_watch_flush_blackbox(const struct kernel_live *live, uint64_t slide);',
+            ),
+            (
+                '\t\tusb_hp_watch_idle(started, budget, last_pet);\n'
+                '\t\tui_watch_kernel_boot(live, slide);',
+                '\t\tusb_hp_watch_idle(started, budget, last_pet);\n'
+                '\t\tui_watch_kernel_boot(live, slide);\n'
+                '\t\tbixi_watch_flush_blackbox(live, slide);',
+            ),
+        ],
+        "loader-watch-live-blackbox",
+    )
+
+    # 8. Xiaomi MIX Flip 2 (bixi) inner OLED Synaptics S3910 touch driver overlay:
+    #    - AVDD GPIO 114 (K90) -> GPIO 112 (bixi)
+    #    - Precision CNTVCT_EL0-timed Mode-0 bit-bang SPI (~800 kHz, 0xFF read fill)
+    #    - Replace Goodix protocol with verified S3910 TouchComm v1 (keeps annibale_goodix_* ABI)
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_touch_bus_private.h"),
+        [
+            (
+                '#define PIN_AVDD                114u      /* high = analog supply on */',
+                '#define PIN_AVDD                112u      /* bixi inner S3910 AVDD 3.3V enable */',
+            ),
+            (
+                'static bool\n'
+                'bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)\n'
+                '{\n'
+                '\tgpio_set(PIN_CS, false);\n'
+                '\tfor (uint32_t i = 0; i < length; i++) {\n'
+                '\t\tuint8_t out = tx ? tx[i] : 0, in = 0;\n'
+                '\n'
+                '\t\tfor (int bit = 7; bit >= 0; bit--) {\n'
+                '\t\t\tgpio_set(bitbang_out, out >> bit & 1);\n'
+                '\t\t\tgpio_set(PIN_CLK, true);\n'
+                '\t\t\tin = (uint8_t)(in << 1 | gpio_get(bitbang_in));\n'
+                '\t\t\tgpio_set(PIN_CLK, false);\n'
+                '\t\t}\n'
+                '\t\tif (rx) {\n'
+                '\t\t\trx[i] = in;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tgpio_set(PIN_CS, true);\n'
+                '\treturn true;\n'
+                '}',
+                'static inline void\n'
+                'bitbang_wait_ticks(uint64_t ticks)\n'
+                '{\n'
+                '\tuint64_t start, now;\n'
+                '\t__asm__ volatile ("mrs %0, cntvct_el0" : "=r" (start));\n'
+                '\tdo {\n'
+                '\t\t__asm__ volatile ("mrs %0, cntvct_el0" : "=r" (now));\n'
+                '\t} while ((now - start) < ticks);\n'
+                '}\n'
+                '\n'
+                'static bool\n'
+                'bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)\n'
+                '{\n'
+                '\tgpio_set(PIN_CLK, false);\n'
+                '\tgpio_set(PIN_CS, false);\n'
+                '\t__builtin_arm_dsb(0xf);\n'
+                '\tbitbang_wait_ticks(58u); /* ~3 us CS setup at 19.2 MHz */\n'
+                '\tfor (uint32_t i = 0; i < length; i++) {\n'
+                '\t\tuint8_t out = tx ? tx[i] : 0xffu, in = 0;\n'
+                '\n'
+                '\t\tfor (int bit = 7; bit >= 0; bit--) {\n'
+                '\t\t\tgpio_set(bitbang_out, (out >> bit) & 1u);\n'
+                '\t\t\t__builtin_arm_dsb(0xf);\n'
+                '\t\t\tbitbang_wait_ticks(11u); /* ~570 ns */\n'
+                '\t\t\tgpio_set(PIN_CLK, true);\n'
+                '\t\t\t__builtin_arm_dsb(0xf);\n'
+                '\t\t\tbitbang_wait_ticks(11u);\n'
+                '\t\t\tin = (uint8_t)((in << 1) | (gpio_get(bitbang_in) ? 1u : 0u));\n'
+                '\t\t\tgpio_set(PIN_CLK, false);\n'
+                '\t\t\t__builtin_arm_dsb(0xf);\n'
+                '\t\t}\n'
+                '\t\tif (rx) {\n'
+                '\t\t\trx[i] = in;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tbitbang_wait_ticks(58u); /* ~3 us CS hold */\n'
+                '\tgpio_set(PIN_CS, true);\n'
+                '\t__builtin_arm_dsb(0xf);\n'
+                '\tbitbang_wait_ticks(192u); /* ~10 us inter-xfer quiet gap */\n'
+                '\treturn true;\n'
+                '}',
+            ),
+        ],
+        "bixi-s3910-bus-gpio112-timed-spi",
+    )
+
+    shutil.copy2(
+        os.path.join(ROOT, "tools/bixi_s3910_touch.c"),
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_goodix.c"),
+    )
+    print("  [INSTALLED] bixi-s3910-touch -> xnu/files/bsd/dev/annibale/annibale_goodix.c")
+
+    # 9. Safe bixi kernel boot defaults (generic GOP software scaling fb_flip=0, no K90-only BDF/BT)
+    patch_file(
+        os.path.join(k90, "xnu/files/pexpert/gen/annibale_boot_defaults.h"),
+        [
+            (
+                '\t"adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_keep=1 adreno8_return=0 " \\\n',
+                '\t"adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_keep=1 adreno8_return=1 " \\\n',
+            ),
+            (
+                '\t"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2 fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
+                '\t"fb_idle_probe=3 " \\\n'
+                '\t"pcie_power=1 pcie_sleep_clock=board pcie_bdf=bd_p11.elf pcie_smps_hpm=1 pcie_bt_en=1 " \\\n'
+                '\t"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 " \\\n'
+                '\t"ufs_native_auto_hibern8=2 " \\\n'
+                '\t"bt=4 mesa=1"',
+                '\t"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2 fb_flip=0 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
+                '\t"fb_idle_probe=0 " \\\n'
+                '\t"ufs_native_auto_hibern8=2 " \\\n'
+                '\t"mesa=1"',
+            ),
+        ],
+        "bixi-safe-boot-defaults",
+    )
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage1"
+        env["LOADER_VERSION"] = "bixi-stage2"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")

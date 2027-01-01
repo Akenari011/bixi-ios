@@ -221,13 +221,25 @@ bixi_esp_load_payload(void)
 	BS->free_pool(handles);
 }
 
+static efi_block_io *bixi_nvram_bio = NULL;
+static uint64_t bixi_watch_last_flush_ticks = 0;
+static uint32_t bixi_watch_last_klog_len = 0;
+
 static void
-bixi_nvram_save_raw_log(const char *data, uint64_t len)
+bixi_nvram_cache_bio(void)
 {
 	static const char16 nv_name[] = u"darwin_nvram";
-	if (BS == NULL || data == NULL || len == 0 || firmware_fault) return;
+	if (bixi_nvram_bio == NULL && BS != NULL && !firmware_fault) {
+		bixi_nvram_bio = find_partition_named(nv_name, sizeof(nv_name) / sizeof(nv_name[0]));
+	}
+}
 
-	efi_block_io *bio = find_partition_named(nv_name, sizeof(nv_name) / sizeof(nv_name[0]));
+static void
+bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
+{
+	if (BS == NULL || data == NULL || len == 0 || firmware_fault) return;
+	bixi_nvram_cache_bio();
+	efi_block_io *bio = bixi_nvram_bio;
 	if (bio == NULL || bio->media == NULL || bio->media->block_size == 0) return;
 
 	uint64_t bs = bio->media->block_size;
@@ -250,9 +262,63 @@ bixi_nvram_save_raw_log(const char *data, uint64_t len)
 	efi_status ws = bio->write_blocks(bio, bio->media->media_id, start_lba, aligned, block_buffer);
 	if (!EFI_ERROR(ws)) {
 		bio->flush_blocks(bio);
-		print("bixi-log: raw blackbox saved %d bytes to darwin_nvram +16MiB\n", len);
-	} else {
+		if (!quiet) {
+			print("bixi-log: raw blackbox saved %d bytes to darwin_nvram +16MiB\n", len);
+		}
+	} else if (!quiet) {
 		print("bixi-log: raw blackbox write failed (%x)\n", ws);
+	}
+}
+
+static void
+bixi_watch_flush_blackbox(const struct kernel_live *live, uint64_t slide)
+{
+	if (live == NULL || bixi_nvram_bio == NULL || firmware_fault) return;
+	if (!hc_is_uefis_while_running()) return;
+
+	uint64_t now = READ_SYSREG(CNTVCT_EL0);
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	if (freq == 0) return;
+	if (bixi_watch_last_flush_ticks != 0 && (now - bixi_watch_last_flush_ticks) < freq * 2ULL) {
+		return;
+	}
+
+	flush_dcache(live->log_len + slide, live->log_len + slide + 4);
+	uint32_t klen = *(volatile uint32_t *)(live->log_len + slide);
+	uint64_t max_klen = live->log_head + live->log_ring;
+	if (klen == 0 || klen > max_klen || klen == bixi_watch_last_klog_len) {
+		return;
+	}
+
+	const char *klog = (const char *)(live->log + slide);
+	flush_dcache((uint64_t)(uintptr_t)klog, (uint64_t)(uintptr_t)(klog + klen));
+	flush_dcache(live->log_ring_at + slide, live->log_ring_at + slide + 4);
+	flush_dcache(live->log_wrapped + slide, live->log_wrapped + slide + 4);
+
+	compose_live_log(live, slide);
+	if (staged_len > 0) {
+		bixi_nvram_save_raw_log(staged_data, staged_len, 1);
+		bixi_watch_last_klog_len = klen;
+		bixi_watch_last_flush_ticks = now;
+	}
+}
+
+static void
+bixi_esp_delete_file(const char16 *target_path)
+{
+	static const efi_guid sfs_guid = EFI_SIMPLE_FILE_SYSTEM_GUID;
+	if (BS == NULL || bixi_esp_vol_handle == NULL || firmware_fault) return;
+
+	bixi_efi_sfs *sfs = NULL;
+	bixi_efi_file *root = NULL;
+	if (!EFI_ERROR(BS->handle_protocol(bixi_esp_vol_handle, &sfs_guid, (void **)&sfs)) && sfs != NULL &&
+	    !EFI_ERROR(sfs->open_volume(sfs, &root)) && root != NULL) {
+		bixi_efi_file *f = NULL;
+		if (!EFI_ERROR(root->open(root, &f, target_path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && f != NULL) {
+			f->del(f);
+		}
+		root->flush(root);
+		root->close(root);
 	}
 }
 
@@ -329,7 +395,7 @@ bixi_esp_save_log(const char *data, uint64_t len)
 		len = staged_len;
 	}
 	/* Channel 1: polled raw BlockIo write to darwin_nvram +16 MiB (works even under held_irq_mask) */
-	bixi_nvram_save_raw_log(data, len);
+	bixi_nvram_save_raw_log(data, len, 0);
 	/* Channel 2: standard FAT32 file on win_esp */
 	bixi_esp_save_file(log_path, data, len);
 }
@@ -338,8 +404,16 @@ static void
 bixi_esp_save_preboot_log(void)
 {
 	static const char16 pre_path[] = u"\\EFI\\bixi-ios\\bixi_xnu_preboot.log";
+	static const char16 last_path[] = u"\\EFI\\bixi-ios\\bixi_xnu_last.log";
+	bixi_watch_last_flush_ticks = 0;
+	bixi_watch_last_klog_len = 0;
+	bixi_nvram_cache_bio();
+	/* Remove stale bixi_xnu_last.log from prior boots so logs can never be confused */
+	bixi_esp_delete_file(last_path);
 	compose_logs(NULL, 0);
 	bixi_esp_save_file(pre_path, staged_data, staged_len);
+	/* Seed raw blackbox with current preboot header so even an instant reset updates it */
+	bixi_nvram_save_raw_log(staged_data, staged_len, 1);
 }
 
 #endif /* BIXI_ESP_EXT_INC */

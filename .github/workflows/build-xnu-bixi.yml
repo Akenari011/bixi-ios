@@ -113,8 +113,9 @@ jobs:
         working-directory: .work/ref-k90-kernel
         run: NO_WIFI=1 bash xnu26/build-macos.sh
 
-      - name: Package Stage 1 XNUP kernel payload & checksums
+      - name: Package Stage 1/2 XNUP kernel payload & checksums
         run: |
+          source config/bixi.conf
           mkdir -p out
           KBIN=".work/ref-k90-kernel/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
           ls -lh "$KBIN"
@@ -122,14 +123,14 @@ jobs:
           python3 .work/ref-k90-kernel/xnuloader/mkpayload.py \
             -o out/bixi-stage1-xnu.payload \
             --identity v57 \
-            --cmdline "cpus=8 -v" \
+            --cmdline "${DEFAULT_BOOTARGS:-bootcpu=7 cpus=7 -v}" \
             kernel=out/mach.development.bixi
           shasum -a 256 out/* | tee out/SHA256SUMS-xnu.txt
 
       - name: Upload bixi XNU 12377 kernel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bixi-ios-xnu12377-stage1
+          name: bixi-ios-xnu12377-stage2
           path: |
             out/mach.development.bixi
             out/bixi-stage1-xnu.payload
