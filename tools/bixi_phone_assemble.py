@@ -373,6 +373,17 @@ def cmd_write_darwin(args) -> None:
     say(f"Verified {dev} size = {part_size / (1 << 30):.2f} GiB (need {min_need / (1 << 30):.2f} GiB)")
 
     with open(dev, "r+b", buffering=0) as out_f:
+        if not args.force:
+            all_nxsb = True
+            for name in DMGS:
+                os.lseek(out_f.fileno(), DARWIN_OFFSETS_4K[name] * 4096, os.SEEK_SET)
+                if out_f.read(4096)[32:36] != b"NXSB":
+                    all_nxsb = False
+                    break
+            if all_nxsb:
+                say(f"[SKIP] {dev} already holds all 3 APFS containers (os/systemos/appos NXSB OK); pass --force to rewrite")
+                return
+
         for name in DMGS:
             src = ipsw_dir / f"{name}.dmg"
             byte_off = DARWIN_OFFSETS_4K[name] * 4096
@@ -550,7 +561,7 @@ def cmd_build_payload(args) -> None:
         staging = work / "root"
         staging.mkdir(mode=0o755)
         by_path = {r["path"]: r for r in recipes}
-        entries = manifest["root"]
+        entries = manifest["root"]["entries"] if isinstance(manifest["root"], dict) else manifest["root"]
 
         # Copy static open-source userland tree from release/root
         for rel, kind, mode, target in entries:
@@ -638,6 +649,7 @@ def main() -> None:
     p.add_argument("--release", required=True)
     p.add_argument("--ipsw-dir", required=True)
     p.add_argument("--device", default="/dev/block/by-name/darwin")
+    p.add_argument("--force", action="store_true", help="Force rewrite even if APFS NXSB already present")
 
     p = sub.add_parser("format-var", help="Format darwin_var as APFS Data volume")
     p.add_argument("--release", required=True)
