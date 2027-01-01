@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.6.7-stage4-bixi-smarttx-fix}"
+BIXI_TAG="${BIXI_TAG:-v0.6.8-stage4-bixi-userland-diag}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -49,7 +49,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================="
-echo " bixi-ios Stage 4.7 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
+echo " bixi-ios Stage 4.8 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
 echo " Release: ${BIXI_TAG} | Zero-PC | Zero-Termux | Zero-Slot-Write"
 echo "================================================================="
 
@@ -153,11 +153,12 @@ fi
 # -------------------------------------------------------------------------
 # [Step 2/6] Fetch bixi Stage 3 kernel/loader & upstream v0.3.15 OSS skeleton
 # -------------------------------------------------------------------------
-echo "[Step 2/6] Downloading bixi Stage 4.5 kernel, boot menu, loader, assembler & v0.3.15 OSS skeleton..."
+echo "[Step 2/6] Downloading bixi Stage 4.8 kernel, boot menu, loader, diag dylib, assembler & v0.3.15 OSS skeleton..."
 curl -fL# "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
 curl -fL# "${BIXI_BASE_URL}/BixiBootMenu.efi"       -o "${WORK}/BixiBootMenu.efi"
 curl -fL# "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
 curl -fL# "${BIXI_BASE_URL}/mach.development.bixi"  -o "${WORK}/mach.development.bixi"
+curl -fL# "${BIXI_BASE_URL}/libbixi-oslog.dylib"    -o "${WORK}/libbixi-oslog.dylib"
 
 if [ ! -f "${REL_DIR}/manifest.json" ]; then
     curl -fL# "${K90_REL_URL}" -o "${WORK}/hackios-k90-v0.3.15.tar.gz"
@@ -205,7 +206,7 @@ if [ "${UPGRADE_ONLY}" = "1" ]; then
     fi
     umount "${ESP_MNT}" || true
 
-    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --bt-fw-dir /vendor/bt_firmware/image --memsize 200000000 -o ${OUT_DIR}"
+    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --bt-fw-dir /vendor/bt_firmware/image --oslog-dylib ${WORK}/libbixi-oslog.dylib --memsize 200000000 -o ${OUT_DIR}"
     if [ -f "${OUT_DIR}/root.apfs" ]; then
         REPACK_ARGS="${REPACK_ARGS} --existing-root-apfs ${OUT_DIR}/root.apfs"
     elif [ -n "${EXISTING_ESP_PAYLOAD}" ]; then
@@ -248,7 +249,7 @@ else
     # -------------------------------------------------------------------------
     # [Step 5/6] Assemble bixi root.apfs (with local WCN7860 Wi-Fi/BT fw/) + XNUP payload
     # -------------------------------------------------------------------------
-    echo "[Step 5/6] Assembling bixi Stage 3 root.apfs & bixi-xnu.payload..."
+    echo "[Step 5/6] Assembling bixi Stage 4.8 root.apfs & bixi-xnu.payload..."
     BUILD_EXTRA=""
     if [ "${NO_WIFI}" = "1" ]; then
         BUILD_EXTRA="--no-wifi-fw --no-bt-fw --no-auto-wifi-mac"
@@ -264,6 +265,7 @@ else
         --iris /odm/firmware/vpu35_4v.mbn \
         --wifi-fw-dir /vendor/firmware_mnt/image/peach \
         --bt-fw-dir /vendor/bt_firmware/image \
+        --oslog-dylib "${WORK}/libbixi-oslog.dylib" \
         --seven-zip "${ENV_DIR}/7zz-musl.sh" \
         --memsize 200000000 \
         ${BUILD_EXTRA} \
@@ -272,9 +274,9 @@ else
 fi
 
 # -------------------------------------------------------------------------
-# [Step 6/6] Deploy Stage 3 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
+# [Step 6/6] Deploy Stage 4.8 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
 # -------------------------------------------------------------------------
-echo "[Step 6/6] Deploying Stage 4.5 boot menu, loader & payload onto 512 MiB win_esp..."
+echo "[Step 6/6] Deploying Stage 4.8 boot menu, loader & payload onto 512 MiB win_esp..."
 mkdir -p "${ESP_MNT}"
 umount "${ESP_MNT}" 2>/dev/null || true
 mount -t vfat -o rw /dev/block/by-name/win_esp "${ESP_MNT}"

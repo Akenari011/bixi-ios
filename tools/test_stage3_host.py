@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.6.7-stage4-bixi-smarttx-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.7"
+    assert "v0.6.8-stage4-bixi-userland-diag" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.8"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -3535,6 +3535,103 @@ int main(void) {
     print("[PASS] bixi Stage 4.7 Smart Transmit IND hold guard & upstream test-annibale-qtee.py")
 
 
+def verify_stage4_8_oslog_diag() -> None:
+    """Stage 4.8: ASan+UBSan test for tools/bixi_oslog_diag.c redaction/filtering & idempotent inject.conf wiring."""
+    tools_dir = Path(__file__).resolve().parent
+    diag_c = tools_dir / "bixi_oslog_diag.c"
+    assert diag_c.is_file(), "tools/bixi_oslog_diag.c missing"
+
+    harness = (
+        '#define BIXI_OSLOG_HOST_TEST 1\n'
+        '#include <assert.h>\n'
+        f'#include "{diag_c}"\n'
+        r'''
+int main(void) {
+    /* Profile selection */
+    assert(bixi_select_profile("audiomxd") != NULL);
+    assert(bixi_select_profile("VoiceMemos") != NULL);
+    assert(bixi_select_profile("CommCenter") != NULL);
+    assert(bixi_select_profile("systemstatusd") != NULL);
+    assert(bixi_select_profile("SpringBoard") != NULL);
+    assert(bixi_select_profile("bluetoothd") == NULL);
+    assert(bixi_select_profile(NULL) == NULL);
+
+    /* Keyword matching */
+    const struct bixi_diag_profile *am = bixi_select_profile("audiomxd");
+    assert(bixi_match_words("[VirtualAudio] EXCEPTION: could not get input device", am->keywords));
+    assert(!bixi_match_words("[VirtualAudio] unrelated heartbeat ok", am->keywords));
+    const struct bixi_diag_profile *cc = bixi_select_profile("CommCenter");
+    assert(bixi_match_words("[ct.sub] secondary slot 2 CUniq signal=-74", cc->keywords));
+
+    /* Privacy redaction: IMEI(15), IMSI(15), ICCID(20), phone(11), MAC, while preserving 0x hex & short ints */
+    char out[256];
+    const char *raw = "sub 1 iccid=89860123456789012345 imei=862827071234567 tel=13800138000 mac=aa:bb:cc:dd:ee:ff err=0xe00002c7 rsrp=-74 rate=48000\nnext";
+    size_t n = bixi_redact_line(raw, out, sizeof(out));
+    assert(n > 0 && strstr(out, "89860123") == NULL);
+    assert(strstr(out, "86282707") == NULL);
+    assert(strstr(out, "13800138") == NULL);
+    assert(strstr(out, "aa:bb:cc") == NULL);
+    assert(strstr(out, "iccid=<num>") != NULL);
+    assert(strstr(out, "imei=<num>") != NULL);
+    assert(strstr(out, "tel=<num>") != NULL);
+    assert(strstr(out, "mac=<mac>") != NULL);
+    assert(strstr(out, "err=0xe00002c7") != NULL);
+    assert(strstr(out, "rsrp=-74") != NULL);
+    assert(strstr(out, "rate=48000 next") != NULL);
+
+    /* Short buffer safety */
+    char tiny[8];
+    size_t tn = bixi_redact_line("0123456789012345", tiny, sizeof(tiny));
+    assert(tn < sizeof(tiny) && tiny[tn] == '\0');
+    assert(strcmp(tiny, "<num>") == 0);
+
+    puts("[PASS] Stage 4.8 bixi_oslog_diag privacy redaction, profile & keyword tests (ASan+UBSan)");
+    return 0;
+}
+'''
+    )
+    with tempfile.TemporaryDirectory(prefix="bixi_s48_") as td48:
+        td_p = Path(td48)
+        src = td_p / "test_s48.c"
+        exe = td_p / "test_s48"
+        src.write_text(harness, encoding="utf-8")
+        cc = "gcc" if subprocess.run(["which", "gcc"], capture_output=True).returncode == 0 else "clang"
+        subprocess.run([
+            cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            str(src), "-o", str(exe),
+        ], check=True)
+        subprocess.run([str(exe)], check=True)
+
+        # Test idempotent inject_bixi_oslog_dylib + clean removal
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bixi_phone_assemble", tools_dir / "bixi_phone_assemble.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        staging = td_p / "staging"
+        (staging / "etc").mkdir(parents=True)
+        (staging / "etc/inject.conf").write_text("/annibale/lib/libannibale-bb.dylib CommCenter\n", encoding="utf-8")
+        fake_dylib = td_p / "libbixi-oslog.dylib"
+        fake_dylib.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+
+        assert mod.inject_bixi_oslog_dylib(staging, str(fake_dylib)) is True
+        assert mod.inject_bixi_oslog_dylib(staging, str(fake_dylib)) is True
+        lines = (staging / "etc/inject.conf").read_text(encoding="utf-8").splitlines()
+        assert lines.count("/annibale/lib/libbixi-oslog.dylib audiomxd VoiceMemos CommCenter systemstatusd SpringBoard") == 1
+        assert (staging / "lib/libbixi-oslog.dylib").is_file()
+
+        assert mod.inject_bixi_oslog_dylib(staging, None) is False
+        lines_after = (staging / "etc/inject.conf").read_text(encoding="utf-8").splitlines()
+        assert lines_after == ["/annibale/lib/libannibale-bb.dylib CommCenter"]
+        assert not (staging / "lib/libbixi-oslog.dylib").exists()
+
+    inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "libbixi-oslog.dylib" in inst_sh and "--oslog-dylib" in inst_sh
+    print("[PASS] bixi Stage 4.8 userland oslog diagnostic wiring & idempotent inject.conf")
+
+
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
@@ -3609,6 +3706,7 @@ def main() -> None:
         verify_stage4_5_overlay(k90)
         verify_stage4_6_overlay(k90)
         verify_stage4_7_overlay(k90)
+        verify_stage4_8_oslog_diag()
 
 
 if __name__ == "__main__":

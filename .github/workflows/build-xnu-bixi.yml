@@ -188,6 +188,13 @@ jobs:
           done
           echo "[VERIFIED] Stage 3.2d WCN7860 Wi-Fi 7 (async-SBS off, ASPM/PS off) & BT (Peri 3.2M, no-IBS) linked into mach.development.bixi"
           cp "$KBIN" out/mach.development.bixi
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fblocks \
+            -dynamiclib -install_name /annibale/lib/libbixi-oslog.dylib \
+            -Wall -Wextra -Werror -Wl,-undefined,dynamic_lookup \
+            -o out/libbixi-oslog.dylib tools/bixi_oslog_diag.c
+          codesign --force --sign - out/libbixi-oslog.dylib
+          codesign --verify --strict out/libbixi-oslog.dylib
+          ls -lh out/libbixi-oslog.dylib
           python3 .work/ref-k90-kernel/xnuloader/mkpayload.py \
             -o out/bixi-stage1-xnu.payload \
             --identity v57 \
@@ -201,6 +208,7 @@ jobs:
           name: bixi-ios-xnu12377-stage2
           path: |
             out/mach.development.bixi
+            out/libbixi-oslog.dylib
             out/bixi-stage1-xnu.payload
             out/SHA256SUMS-xnu.txt
           retention-days: 30

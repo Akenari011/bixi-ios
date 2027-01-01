@@ -1079,6 +1079,7 @@ def cmd_build_payload(args) -> None:
             os.chmod(fp, 0o644)
 
         rebrand_control_ipa(staging / "share/AnnibaleControl.ipa")
+        inject_bixi_oslog_dylib(staging, args.oslog_dylib)
 
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
@@ -1098,6 +1099,44 @@ def cmd_build_payload(args) -> None:
             cmdline=cmdline,
             memsize=args.memsize,
         )
+
+
+def inject_bixi_oslog_dylib(staging: Path, oslog_dylib: str | None) -> bool:
+    """Install or cleanly remove /annibale/lib/libbixi-oslog.dylib and its etc/inject.conf entry (idempotent)."""
+    lib_dst = staging / "lib/libbixi-oslog.dylib"
+    inject_conf = staging / "etc/inject.conf"
+    entry_prefix = "/annibale/lib/libbixi-oslog.dylib "
+    entry_line = "/annibale/lib/libbixi-oslog.dylib audiomxd VoiceMemos CommCenter systemstatusd SpringBoard"
+
+    existing_lines: list[str] = []
+    if inject_conf.is_file():
+        existing_lines = [ln for ln in inject_conf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    filtered = [ln for ln in existing_lines if not ln.startswith(entry_prefix)]
+
+    if oslog_dylib:
+        src = Path(oslog_dylib)
+        if not src.is_file():
+            raise SystemExit(f"ERROR: --oslog-dylib not found: {src}")
+        lib_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, lib_dst)
+        os.chmod(lib_dst, 0o755)
+        filtered.append(entry_line)
+        inject_conf.parent.mkdir(parents=True, exist_ok=True)
+        inject_conf.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+        os.chmod(inject_conf, 0o644)
+        say(f"  [DIAG OK] Injected lib/libbixi-oslog.dylib ({lib_dst.stat().st_size} B) into etc/inject.conf")
+        return True
+
+    removed = False
+    if lib_dst.is_file():
+        lib_dst.unlink()
+        removed = True
+    if inject_conf.is_file() and len(filtered) != len(existing_lines):
+        inject_conf.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+        removed = True
+    if removed:
+        say("  [DIAG OK] Removed previous libbixi-oslog.dylib from root.apfs")
+    return False
 
 
 def cmd_repack_payload(args) -> None:
@@ -1169,6 +1208,7 @@ def cmd_repack_payload(args) -> None:
             os.chmod(fp, 0o644)
 
         rebrand_control_ipa(staging / "share/AnnibaleControl.ipa")
+        inject_bixi_oslog_dylib(staging, args.oslog_dylib)
 
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
@@ -1221,6 +1261,7 @@ def main() -> None:
     p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 Wi-Fi firmware extraction")
     p.add_argument("--bt-fw-dir", default="/vendor/bt_firmware/image")
     p.add_argument("--no-bt-fw", action="store_true", help="Skip WCN7860 Bluetooth firmware extraction")
+    p.add_argument("--oslog-dylib", default=None, help="Optional libbixi-oslog.dylib to inject into root.apfs")
     p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--seven-zip", default=None)
@@ -1239,6 +1280,7 @@ def main() -> None:
     p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 Wi-Fi firmware injection")
     p.add_argument("--bt-fw-dir", default="/vendor/bt_firmware/image")
     p.add_argument("--no-bt-fw", action="store_true", help="Skip WCN7860 Bluetooth firmware injection")
+    p.add_argument("--oslog-dylib", default=None, help="Optional libbixi-oslog.dylib to inject into root.apfs")
     p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--memsize", default="200000000", help="Hex XNU RAM window (default 0x200000000 = 8 GB)")
