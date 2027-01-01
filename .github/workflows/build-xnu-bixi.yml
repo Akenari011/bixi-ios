@@ -194,7 +194,13 @@ jobs:
             -o out/libbixi-oslog.dylib tools/bixi_oslog_diag.c
           codesign --force --sign - out/libbixi-oslog.dylib
           codesign --verify --strict out/libbixi-oslog.dylib
-          ls -lh out/libbixi-oslog.dylib
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fobjc-arc \
+            -dynamiclib -install_name /annibale/lib/libbixi-fixes.dylib \
+            -Wall -Wextra -Werror -framework Foundation -lobjc -Wl,-undefined,dynamic_lookup \
+            -o out/libbixi-fixes.dylib tools/bixi_userland_fixes.m
+          codesign --force --sign - out/libbixi-fixes.dylib
+          codesign --verify --strict out/libbixi-fixes.dylib
+          ls -lh out/libbixi-oslog.dylib out/libbixi-fixes.dylib
           python3 .work/ref-k90-kernel/xnuloader/mkpayload.py \
             -o out/bixi-stage1-xnu.payload \
             --identity v57 \
@@ -209,6 +215,7 @@ jobs:
           path: |
             out/mach.development.bixi
             out/libbixi-oslog.dylib
+            out/libbixi-fixes.dylib
             out/bixi-stage1-xnu.payload
             out/SHA256SUMS-xnu.txt
           retention-days: 30

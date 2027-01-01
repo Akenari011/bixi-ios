@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.6.9-stage4-bixi-diag-v2" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.6.9"
+    assert "v0.7.0-stage4-bixi-dualsim-voicememos-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.7.0"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -3651,9 +3651,96 @@ int main(void) {
         assert lines_after == ["/annibale/lib/libannibale-bb.dylib CommCenter"]
         assert not (staging / "lib/libbixi-oslog.dylib").exists()
 
-    inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "libbixi-oslog.dylib" in inst_sh and "--oslog-dylib" in inst_sh
     print("[PASS] bixi Stage 4.9 userland oslog diagnostic wiring & idempotent inject.conf")
+
+
+def verify_stage4_10_userland_fixes() -> None:
+    """Stage 4.10: ASan+UBSan test for tools/bixi_userland_fixes.m helpers & clean diag->fixes migration."""
+    tools_dir = Path(__file__).resolve().parent
+    fixes_m = tools_dir / "bixi_userland_fixes.m"
+    assert fixes_m.is_file(), "tools/bixi_userland_fixes.m missing"
+
+    harness = (
+        '#define BIXI_FIXES_HOST_TEST 1\n'
+        '#include <assert.h>\n'
+        f'#include "{fixes_m}"\n'
+        r'''
+int main(void) {
+    /* 1. SpatialCapture mode detection */
+    assert(bixi_is_spatial_capture_mode_cstr("SpatialCapture"));
+    assert(bixi_is_spatial_capture_mode_cstr("AVAudioSessionModeSpatialCapture"));
+    assert(!bixi_is_spatial_capture_mode_cstr("Default"));
+    assert(!bixi_is_spatial_capture_mode_cstr("AVAudioSessionModeDefault"));
+    assert(!bixi_is_spatial_capture_mode_cstr("VoiceChat"));
+    assert(!bixi_is_spatial_capture_mode_cstr(""));
+    assert(!bixi_is_spatial_capture_mode_cstr(NULL));
+
+    /* 2. SIM status ready detection */
+    assert(bixi_is_sim_status_ready_cstr("kCTSIMSupportSIMStatusReady"));
+    assert(!bixi_is_sim_status_ready_cstr("kCTSIMSupportSIMStatusNotInserted"));
+    assert(!bixi_is_sim_status_ready_cstr(""));
+    assert(!bixi_is_sim_status_ready_cstr(NULL));
+
+    /* 3. Dual-SIM capability promotion only when >=2 SIMs ready or already enabled */
+    assert(bixi_effective_dualsim_cap(0, 0) == 0);
+    assert(bixi_effective_dualsim_cap(1, 1) == 1);
+    assert(bixi_effective_dualsim_cap(0, 2) == 2);
+    assert(bixi_effective_dualsim_cap(1, 2) == 2);
+    assert(bixi_effective_dualsim_cap(2, 1) == 2);
+
+    puts("[PASS] Stage 4.10 bixi_userland_fixes pure C decision logic (ASan+UBSan)");
+    return 0;
+}
+'''
+    )
+    with tempfile.TemporaryDirectory(prefix="bixi_s410_") as td410:
+        td_p = Path(td410)
+        src = td_p / "test_s410.c"
+        exe = td_p / "test_s410"
+        src.write_text(harness, encoding="utf-8")
+        cc = "gcc" if subprocess.run(["which", "gcc"], capture_output=True).returncode == 0 else "clang"
+        subprocess.run([
+            cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            str(src), "-o", str(exe),
+        ], check=True)
+        subprocess.run([str(exe)], check=True)
+
+        # Verify upgrading from v0.6.9 (with libbixi-oslog.dylib) to v0.7.0 (with libbixi-fixes.dylib)
+        # cleanly removes libbixi-oslog.dylib and installs libbixi-fixes.dylib idempotently.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bixi_phone_assemble", tools_dir / "bixi_phone_assemble.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        staging = td_p / "staging"
+        (staging / "etc").mkdir(parents=True)
+        (staging / "etc/inject.conf").write_text("/annibale/lib/libannibale-bb.dylib CommCenter\n", encoding="utf-8")
+        fake_oslog = td_p / "libbixi-oslog.dylib"
+        fake_oslog.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+        fake_fixes = td_p / "libbixi-fixes.dylib"
+        fake_fixes.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x11" * 60)
+
+        assert mod.inject_bixi_oslog_dylib(staging, str(fake_oslog)) is True
+        assert (staging / "lib/libbixi-oslog.dylib").is_file()
+
+        assert mod.inject_bixi_oslog_dylib(staging, None) is False
+        assert mod.inject_bixi_fixes_dylib(staging, str(fake_fixes)) is True
+        assert mod.inject_bixi_fixes_dylib(staging, str(fake_fixes)) is True
+
+        assert not (staging / "lib/libbixi-oslog.dylib").exists()
+        assert (staging / "lib/libbixi-fixes.dylib").is_file()
+        lines = (staging / "etc/inject.conf").read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            "/annibale/lib/libannibale-bb.dylib CommCenter",
+            "/annibale/lib/libbixi-fixes.dylib audiomxd VoiceMemos SpringBoard",
+        ]
+
+    inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "libbixi-fixes.dylib" in inst_sh and "--fixes-dylib" in inst_sh
+    assert "--oslog-dylib" not in inst_sh, "v0.7.0 install_ios26_phone.sh must not keep temporary --oslog-dylib active"
+    print("[PASS] bixi Stage 4.10 libbixi-fixes.dylib wiring & auto-cleanup of temporary libbixi-oslog.dylib")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
@@ -3731,6 +3818,7 @@ def main() -> None:
         verify_stage4_6_overlay(k90)
         verify_stage4_7_overlay(k90)
         verify_stage4_8_oslog_diag()
+        verify_stage4_10_userland_fixes()
 
 
 if __name__ == "__main__":

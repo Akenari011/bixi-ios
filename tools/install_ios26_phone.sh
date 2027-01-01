@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.6.9-stage4-bixi-diag-v2}"
+BIXI_TAG="${BIXI_TAG:-v0.7.0-stage4-bixi-dualsim-voicememos-fix}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -153,12 +153,12 @@ fi
 # -------------------------------------------------------------------------
 # [Step 2/6] Fetch bixi Stage 3 kernel/loader & upstream v0.3.15 OSS skeleton
 # -------------------------------------------------------------------------
-echo "[Step 2/6] Downloading bixi Stage 4.8 kernel, boot menu, loader, diag dylib, assembler & v0.3.15 OSS skeleton..."
+echo "[Step 2/6] Downloading bixi Stage 4.10 kernel, boot menu, loader, userland fixes dylib, assembler & v0.3.15 OSS skeleton..."
 curl -fL# "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
 curl -fL# "${BIXI_BASE_URL}/BixiBootMenu.efi"       -o "${WORK}/BixiBootMenu.efi"
 curl -fL# "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
 curl -fL# "${BIXI_BASE_URL}/mach.development.bixi"  -o "${WORK}/mach.development.bixi"
-curl -fL# "${BIXI_BASE_URL}/libbixi-oslog.dylib"    -o "${WORK}/libbixi-oslog.dylib"
+curl -fL# "${BIXI_BASE_URL}/libbixi-fixes.dylib"    -o "${WORK}/libbixi-fixes.dylib"
 
 if [ ! -f "${REL_DIR}/manifest.json" ]; then
     curl -fL# "${K90_REL_URL}" -o "${WORK}/hackios-k90-v0.3.15.tar.gz"
@@ -206,7 +206,7 @@ if [ "${UPGRADE_ONLY}" = "1" ]; then
     fi
     umount "${ESP_MNT}" || true
 
-    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --bt-fw-dir /vendor/bt_firmware/image --oslog-dylib ${WORK}/libbixi-oslog.dylib --memsize 200000000 -o ${OUT_DIR}"
+    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --bt-fw-dir /vendor/bt_firmware/image --fixes-dylib ${WORK}/libbixi-fixes.dylib --memsize 200000000 -o ${OUT_DIR}"
     if [ -f "${OUT_DIR}/root.apfs" ]; then
         REPACK_ARGS="${REPACK_ARGS} --existing-root-apfs ${OUT_DIR}/root.apfs"
     elif [ -n "${EXISTING_ESP_PAYLOAD}" ]; then
@@ -249,7 +249,7 @@ else
     # -------------------------------------------------------------------------
     # [Step 5/6] Assemble bixi root.apfs (with local WCN7860 Wi-Fi/BT fw/) + XNUP payload
     # -------------------------------------------------------------------------
-    echo "[Step 5/6] Assembling bixi Stage 4.8 root.apfs & bixi-xnu.payload..."
+    echo "[Step 5/6] Assembling bixi Stage 4.10 root.apfs & bixi-xnu.payload..."
     BUILD_EXTRA=""
     if [ "${NO_WIFI}" = "1" ]; then
         BUILD_EXTRA="--no-wifi-fw --no-bt-fw --no-auto-wifi-mac"
@@ -265,7 +265,7 @@ else
         --iris /odm/firmware/vpu35_4v.mbn \
         --wifi-fw-dir /vendor/firmware_mnt/image/peach \
         --bt-fw-dir /vendor/bt_firmware/image \
-        --oslog-dylib "${WORK}/libbixi-oslog.dylib" \
+        --fixes-dylib "${WORK}/libbixi-fixes.dylib" \
         --seven-zip "${ENV_DIR}/7zz-musl.sh" \
         --memsize 200000000 \
         ${BUILD_EXTRA} \
@@ -274,9 +274,9 @@ else
 fi
 
 # -------------------------------------------------------------------------
-# [Step 6/6] Deploy Stage 4.8 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
+# [Step 6/6] Deploy Stage 4.10 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
 # -------------------------------------------------------------------------
-echo "[Step 6/6] Deploying Stage 4.8 boot menu, loader & payload onto 512 MiB win_esp..."
+echo "[Step 6/6] Deploying Stage 4.10 boot menu, loader & payload onto 512 MiB win_esp..."
 mkdir -p "${ESP_MNT}"
 umount "${ESP_MNT}" 2>/dev/null || true
 mount -t vfat -o rw /dev/block/by-name/win_esp "${ESP_MNT}"
