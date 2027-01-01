@@ -6517,11 +6517,407 @@ svc_tzsc_start(void)
         "bixi-bb-dualsim-telemetry-and-queue64",
     )
 
+    # 30. Stage 5: bixi (Xiaomi MIX Flip 2) camera pipeline alignment
+    #     Hardware verified against denial/linux-perpetua sm8750-xiaomi-bixi.dts (9deb1c302),
+    #     camcc-sm8750.c, ov32b40.c, ov50e40.c, gt9764.c and on-device stock V5.5.1 modules:
+    #       - Rear Wide OVX8000 (0x5650 @ CCI0 M1 0x10): CSIPHY1 (0x0adab000, PHY_NUM_SEL=2, 3-trio C-PHY),
+    #         CAMCC PHY1 (0x10024/0x1003c/0x10040), ldoi1=1.176V, ldom7=3.104V VAF (no mode reg),
+    #         mode 19 (2560x1920@30 RAW10 + VC1 2560x480 PDAF), GT9764BER VCM (0x02=0x00/0x02, 0x06=0x40, 0x07=0x03).
+    #       - Front OV32B40 (0x3242 @ QUPv3 SE9 GPIO4/5 0x10): CSIPHY4 (0x0adb1000, PHY_NUM_SEL=5, 4-lane D-PHY),
+    #         ldom1=1.104V, bobb2 allowed for front power sequence, mode 3 (3264x1836@30 RAW10 BGGR, VC=2 via reg 0x4813),
+    #         integer-line exposure (NO << 4 shift; verified by ov32b40.c & stock FillExposureSettings disassembly).
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/sys/annibale_camera.h"),
+        [
+            (
+                "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 6440u\n"
+                "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES 16136u",
+                "/* bixi-stage5-camera-hdr: OV32B40 mode 3 = 9788 B, OVX8000 mode 19 = 16184 B, bounded max 32768 B */\n"
+                "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 9788u\n"
+                "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES 16184u\n"
+                "#define ANNIBALE_CAMERA_MAX_PROFILE_BYTES 32768u",
+            ),
+        ],
+        "bixi-stage5-camera-hdr",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_hw.inc"),
+        [
+            (
+                "#define CSIPHY3_PHYS            0x0adaf000UL\n"
+                "#define CSIPHY3_SIZE            0x00002000UL",
+                "/* bixi-stage5-camera-hw: rear wide OVX8000 routes into CSIPHY1 (0x0adab000), not K90 CSIPHY3 */\n"
+                "#define CSIPHY1_PHYS            0x0adab000UL\n"
+                "#define CSIPHY1_SIZE            0x00002000UL\n"
+                "#define CSIPHY3_PHYS            0x0adaf000UL\n"
+                "#define CSIPHY3_SIZE            0x00002000UL",
+            ),
+            (
+                '\t{ "ldom1",  1200u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm8010m_l1: front OV20B DVDD (1.056..1.200 V) */\n'
+                '\t{ "ldoi1",  1152u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm_v8i_l1: rear wide OV50E DVDD (1.152 V) */\n'
+                '\t{ "ldom5",  1800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l5: front OV20B DOVDD (1.8 V, no mode reg) */\n'
+                '\t{ "ldob10", 1800u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm_humu_l10: rear wide OV50E DOVDD (1.8 V) */\n'
+                '\t{ "ldom3",  2800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l3: front OV20B AVDD (2.8 V, no mode reg) */\n'
+                '\t{ "ldob8",  3104u, ANNIBALE_RPMH_MODE_HPM,  true  }, /* pm_humu_l8: rear wide VCM AF (3.104 V, enabled only by back sensor sequence) */',
+                '\t{ "ldom1",  1104u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm8010m_l1: bixi front OV32B40 DVDD (1.104 V) */\n'
+                '\t{ "ldoi1",  1176u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm_v8i_l1: bixi rear wide OVX8000 DVDD (1.176 V) */\n'
+                '\t{ "ldom5",  1800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l5: bixi front OV32B40 DOVDD (1.8 V, no mode reg) */\n'
+                '\t{ "ldob10", 1800u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm_humu_l10: bixi rear wide OVX8000 DOVDD (1.8 V) */\n'
+                '\t{ "ldom3",  2800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l3: bixi front OV32B40 AVDD (2.8 V, no mode reg) */\n'
+                '\t{ "ldom7",  3104u, ANNIBALE_RPMH_MODE_NONE, true  }, /* pm8010m_l7: bixi rear wide GT9764BER VAF (3.104 V, no mode reg) */',
+            ),
+            (
+                "#define FRONT_SENSOR_ID_EXPECTED      0x2042u",
+                "#define FRONT_SENSOR_ID_EXPECTED      0x3242u",
+            ),
+        ],
+        "bixi-stage5-camera-hw",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_clock.inc"),
+        [
+            (
+                "#define CAMCC_PHY3_TIMER_CMD     0x10064u\n"
+                "#define CAMCC_PHY3_TIMER_CBCR    0x1007cu\n"
+                "#define CAMCC_PHY3_RX_CBCR       0x10080u",
+                "/* bixi-stage5-camera-clock: rear wide OVX8000 uses CSIPHY1 (camcc-sm8750.c 0x10024/0x1003c/0x10040) */\n"
+                "#define CAMCC_PHY1_TIMER_CMD     0x10024u\n"
+                "#define CAMCC_PHY1_TIMER_CBCR    0x1003cu\n"
+                "#define CAMCC_PHY1_RX_CBCR       0x10040u\n"
+                "#define CAMCC_PHY3_TIMER_CMD     0x10064u\n"
+                "#define CAMCC_PHY3_TIMER_CBCR    0x1007cu\n"
+                "#define CAMCC_PHY3_RX_CBCR       0x10080u",
+            ),
+            (
+                "\tcam_native_rcgs[4].command = back ? CAMCC_PHY3_TIMER_CMD : CAMCC_PHY4_TIMER_CMD;\n"
+                "\tcam_native_branches[3] = back ? CAMCC_PHY3_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR;\n"
+                "\tcam_native_branches[4] = back ? CAMCC_PHY3_RX_CBCR : CAMCC_PHY4_RX_CBCR;",
+                "\tcam_native_rcgs[4].command = back ? CAMCC_PHY1_TIMER_CMD : CAMCC_PHY4_TIMER_CMD;\n"
+                "\tcam_native_branches[3] = back ? CAMCC_PHY1_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR;\n"
+                "\tcam_native_branches[4] = back ? CAMCC_PHY1_RX_CBCR : CAMCC_PHY4_RX_CBCR;",
+            ),
+            (
+                '\t\tcase 2:\n'
+                '\t\t\tok = power[i].value == 0 || power[i].value == (back ? 1u : 1200000u);\n'
+                '\t\t\tok = ok && annibale_rpmh_regulator(back ? "ldoi1" : "ldom1", back ? 1152u : 1200u,\n'
+                '\t\t\t    power[i].value != 0,\n'
+                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tbreak;',
+                '\t\tcase 2:\n'
+                '\t\t\tok = power[i].value == 0 || power[i].value == 1u ||\n'
+                '\t\t\t    power[i].value == (back ? 1176000u : 1104000u);\n'
+                '\t\t\tok = ok && annibale_rpmh_regulator(back ? "ldoi1" : "ldom1", back ? 1176u : 1104u,\n'
+                '\t\t\t    power[i].value != 0,\n'
+                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tbreak;',
+            ),
+            (
+                '\t\t\tok = annibale_rpmh_regulator("ldob8", 3104u, power[i].value != 0,\n'
+                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);',
+                '\t\t\tok = annibale_rpmh_regulator("ldom7", 3104u, power[i].value != 0,\n'
+                '\t\t\t    ANNIBALE_RPMH_MODE_NONE);',
+            ),
+            (
+                '\t\tcase 14:\n'
+                '\t\t\tok = back && (power[i].value == 0 || power[i].value == 3296000u) &&\n'
+                '\t\t\t    annibale_rpmh_regulator("bobb2", 3296u, power[i].value != 0,\n'
+                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_AUTO : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tbreak;',
+                '\t\tcase 14:\n'
+                '\t\t\t/* bixi front OV32B40 also powers PM8010M parent bobb2 (3.296 V) in its stock power sequence. */\n'
+                '\t\t\tok = (power[i].value == 0 || power[i].value == 3296000u) &&\n'
+                '\t\t\t    annibale_rpmh_regulator("bobb2", 3296u, power[i].value != 0,\n'
+                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_AUTO : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tbreak;',
+            ),
+            (
+                "\t/* OV20B40 0x3500..0x3502 stores integration lines in Q4 fixed-point ([3:0] fractional). */\n"
+                "\tuint32_t raw_exp = cam_native_is_ov20b_m4(cam_profile) ? (lines << 4u) : lines;",
+                "\t/* bixi OV32B40 & OVX8000 both store integer integration lines directly in 0x3500..0x3502 (no << 4). */\n"
+                "\tuint32_t raw_exp = lines;",
+            ),
+            (
+                "\tstatic const uint8_t setup[][2] = { { 0x02u, 0x02u }, { 0x06u, 0x40u }, { 0x07u, 0x07u }, { 0x0bu, 0x03u } };\n"
+                "\n"
+                "\tif (!cam_native_is_ovx8000_m24(cam_profile)) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tuint32_t found_control = cam_native_lens_read(0x02u, 1u);\n"
+                "\tuint32_t found_position = cam_native_lens_read(0x03u, 2u);\n"
+                "\tcam_native_lens_ready = true;\n"
+                "\tfor (size_t i = 0; cam_native_lens_ready && i < sizeof(setup) / sizeof(setup[0]); i++) {\n"
+                "\t\tcam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, setup[i][0], setup[i][1], 0, 2u);\n"
+                "\t}",
+                "\t/* bixi GT9764BER init (stock actuatorDriver & denial gt9764.c): soft-wake 0x02=0x00 (+1 ms), SAC 0x02=0x02, 0x06=0x40, tvib 0x07=0x03 */\n"
+                "\tstatic const struct { uint8_t reg, val; uint16_t delay_us; } setup[] = {\n"
+                "\t\t{ 0x02u, 0x00u, 1000u },\n"
+                "\t\t{ 0x02u, 0x02u,  100u },\n"
+                "\t\t{ 0x06u, 0x40u,  100u },\n"
+                "\t\t{ 0x07u, 0x03u,  100u },\n"
+                "\t};\n"
+                "\n"
+                "\tif (!cam_native_is_ovx8000_m24(cam_profile)) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tuint32_t found_control = cam_native_lens_read(0x02u, 1u);\n"
+                "\tuint32_t found_position = cam_native_lens_read(0x03u, 2u);\n"
+                "\tcam_native_lens_ready = true;\n"
+                "\tfor (size_t i = 0; cam_native_lens_ready && i < sizeof(setup) / sizeof(setup[0]); i++) {\n"
+                "\t\tcam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, setup[i].reg, setup[i].val, 0, 2u);\n"
+                "\t\tif (cam_native_lens_ready && setup[i].delay_us != 0) {\n"
+                "\t\t\tdelay_for_interval(setup[i].delay_us, NSEC_PER_USEC);\n"
+                "\t\t}\n"
+                "\t}",
+            ),
+        ],
+        "bixi-stage5-camera-clock",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_phy.inc"),
+        [
+            (
+                "\tvm_offset_t *mapping = cphy ? &cam_phy3_base : &cam_phy4_base;\n"
+                "\tif (*mapping == 0) {\n"
+                "\t\t*mapping = ml_io_map(cphy ? CSIPHY3_PHYS : CSIPHY4_PHYS,\n"
+                "\t\t    cphy ? CSIPHY3_SIZE : CSIPHY4_SIZE);\n"
+                "\t}",
+                "\t/* bixi-stage5-camera-phy: rear wide OVX8000 uses CSIPHY1 (0x0adab000, ldof1+ldog3); front OV32B40 uses CSIPHY4 (0x0adb1000, ldoi3+ldog3) */\n"
+                "\tvm_offset_t *mapping = cphy ? &cam_phy3_base : &cam_phy4_base;\n"
+                "\tif (*mapping == 0) {\n"
+                "\t\t*mapping = ml_io_map(cphy ? CSIPHY1_PHYS : CSIPHY4_PHYS,\n"
+                "\t\t    cphy ? CSIPHY1_SIZE : CSIPHY4_SIZE);\n"
+                "\t}",
+            ),
+        ],
+        "bixi-stage5-camera-phy",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_native.inc"),
+        [
+            (
+                "\tuint32_t receive = (cam_profile->lane_count - 1u) | (cam_profile->lane_assign << 4) |\n"
+                "\t    ((back ? 4u : 5u) << 20) | (back ? 1u << 24 : 0);",
+                "\t/* bixi-stage5-camera-native: CSID980 PHY_NUM_SEL = phy_idx + 1 -> CSIPHY1=2u (rear wide), CSIPHY4=5u (front) */\n"
+                "\tuint32_t receive = (cam_profile->lane_count - 1u) | (cam_profile->lane_assign << 4) |\n"
+                "\t    ((back ? 2u : 5u) << 20) | (back ? 1u << 24 : 0);",
+            ),
+        ],
+        "bixi-stage5-camera-native",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc"),
+        [
+            (
+                "#define OV20B_M4_FLL_MIN        3333u\n"
+                "#define OV20B_M4_FLL_MAX        6666u\n"
+                "#define OV20B_M4_MARGIN         4u\n"
+                "#define OV20B_M4_LINE_NS        10000u\n"
+                "#define OV20B_M4_GAIN_UNITY     256u\n"
+                "#define OV20B_M4_GAIN_DEFAULT   1024u\n"
+                "#define OV20B_M4_GAIN_MAX       4088u\n"
+                "#define OV20B_M4_BLACK_10BIT    64u",
+                "/* bixi-stage5-camera-exp: front OV32B40 mode 3 (3264x1836@30, FLL=5324, margin=32, line=6261 ns, gain 1x..15.5x) */\n"
+                "#define OV20B_M4_FLL_MIN        5324u\n"
+                "#define OV20B_M4_FLL_MAX        10648u\n"
+                "#define OV20B_M4_MARGIN         32u\n"
+                "#define OV20B_M4_LINE_NS        6261u\n"
+                "#define OV20B_M4_GAIN_UNITY     256u\n"
+                "#define OV20B_M4_GAIN_DEFAULT   512u\n"
+                "#define OV20B_M4_GAIN_MAX       3968u\n"
+                "#define OV20B_M4_BLACK_10BIT    64u",
+            ),
+            (
+                "static bool\n"
+                "cam_native_is_ov20b_m4(const struct annibale_camera_profile *p)\n"
+                "{\n"
+                "\treturn p != NULL && p->sensor == 2u && p->mode == 4u &&\n"
+                "\t       p->width == 2592u && p->height == 1458u;\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "cam_native_is_ovx8000_m24(const struct annibale_camera_profile *p)\n"
+                "{\n"
+                "\treturn p != NULL && p->sensor == 1u && p->mode == 24u &&\n"
+                "\t       p->width == 2560u && p->height == 1920u;\n"
+                "}",
+                "static bool\n"
+                "cam_native_is_ov20b_m4(const struct annibale_camera_profile *p)\n"
+                "{\n"
+                "\treturn p != NULL && p->sensor == 2u && p->mode == 3u &&\n"
+                "\t       p->width == 3264u && p->height == 1836u;\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "cam_native_is_ovx8000_m24(const struct annibale_camera_profile *p)\n"
+                "{\n"
+                "\treturn p != NULL && p->sensor == 1u && p->mode == 19u &&\n"
+                "\t       p->width == 2560u && p->height == 1920u;\n"
+                "}",
+            ),
+        ],
+        "bixi-stage5-camera-exp",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_pdaf.inc"),
+        [
+            (
+                "\treturn boot_cam_pdaf != 0 && cam_profile != NULL &&\n"
+                "\t       cam_profile->sensor == 1u && cam_profile->mode == 24u;",
+                "\t/* bixi-stage5-camera-pdaf: OVX8000 2560x1920+PDAF is mode 19 on bixi */\n"
+                "\treturn boot_cam_pdaf != 0 && cam_profile != NULL &&\n"
+                "\t       cam_profile->sensor == 1u && cam_profile->mode == 19u;",
+            ),
+            (
+                "\t\t    cam_eeprom_u16_be(0x126du), cam_eeprom_u16_be(0x1713u));",
+                "\t\t    cam_eeprom_u16_be(0x126du), cam_eeprom_u16_be(cam_eeprom_cache[0x0001u] == 0x10u ? 0x1713u : 0x1714u));",
+            ),
+        ],
+        "bixi-stage5-camera-pdaf",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_profile.inc"),
+        [
+            (
+                "static int\n"
+                "cam_profile_validate(const void *data, size_t bytes)\n"
+                "{\n"
+                "\tstatic const uint8_t expected[SHA256_DIGEST_LENGTH] = {\n"
+                "\t\t0xc8, 0xe1, 0x07, 0xdf, 0xc7, 0x59, 0x91, 0x28,\n"
+                "\t\t0xb2, 0xb1, 0xe1, 0xef, 0x96, 0x61, 0xcf, 0x62,\n"
+                "\t\t0x93, 0xf6, 0xf7, 0xc7, 0xb5, 0xd3, 0x09, 0x84,\n"
+                "\t\t0x08, 0x7e, 0x98, 0x6f, 0xd0, 0xae, 0x1f, 0x08,\n"
+                "\t};\n"
+                "\tstatic const uint8_t expected_back[SHA256_DIGEST_LENGTH] = {\n"
+                "\t\t0x83, 0x27, 0x35, 0x46, 0x2b, 0xe3, 0xfe, 0x12,\n"
+                "\t\t0x26, 0xa2, 0x36, 0x01, 0xb4, 0x1c, 0xe7, 0xdd,\n"
+                "\t\t0x53, 0x25, 0x27, 0x49, 0x62, 0xff, 0x9b, 0x17,\n"
+                "\t\t0xe6, 0x90, 0xc3, 0x9f, 0xa3, 0xd4, 0xaf, 0x9e,\n"
+                "\t};\n"
+                "\tconst struct annibale_camera_profile *profile = data;\n"
+                "\tuint8_t digest[SHA256_DIGEST_LENGTH];\n"
+                "\tSHA256_CTX context;\n"
+                "\n"
+                "\tif (data == NULL || (bytes != CAM_NATIVE_PROFILE_BYTES && bytes != CAM_BACK_PROFILE_BYTES) ||\n"
+                "\t    profile->bytes != bytes ||\n"
+                "\t    memcmp(profile->magic, ANNIBALE_CAMERA_PROFILE_MAGIC, sizeof(profile->magic)) != 0) {\n"
+                "\t\treturn EINVAL;\n"
+                "\t}\n"
+                "\t/* Includes mode geometry, all operations/delays, power sequences and the source-module hash. */\n"
+                "\tSHA256_Init(&context);\n"
+                "\tSHA256_Update(&context, data, bytes);\n"
+                "\tSHA256_Final(digest, &context);\n"
+                "\tconst uint8_t *selected = profile->sensor == 1u ? expected_back : expected;\n"
+                "\treturn memcmp(digest, selected, sizeof(digest)) == 0 ? 0 : EINVAL;\n"
+                "}",
+                "/* bixi-stage5-camera-profile: strict structural, geometry, power-rail, and register validation */\n"
+                "static int\n"
+                "cam_profile_validate(const void *data, size_t bytes)\n"
+                "{\n"
+                "\tconst struct annibale_camera_profile *profile = data;\n"
+                "\tif (data == NULL || bytes < sizeof(*profile) || bytes > ANNIBALE_CAMERA_MAX_PROFILE_BYTES ||\n"
+                "\t    profile->bytes != bytes ||\n"
+                "\t    memcmp(profile->magic, ANNIBALE_CAMERA_PROFILE_MAGIC, sizeof(profile->magic)) != 0) {\n"
+                "\t\treturn EINVAL;\n"
+                "\t}\n"
+                "\tif (profile->up_count > 16u || profile->down_count > 16u ||\n"
+                "\t    profile->init_count > 2048u || profile->mode_count > 1024u ||\n"
+                "\t    profile->on_count > 64u || profile->off_count > 64u ||\n"
+                "\t    profile->on_count == 0u || profile->off_count == 0u) {\n"
+                "\t\treturn EINVAL;\n"
+                "\t}\n"
+                "\tsize_t power_n = (size_t)profile->up_count + (size_t)profile->down_count;\n"
+                "\tsize_t reg_n = (size_t)profile->init_count + (size_t)profile->mode_count +\n"
+                "\t    (size_t)profile->on_count + (size_t)profile->off_count;\n"
+                "\tsize_t expected_bytes = sizeof(*profile) +\n"
+                "\t    power_n * sizeof(struct annibale_camera_power) +\n"
+                "\t    reg_n * sizeof(struct annibale_camera_register);\n"
+                "\tif (expected_bytes != bytes) {\n"
+                "\t\treturn EINVAL;\n"
+                "\t}\n"
+                "\tbool ok_geom = false;\n"
+                "\tif (profile->sensor == 1u) {\n"
+                "\t\tok_geom = (profile->mode == 19u && profile->width == 2560u && profile->height == 1920u &&\n"
+                "\t\t    profile->stride == 3200u && profile->bayer == 0u && profile->lane_count == 3u &&\n"
+                "\t\t    profile->lane_assign == 0x210u && profile->virtual_channel == 0u &&\n"
+                "\t\t    profile->data_type == 0x2bu);\n"
+                "\t} else if (profile->sensor == 2u) {\n"
+                "\t\tok_geom = (profile->mode == 3u && profile->width == 3264u && profile->height == 1836u &&\n"
+                "\t\t    profile->stride == 4080u && profile->bayer == 3u && profile->lane_count == 4u &&\n"
+                "\t\t    profile->lane_assign == 0x3210u && profile->virtual_channel <= 3u &&\n"
+                "\t\t    profile->data_type == 0x2bu);\n"
+                "\t}\n"
+                "\tif (!ok_geom || (uint64_t)profile->stride * (uint64_t)profile->height > CAMERA_SLOT_SIZE) {\n"
+                "\t\treturn EINVAL;\n"
+                "\t}\n"
+                "\tconst struct annibale_camera_power *pw = (const void *)(profile + 1);\n"
+                "\tfor (size_t i = 0; i < power_n; i++) {\n"
+                "\t\tif (pw[i].delay_ms > 500u) {\n"
+                "\t\t\treturn EINVAL;\n"
+                "\t\t}\n"
+                "\t\tswitch (pw[i].type) {\n"
+                "\t\tcase 0u:\n"
+                "\t\t\tif (pw[i].value != 0u && pw[i].value != 19200000u) {\n"
+                "\t\t\t\treturn EINVAL;\n"
+                "\t\t\t}\n"
+                "\t\t\tbreak;\n"
+                "\t\tcase 1u: case 2u: case 3u: case 8u: case 14u:\n"
+                "\t\t\tbreak;\n"
+                "\t\tcase 4u:\n"
+                "\t\t\tif (profile->sensor != 1u) {\n"
+                "\t\t\t\treturn EINVAL;\n"
+                "\t\t\t}\n"
+                "\t\t\tbreak;\n"
+                "\t\tdefault:\n"
+                "\t\t\treturn EINVAL;\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\tconst struct annibale_camera_register *regs = (const void *)(pw + power_n);\n"
+                "\tfor (size_t i = 0; i < reg_n; i++) {\n"
+                "\t\tif (regs[i].address_bytes != 2u || regs[i].data_bytes != 1u ||\n"
+                "\t\t    regs[i].operation != 0u || regs[i].delay_us > 20000u) {\n"
+                "\t\t\treturn EINVAL;\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\treturn 0;\n"
+                "}",
+            ),
+        ],
+        "bixi-stage5-camera-profile",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera.c"),
+        [
+            (
+                "\t\t\tif ((cmd.bytes != CAM_NATIVE_PROFILE_BYTES && cmd.bytes != CAM_BACK_PROFILE_BYTES) ||\n"
+                "\t\t\t    cmd.a || cmd.b || cmd.c || cmd.d ||\n"
+                "\t\t\t    uio_resid(uio) != (user_ssize_t)cmd.bytes) {\n"
+                "\t\t\t\treturn EINVAL;\n"
+                "\t\t\t}",
+                "\t\t\t/* bixi-stage5-camera-c: bounded flexible RWCTAB03 size validated by cam_profile_validate() */\n"
+                "\t\t\tif (cmd.bytes < sizeof(struct annibale_camera_profile) ||\n"
+                "\t\t\t    cmd.bytes > ANNIBALE_CAMERA_MAX_PROFILE_BYTES ||\n"
+                "\t\t\t    cmd.a || cmd.b || cmd.c || cmd.d ||\n"
+                "\t\t\t    uio_resid(uio) != (user_ssize_t)cmd.bytes) {\n"
+                "\t\t\t\treturn EINVAL;\n"
+                "\t\t\t}",
+            ),
+        ],
+        "bixi-stage5-camera-c",
+    )
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage4.7"
+        env["LOADER_VERSION"] = "bixi-stage5.0"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")

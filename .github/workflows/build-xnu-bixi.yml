@@ -183,10 +183,10 @@ jobs:
           KBIN=".work/ref-k90-kernel/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
           ls -lh "$KBIN"
           nm -g "$KBIN" | grep -q " _lx_start$" || { echo "ERROR: _lx_start missing from kernel (ath12k.o not linked!)"; exit 1; }
-          for needle in "wcn7860 hw2.0" "WMI_PDEV_SET_MAC_CONFIG_CMDID" "download rate confirmed at" "in-band sleep disabled (bt_no_ibs=1)" "bt_baud=3200000" "wifi_card_sleep=0"; do
+          for needle in "wcn7860 hw2.0" "WMI_PDEV_SET_MAC_CONFIG_CMDID" "download rate confirmed at" "in-band sleep disabled (bt_no_ibs=1)" "bt_baud=3200000" "wifi_card_sleep=0" "ldom7"; do
             strings "$KBIN" | grep -qF "$needle" || { echo "ERROR: '$needle' missing from mach.development.bixi!"; exit 1; }
           done
-          echo "[VERIFIED] Stage 3.2d WCN7860 Wi-Fi 7 (async-SBS off, ASPM/PS off) & BT (Peri 3.2M, no-IBS) linked into mach.development.bixi"
+          echo "[VERIFIED] Stage 5 kernel (WCN7860 Wi-Fi/BT, MPSS/IPA, bixi OVX8000/OV32B40 camera) linked into mach.development.bixi"
           cp "$KBIN" out/mach.development.bixi
           xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fblocks \
             -dynamiclib -install_name /annibale/lib/libbixi-oslog.dylib \
@@ -200,7 +200,33 @@ jobs:
             -o out/libbixi-fixes.dylib tools/bixi_userland_fixes.m
           codesign --force --sign - out/libbixi-fixes.dylib
           codesign --verify --strict out/libbixi-fixes.dylib
-          ls -lh out/libbixi-oslog.dylib out/libbixi-fixes.dylib
+
+          # Build bixi-adapted libannibale-media.dylib from pinned upstream OSS userland + apply_bixi_media_overlay.py
+          UPSTREAM_USERLAND_REPO="https://github.com/iola1999/hackios-xnu-userland.git"
+          UPSTREAM_USERLAND_COMMIT="e86a9ced6d8d98337d394458490008cd1b43614b"
+          rm -rf .work/ref-k90-userland
+          mkdir -p .work/ref-k90-userland
+          git -C .work/ref-k90-userland init -q
+          git -C .work/ref-k90-userland remote add origin "$UPSTREAM_USERLAND_REPO"
+          git -C .work/ref-k90-userland fetch --depth 1 origin "$UPSTREAM_USERLAND_COMMIT"
+          git -C .work/ref-k90-userland checkout --detach FETCH_HEAD
+          python3 tools/apply_bixi_media_overlay.py --userland-dir .work/ref-k90-userland
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 \
+            -dynamiclib -install_name /annibale/lib/libannibale-media.dylib \
+            -I.work/ref-k90-userland/userland/src \
+            -I.work/ref-k90-userland/userland/src/services \
+            -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc \
+            -Wl,-undefined,dynamic_lookup \
+            -o out/libannibale-media.dylib \
+            .work/ref-k90-userland/userland/src/inject/inject_media.c \
+            .work/ref-k90-userland/userland/src/services/camera_device.c \
+            .work/ref-k90-userland/userland/src/services/camera_isp.c
+          codesign --force --sign - out/libannibale-media.dylib
+          codesign --verify --strict out/libannibale-media.dylib
+          for needle in "camera-ovx8000-wide-mode19.tab" "camera-ov32b40-front-mode3.tab" "ov32b40"; do
+            strings out/libannibale-media.dylib | grep -qF "$needle" || { echo "ERROR: '$needle' missing from libannibale-media.dylib!"; exit 1; }
+          done
+          ls -lh out/libbixi-oslog.dylib out/libbixi-fixes.dylib out/libannibale-media.dylib
           python3 .work/ref-k90-kernel/xnuloader/mkpayload.py \
             -o out/bixi-stage1-xnu.payload \
             --identity v57 \
@@ -216,6 +242,7 @@ jobs:
             out/mach.development.bixi
             out/libbixi-oslog.dylib
             out/libbixi-fixes.dylib
+            out/libannibale-media.dylib
             out/bixi-stage1-xnu.payload
             out/SHA256SUMS-xnu.txt
           retention-days: 30

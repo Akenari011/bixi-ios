@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.7.0-stage4-bixi-dualsim-voicememos-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.7.0"
+    assert "v0.8.0-stage5-bixi-camera" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.0"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -3233,7 +3233,7 @@ def verify_stage4_6_overlay(k90: Path) -> None:
     spec.loader.exec_module(mod)
     cmdline = mod.DEFAULT_BIXI_CMDLINE
     assert 130 + len(cmdline) <= 920, f"DEFAULT_BIXI_CMDLINE too long: 130 + {len(cmdline)} = {130 + len(cmdline)} > 920"
-    assert cmdline.endswith("bb_radio_diag=1"), f"DEFAULT_BIXI_CMDLINE must end with bb_radio_diag=1: {cmdline[-40:]}"
+    assert "bb_radio_diag=1" in cmdline, f"DEFAULT_BIXI_CMDLINE must contain bb_radio_diag=1: {cmdline[-50:]}"
     assert "dl_max=1" in cmdline and "wifi_awdl=0" in cmdline
     assert hasattr(mod, "rebrand_control_ipa"), "bixi_phone_assemble.py must preserve rebrand_control_ipa()"
 
@@ -3241,7 +3241,7 @@ def verify_stage4_6_overlay(k90: Path) -> None:
     inst_txt = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
     c_start = inst_txt.index('CMDLINE="boot_defaults=0')
     c_end = inst_txt.index('if [ "${UPGRADE_ONLY}"', c_start)
-    sh_snippet = "NO_WIFI=0; NO_BT=0; NO_MODEM=0; NO_GPU=0;\n" + inst_txt[c_start:c_end] + '\nprintf "%s" "$CMDLINE"\n'
+    sh_snippet = "NO_WIFI=0; NO_BT=0; NO_MODEM=0; NO_GPU=0; NO_CAMERA=0;\n" + inst_txt[c_start:c_end] + '\nprintf "%s" "$CMDLINE"\n'
     sh_out = subprocess.check_output(["sh", "-c", sh_snippet], text=True)
     assert sh_out == cmdline, f"install_ios26_phone.sh CMDLINE mismatch!\nsh:  {sh_out}\nasm: {cmdline}"
 
@@ -3743,7 +3743,206 @@ int main(void) {
     print("[PASS] bixi Stage 4.10 libbixi-fixes.dylib wiring & auto-cleanup of temporary libbixi-oslog.dylib")
 
 
-def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
+def build_stage5_camera_test_source() -> str:
+    return r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uintptr_t vm_offset_t;
+typedef int64_t user_ssize_t;
+struct uio { int dummy; };
+#define CAMERA_SLOT_SIZE 0x00800000UL
+#define bzero(p, n) memset((p), 0, (n))
+#define kfree_data(p, sz) ((void)(sz), free(p))
+static vm_offset_t cam_region_vbase = 0;
+static uint32_t current_sensor = 1;
+static bool cam_hw_dma_verified = false;
+static user_ssize_t uio_resid(struct uio *u) { (void)u; return 0; }
+static int uiomove(char *cp, int n, struct uio *u) { (void)cp; (void)n; (void)u; return 0; }
+
+#include "annibale_camera.h"
+static struct annibale_camera_capture cam_capture;
+#include "annibale_camera_profile.inc"
+
+static uint8_t *make_profile(uint32_t sensor, uint32_t mode, uint32_t w, uint32_t h,
+    uint32_t stride, uint32_t bayer, uint32_t lane_assign, uint32_t lane_count,
+    uint32_t vc, uint32_t up_n, uint32_t dn_n, uint32_t init_n, uint32_t mode_n,
+    uint32_t on_n, uint32_t off_n, size_t *out_bytes) {
+    size_t total = sizeof(struct annibale_camera_profile)
+        + (up_n + dn_n) * sizeof(struct annibale_camera_power)
+        + (init_n + mode_n + on_n + off_n) * sizeof(struct annibale_camera_register);
+    uint8_t *buf = calloc(1, total);
+    assert(buf != NULL);
+    struct annibale_camera_profile *p = (void *)buf;
+    memcpy(p->magic, ANNIBALE_CAMERA_PROFILE_MAGIC, 8);
+    p->bytes = (uint32_t)total;
+    p->sensor = sensor;
+    p->mode = mode;
+    p->width = w;
+    p->height = h;
+    p->stride = stride;
+    p->bayer = bayer;
+    p->lane_assign = lane_assign;
+    p->lane_count = lane_count;
+    p->settle_count = (sensor == 1u) ? 35u : 30u;
+    p->virtual_channel = vc;
+    p->data_type = 0x2bu;
+    p->frame_length = (sensor == 1u) ? 6250u : 5324u;
+    p->fps_milli = 30000u;
+    p->init_count = init_n;
+    p->mode_count = mode_n;
+    p->on_count = on_n;
+    p->off_count = off_n;
+    p->up_count = up_n;
+    p->down_count = dn_n;
+
+    struct annibale_camera_power *pw = (void *)(p + 1);
+    for (uint32_t i = 0; i < up_n + dn_n; i++) {
+        pw[i].type = (i == 0) ? 14u : ((i == 1) ? 0u : 2u);
+        pw[i].value = (pw[i].type == 0u) ? 19200000u : ((pw[i].type == 14u) ? 3296000u : 1u);
+        pw[i].delay_ms = 2u;
+    }
+    struct annibale_camera_register *rg = (void *)(pw + up_n + dn_n);
+    for (uint32_t i = 0; i < init_n + mode_n + on_n + off_n; i++) {
+        rg[i].address = 0x0100u;
+        rg[i].value = 0x01u;
+        rg[i].address_bytes = 2u;
+        rg[i].data_bytes = 1u;
+        rg[i].operation = 0u;
+        rg[i].delay_us = 0u;
+    }
+    *out_bytes = total;
+    return buf;
+}
+
+int main(void) {
+    (void)cam_native_writing;
+    assert(ANNIBALE_CAMERA_FRONT_PROFILE_BYTES == 9788u);
+    assert(ANNIBALE_CAMERA_BACK_PROFILE_BYTES == 16184u);
+    assert(ANNIBALE_CAMERA_MAX_PROFILE_BYTES == 32768u);
+
+    /* 1. Valid bixi rear wide OVX8000 mode 19 (16184 B) */
+    size_t wide_sz = 0;
+    uint8_t *wide = make_profile(1u, 19u, 2560u, 1920u, 3200u, 0u, 0x210u, 3u, 0u,
+        7u, 7u, 940u, 369u, 13u, 2u, &wide_sz);
+    assert(wide_sz == 16184u);
+    assert(cam_profile_validate(wide, wide_sz) == 0);
+    const struct annibale_camera_profile *wp = (const void *)wide;
+    assert(cam_native_is_ovx8000_m24(wp));
+    assert(!cam_native_is_ov20b_m4(wp));
+    cam_native_exposure_defaults(wp);
+    assert(cam_native_frame_lines == 6250u && cam_native_exposure_lines == 6218u && cam_native_gain == 256u);
+    assert(cam_native_focus_set(wp, 450u) && cam_native_focus == 450u);
+
+    /* 2. Valid bixi front OV32B40 mode 3 (9788 B, VC=2) */
+    size_t front_sz = 0;
+    uint8_t *front = make_profile(2u, 3u, 3264u, 1836u, 4080u, 3u, 0x3210u, 4u, 2u,
+        6u, 6u, 578u, 213u, 1u, 1u, &front_sz);
+    assert(front_sz == 9788u);
+    assert(cam_profile_validate(front, front_sz) == 0);
+    const struct annibale_camera_profile *fp = (const void *)front;
+    assert(cam_native_is_ov20b_m4(fp));
+    assert(!cam_native_is_ovx8000_m24(fp));
+    cam_native_exposure_defaults(fp);
+    assert(cam_native_frame_lines == 5324u && cam_native_exposure_lines == 5292u && cam_native_gain == 512u);
+    assert(cam_native_exposure_set(fp, 1200u, 5000u, 6000u));
+    assert(cam_native_frame_lines == 6000u && cam_native_exposure_lines == 1200u && cam_native_gain == 3968u);
+    assert(!cam_native_focus_set(fp, 300u)); /* front is fixed focus */
+
+    /* 3. Negative checks: legacy K90 mode 24 / mode 4, bad power type, bad MCLK, bad reg width */
+    size_t bad_sz = 0;
+    uint8_t *bad_k90_back = make_profile(1u, 24u, 2560u, 1920u, 3200u, 0u, 0x210u, 3u, 0u,
+        7u, 7u, 940u, 369u, 13u, 2u, &bad_sz);
+    assert(cam_profile_validate(bad_k90_back, bad_sz) == EINVAL);
+    free(bad_k90_back);
+
+    uint8_t *bad_k90_front = make_profile(2u, 4u, 2592u, 1458u, 3248u, 3u, 0x3210u, 4u, 0u,
+        5u, 5u, 400u, 100u, 1u, 1u, &bad_sz);
+    assert(cam_profile_validate(bad_k90_front, bad_sz) == EINVAL);
+    free(bad_k90_front);
+
+    /* Front cannot request VAF rail (type 4) */
+    struct annibale_camera_power *fpw = (void *)((struct annibale_camera_profile *)front + 1);
+    fpw[2].type = 4u;
+    assert(cam_profile_validate(front, front_sz) == EINVAL);
+    fpw[2].type = 2u;
+    /* Invalid MCLK rejected */
+    fpw[1].value = 24000000u;
+    assert(cam_profile_validate(front, front_sz) == EINVAL);
+    fpw[1].value = 19200000u;
+    assert(cam_profile_validate(front, front_sz) == 0);
+
+    free(wide);
+    free(front);
+    printf("[PASS] bixi Stage 5 camera RWCTAB03 structural validator & OVX8000/OV32B40 exposure model (ASan+UBSan)\n");
+    return 0;
+}
+'''
+
+
+def verify_stage5_camera(k90: Path) -> None:
+    tools_dir = Path(__file__).resolve().parent
+    cam_hw = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_hw.inc").read_text(encoding="utf-8")
+    cam_clk = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_clock.inc").read_text(encoding="utf-8")
+    cam_phy = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_phy.inc").read_text(encoding="utf-8")
+    cam_nat = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_native.inc").read_text(encoding="utf-8")
+    cam_pdaf = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_pdaf.inc").read_text(encoding="utf-8")
+
+    # Hardware-verified bixi camera register/rail/PHY checks (from denial sm8750-xiaomi-bixi.dts & stock modules)
+    assert "#define CSIPHY1_PHYS            0x0adab000UL" in cam_hw
+    assert '"ldom1",  1104u' in cam_hw
+    assert '"ldoi1",  1176u' in cam_hw
+    assert '"ldom7",  3104u, ANNIBALE_RPMH_MODE_NONE, true' in cam_hw
+    assert '"ldob8"' not in cam_hw
+    assert "#define FRONT_SENSOR_ID_EXPECTED      0x3242u" in cam_hw
+
+    assert "#define CAMCC_PHY1_TIMER_CMD     0x10024u" in cam_clk
+    assert "#define CAMCC_PHY1_TIMER_CBCR    0x1003cu" in cam_clk
+    assert "#define CAMCC_PHY1_RX_CBCR       0x10040u" in cam_clk
+    assert 'annibale_rpmh_regulator("ldom7", 3104u' in cam_clk
+    assert '"ldob8"' not in cam_clk
+    assert "uint32_t raw_exp = lines;" in cam_clk and "(lines << 4u)" not in cam_clk
+    assert "{ 0x07u, 0x03u,  100u }" in cam_clk
+
+    assert "ml_io_map(cphy ? CSIPHY1_PHYS : CSIPHY4_PHYS" in cam_phy
+    assert "((back ? 2u : 5u) << 20)" in cam_nat
+    assert "cam_profile->mode == 19u" in cam_pdaf
+    assert "0x1714u" in cam_pdaf
+
+    # Verify bixi_phone_assemble.py media dylib injection & stale K90 cleanup
+    import sys as _sys
+    if str(tools_dir) not in _sys.path:
+        _sys.path.insert(0, str(tools_dir))
+    import bixi_phone_assemble as bpa
+    with tempfile.TemporaryDirectory(prefix="bixi_cam_stage_") as td_s:
+        stg = Path(td_s) / "root"
+        (stg / "fw").mkdir(parents=True)
+        (stg / "fw/camera-ov20b-front-mode4.tab").write_bytes(b"old")
+        (stg / "fw/camera-ovx8000-wide-mode24.tab").write_bytes(b"old")
+        (stg / "fw/camera-ov20b40.isp").write_bytes(b"old")
+        fake_media = Path(td_s) / "libannibale-media.dylib"
+        fake_media.write_bytes(b"\xcf\xfa\xed\xfe" + b"bixi-media")
+        assert bpa.inject_bixi_media_dylib(stg, str(fake_media)) is True
+        assert (stg / "lib/libannibale-media.dylib").read_bytes() == fake_media.read_bytes()
+        assert not (stg / "fw/camera-ov20b-front-mode4.tab").exists()
+        assert not (stg / "fw/camera-ovx8000-wide-mode24.tab").exists()
+        assert not (stg / "fw/camera-ov20b40.isp").exists()
+
+    # Verify installer & CI wiring
+    inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "cam=5" in inst_sh and "libannibale-media.dylib" in inst_sh and "bixi_camera_profile.py" in inst_sh
+    assert "--media-dylib" in inst_sh and "--camera-fw-dir" in inst_sh
+    wf = (tools_dir.parent / ".github/workflows/build-xnu-bixi.yml").read_text(encoding="utf-8")
+    assert "apply_bixi_media_overlay.py" in wf and "out/libannibale-media.dylib" in wf
+    print("[PASS] bixi Stage 5 camera hardware overlay (CSIPHY1/ldom7/OV32B40/GT9764BER/VC=2), assembler & CI checks")
+
+
+def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | list[Path] | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
     c_file.write_text(src_code, encoding="utf-8")
@@ -3753,7 +3952,10 @@ def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_in
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
         f"-I{inc_dir}",
     ]
-    if extra_inc is not None:
+    if isinstance(extra_inc, list):
+        for inc in extra_inc:
+            cmd.append(f"-I{inc}")
+    elif extra_inc is not None:
         cmd.append(f"-I{extra_inc}")
     cmd.extend([str(c_file), "-o", str(bin_file)])
     subprocess.run(cmd, check=True)
@@ -3770,6 +3972,7 @@ def create_xnu_header_stubs(stub_dir: Path) -> None:
         "pexpert/pexpert.h": "/* host stub */\n",
         "sys/annibale_rest.h": "/* host stub */\n",
         "sys/annibale_wake_pin.h": "struct annibale_wake_pin;\n",
+        "sys/ioccom.h": "#ifndef _IOR\n#define _IOR(g,n,t) (0x40000000u | ((unsigned)sizeof(t)<<16) | ((unsigned)(g)<<8) | (n))\n#define _IOWR(g,n,t) (0xc0000000u | ((unsigned)sizeof(t)<<16) | ((unsigned)(g)<<8) | (n))\n#endif\n",
         "sys/sysctl.h": "/* host stub */\n",
     }
     for rel, content in stubs.items():
@@ -3810,6 +4013,13 @@ def main() -> None:
             td,
             extra_inc=k90 / "xnu/files/bsd/sys",
         )
+        compile_and_run(
+            build_stage5_camera_test_source(),
+            k90 / "xnu/files/bsd/dev/annibale",
+            "test_stage5_camera",
+            td,
+            extra_inc=[k90 / "xnu/files/bsd/sys", stub_dir],
+        )
         verify_wcn7860_overlay(k90)
         verify_stage4_2_overlay(k90)
         verify_stage4_3_overlay(k90)
@@ -3819,6 +4029,7 @@ def main() -> None:
         verify_stage4_7_overlay(k90)
         verify_stage4_8_oslog_diag()
         verify_stage4_10_userland_fixes()
+        verify_stage5_camera(k90)
 
 
 if __name__ == "__main__":

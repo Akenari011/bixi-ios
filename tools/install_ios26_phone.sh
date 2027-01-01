@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.7.0-stage4-bixi-dualsim-voicememos-fix}"
+BIXI_TAG="${BIXI_TAG:-v0.8.0-stage5-bixi-camera}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -35,6 +35,7 @@ NO_GPU=0
 NO_WIFI=0
 NO_BT=0
 NO_MODEM=0
+NO_CAMERA=0
 UPGRADE_ONLY=0
 for arg in "$@"; do
     case "$arg" in
@@ -43,13 +44,14 @@ for arg in "$@"; do
         --no-wifi)   NO_WIFI=1 ;;
         --no-bt)     NO_BT=1 ;;
         --no-modem)  NO_MODEM=1 ;;
+        --no-camera) NO_CAMERA=1 ;;
         --upgrade)   UPGRADE_ONLY=1 ;;
         *) echo "Unknown arg: $arg"; exit 1 ;;
     esac
 done
 
 echo "================================================================="
-echo " bixi-ios Stage 4.8 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
+echo " bixi-ios Stage 5.0 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
 echo " Release: ${BIXI_TAG} | Zero-PC | Zero-Termux | Zero-Slot-Write"
 echo "================================================================="
 
@@ -153,12 +155,14 @@ fi
 # -------------------------------------------------------------------------
 # [Step 2/6] Fetch bixi Stage 3 kernel/loader & upstream v0.3.15 OSS skeleton
 # -------------------------------------------------------------------------
-echo "[Step 2/6] Downloading bixi Stage 4.10 kernel, boot menu, loader, userland fixes dylib, assembler & v0.3.15 OSS skeleton..."
+echo "[Step 2/6] Downloading bixi Stage 5.0 kernel, boot menu, loader, userland fixes/media dylibs, camera exporter & v0.3.15 OSS skeleton..."
 curl -fL# "${BIXI_BASE_URL}/bixi_phone_assemble.py" -o "${WORK}/bixi_phone_assemble.py"
+curl -fL# "${BIXI_BASE_URL}/bixi_camera_profile.py" -o "${WORK}/bixi_camera_profile.py"
 curl -fL# "${BIXI_BASE_URL}/BixiBootMenu.efi"       -o "${WORK}/BixiBootMenu.efi"
 curl -fL# "${BIXI_BASE_URL}/loader-bixi.efi"        -o "${WORK}/loader-bixi.efi"
 curl -fL# "${BIXI_BASE_URL}/mach.development.bixi"  -o "${WORK}/mach.development.bixi"
 curl -fL# "${BIXI_BASE_URL}/libbixi-fixes.dylib"    -o "${WORK}/libbixi-fixes.dylib"
+curl -fL# "${BIXI_BASE_URL}/libannibale-media.dylib" -o "${WORK}/libannibale-media.dylib"
 
 if [ ! -f "${REL_DIR}/manifest.json" ]; then
     curl -fL# "${K90_REL_URL}" -o "${WORK}/hackios-k90-v0.3.15.tar.gz"
@@ -171,7 +175,7 @@ else
 fi
 
 # -------------------------------------------------------------------------
-# Build CMDLINE (native 1224x2910 aspect + centered Dynamic Island + WCN7860 Wi-Fi 7 + BT)
+# Build CMDLINE (native 1224x2910 aspect + centered Dynamic Island + WCN7860 Wi-Fi 7 + BT + Camera)
 # -------------------------------------------------------------------------
 CMDLINE="boot_defaults=0 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=1 ufs_native_auto_hibern8=2 cpufreq=1 adreno8=23 adreno8_keep=1 adreno8_pause=0 adreno8_watch=0 adreno8_speed=14 adreno8_secure_preflight=4 gpu_coherent=1 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 battery=1 hv_haptic=4 fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4"
 if [ "${NO_WIFI}" = "0" ]; then
@@ -189,13 +193,18 @@ if [ "${NO_MODEM}" = "0" ]; then
 else
     echo "  [INFO] --no-modem active: booting without SM8750 MPSS/IPA cellular."
 fi
+if [ "${NO_CAMERA}" = "0" ]; then
+    CMDLINE="${CMDLINE} cam=5"
+else
+    echo "  [INFO] --no-camera active: booting without SM8750 OVX8000/OV32B40 camera pipeline."
+fi
 if [ "${NO_GPU}" = "1" ]; then
     CMDLINE="boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=0 cpufreq=1 adreno8=0 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 fb_flip=0 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=2"
     echo "  [INFO] --no-gpu active: using software rendering fallback."
 fi
 
 if [ "${UPGRADE_ONLY}" = "1" ]; then
-    echo "[Step 3-5/6] Fast --upgrade mode (zero IPSW redownload): injecting local WCN7860 Wi-Fi/BT fw/ & repacking payload..."
+    echo "[Step 3-5/6] Fast --upgrade mode (zero IPSW redownload): injecting local WCN7860 Wi-Fi/BT & Camera fw/ & repacking payload..."
     mkdir -p "${ESP_MNT}"
     umount "${ESP_MNT}" 2>/dev/null || true
     mount -t vfat -o ro /dev/block/by-name/win_esp "${ESP_MNT}"
@@ -206,7 +215,7 @@ if [ "${UPGRADE_ONLY}" = "1" ]; then
     fi
     umount "${ESP_MNT}" || true
 
-    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --bt-fw-dir /vendor/bt_firmware/image --fixes-dylib ${WORK}/libbixi-fixes.dylib --memsize 200000000 -o ${OUT_DIR}"
+    REPACK_ARGS="--release ${REL_DIR} --kernel ${WORK}/mach.development.bixi --zap /odm/firmware/gen80000_zap.mbn --iris /odm/firmware/vpu35_4v.mbn --wifi-fw-dir /vendor/firmware_mnt/image/peach --bt-fw-dir /vendor/bt_firmware/image --camera-fw-dir /odm/lib64/camera --fixes-dylib ${WORK}/libbixi-fixes.dylib --media-dylib ${WORK}/libannibale-media.dylib --memsize 200000000 -o ${OUT_DIR}"
     if [ -f "${OUT_DIR}/root.apfs" ]; then
         REPACK_ARGS="${REPACK_ARGS} --existing-root-apfs ${OUT_DIR}/root.apfs"
     elif [ -n "${EXISTING_ESP_PAYLOAD}" ]; then
@@ -219,6 +228,9 @@ if [ "${UPGRADE_ONLY}" = "1" ]; then
         REPACK_ARGS="${REPACK_ARGS} --no-wifi-fw --no-bt-fw --no-auto-wifi-mac"
     elif [ "${NO_BT}" = "1" ]; then
         REPACK_ARGS="${REPACK_ARGS} --no-bt-fw"
+    fi
+    if [ "${NO_CAMERA}" = "1" ]; then
+        REPACK_ARGS="${REPACK_ARGS} --no-camera-fw"
     fi
     # shellcheck disable=SC2086
     run_py "${WORK}/bixi_phone_assemble.py" repack-payload ${REPACK_ARGS} --cmdline "${CMDLINE}"
@@ -247,14 +259,17 @@ else
         --device /dev/block/by-name/darwin_var
 
     # -------------------------------------------------------------------------
-    # [Step 5/6] Assemble bixi root.apfs (with local WCN7860 Wi-Fi/BT fw/) + XNUP payload
+    # [Step 5/6] Assemble bixi root.apfs (with local WCN7860 Wi-Fi/BT & Camera fw/) + XNUP payload
     # -------------------------------------------------------------------------
-    echo "[Step 5/6] Assembling bixi Stage 4.10 root.apfs & bixi-xnu.payload..."
+    echo "[Step 5/6] Assembling bixi Stage 5.0 root.apfs & bixi-xnu.payload..."
     BUILD_EXTRA=""
     if [ "${NO_WIFI}" = "1" ]; then
         BUILD_EXTRA="--no-wifi-fw --no-bt-fw --no-auto-wifi-mac"
     elif [ "${NO_BT}" = "1" ]; then
         BUILD_EXTRA="--no-bt-fw"
+    fi
+    if [ "${NO_CAMERA}" = "1" ]; then
+        BUILD_EXTRA="${BUILD_EXTRA} --no-camera-fw"
     fi
     # shellcheck disable=SC2086
     run_py "${WORK}/bixi_phone_assemble.py" build-payload \
@@ -265,7 +280,9 @@ else
         --iris /odm/firmware/vpu35_4v.mbn \
         --wifi-fw-dir /vendor/firmware_mnt/image/peach \
         --bt-fw-dir /vendor/bt_firmware/image \
+        --camera-fw-dir /odm/lib64/camera \
         --fixes-dylib "${WORK}/libbixi-fixes.dylib" \
+        --media-dylib "${WORK}/libannibale-media.dylib" \
         --seven-zip "${ENV_DIR}/7zz-musl.sh" \
         --memsize 200000000 \
         ${BUILD_EXTRA} \
@@ -274,9 +291,9 @@ else
 fi
 
 # -------------------------------------------------------------------------
-# [Step 6/6] Deploy Stage 4.10 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
+# [Step 6/6] Deploy Stage 5.0 loader-bixi.efi + bixi-xnu.payload onto 512 MiB win_esp
 # -------------------------------------------------------------------------
-echo "[Step 6/6] Deploying Stage 4.10 boot menu, loader & payload onto 512 MiB win_esp..."
+echo "[Step 6/6] Deploying Stage 5.0 boot menu, loader & payload onto 512 MiB win_esp..."
 mkdir -p "${ESP_MNT}"
 umount "${ESP_MNT}" 2>/dev/null || true
 mount -t vfat -o rw /dev/block/by-name/win_esp "${ESP_MNT}"

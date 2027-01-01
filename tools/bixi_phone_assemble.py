@@ -60,7 +60,13 @@ BIXI_AMSS20_EXPECTED_SIZE = 6930496
 # Local WCN7860 Bluetooth firmware files on bixi (/vendor/bt_firmware/image/)
 BIXI_BT_REQUIRED_FW = ("gngbtfw20.mbn", "gngbtnv20.bin")
 
-# Hardware-verified Stage 4.1 SpringBoard + Cellular baseline for Xiaomi MIX Flip 2 (bixi):
+# Local bixi stock camera Chromatix V5.5.1 binaries (/odm/lib64/camera or /vendor/lib64/camera)
+BIXI_CAM_WIDE_MODULE = "com.qti.sensormodule.bixi_sunny_ovx8000_wide_i.bin"
+BIXI_CAM_FRONT_MODULE = "com.qti.sensormodule.bixi_sunny_ov32b40_front_i.bin"
+BIXI_CAM_WIDE_TUNED = "com.qti.tuned.bixi_sunny_ovx8000_wide_i.bin"
+BIXI_CAM_FRONT_TUNED = "com.qti.tuned.bixi_sunny_ov32b40_front_i.bin"
+
+# Hardware-verified Stage 5 SpringBoard + Cellular + Camera baseline for Xiaomi MIX Flip 2 (bixi):
 #   - Core 7 + 7 cores (Core 0 stays with UEFI loader for live blackbox & block fallback)
 #   - Native UFS 4.0 (ufs_native=1) + CPUCP SCMI cpufreq=1 (unlocks TSENS & 1100 MHz Adreno 830)
 #   - Adreno 830 hardware Metal (adreno8=23, adreno8_return=0, gpu_log=0, metal=1)
@@ -69,6 +75,7 @@ BIXI_BT_REQUIRED_FW = ("gngbtfw20.mbn", "gngbtnv20.bin")
 #   - Native-aspect 1224x2910 (@3x 408x970 pt) DPU 12.0 A/B zero-copy 120 Hz + centered Dynamic Island
 #   - WCN7860 (peach_v2, 17cb:110e) Wi-Fi 7 + Bluetooth 5.4 (bt=4, bt_no_ibs=1, bt_baud=3200000)
 #   - SM8750 X80 MPSS + IPA 5.5 + AppleBaseband/CommCenter bridge (modem=3 bb=1 ipa_data=1 bb_radio_diag=1)
+#   - Stage 5 Camera: Rear Wide OVX8000 (CSIPHY1, mode 19 + PDAF + GT9764BER) & Front OV32B40 (CSIPHY4, mode 3, VC=2)
 DEFAULT_BIXI_CMDLINE = (
     "boot_defaults=0 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 "
     "autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 "
@@ -80,7 +87,8 @@ DEFAULT_BIXI_CMDLINE = (
     "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
     "pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0 wifi_card_sleep=0 "
     "bt=4 bt_no_ibs=1 bt_baud=3200000 "
-    "modem=3 bb=1 ipa_data=1 bb_sim_activation=1 modem_nas_usage=2 bb_radio_diag=1"
+    "modem=3 bb=1 ipa_data=1 bb_sim_activation=1 modem_nas_usage=2 bb_radio_diag=1 "
+    "cam=5"
 )
 
 
@@ -1020,7 +1028,8 @@ def cmd_build_payload(args) -> None:
         fw_map = load_bixi_firmware(args, recipes)
         wifi_fw_map = load_bixi_wifi_firmware(Path(args.wifi_fw_dir), required=not args.no_wifi_fw)
         bt_fw_map = {} if args.no_bt_fw else load_bixi_bt_firmware(Path(args.bt_fw_dir), required=False)
-        extra_fw_map = {**wifi_fw_map, **bt_fw_map}
+        cam_fw_map = {} if args.no_camera_fw else load_bixi_camera_firmware(Path(args.camera_fw_dir))
+        extra_fw_map = {**wifi_fw_map, **bt_fw_map, **cam_fw_map}
 
         staging = work / "root"
         staging.mkdir(mode=0o755)
@@ -1070,7 +1079,7 @@ def cmd_build_payload(args) -> None:
             if dest.exists():
                 os.chmod(dest, mode)
 
-        # Inject local bixi WCN7860 Wi-Fi 7 & Bluetooth firmware files into fw/
+        # Inject local bixi WCN7860 Wi-Fi 7, Bluetooth & Camera firmware files into fw/
         fw_dir = staging / "fw"
         fw_dir.mkdir(parents=True, exist_ok=True)
         for fname, fdata in extra_fw_map.items():
@@ -1081,6 +1090,7 @@ def cmd_build_payload(args) -> None:
         rebrand_control_ipa(staging / "share/AnnibaleControl.ipa")
         inject_bixi_oslog_dylib(staging, args.oslog_dylib)
         inject_bixi_fixes_dylib(staging, args.fixes_dylib)
+        inject_bixi_media_dylib(staging, args.media_dylib)
 
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
@@ -1169,8 +1179,83 @@ def inject_bixi_fixes_dylib(staging: Path, fixes_dylib: str | None) -> bool:
     )
 
 
+def load_bixi_camera_firmware(camera_fw_dir: Path) -> dict[str, bytes]:
+    """Generate bixi RWCTAB03 sensor profiles & RWCISP02 colour tuning from local on-device stock modules."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import bixi_camera_profile as bcp
+    except ImportError as exc:
+        say(f"  [CAM WARN] bixi_camera_profile.py not importable ({exc}); skipping camera profile generation")
+        return {}
+
+    search_dirs = [camera_fw_dir]
+    for fallback in (Path("/odm/lib64/camera"), Path("/vendor/lib64/camera")):
+        if fallback not in search_dirs:
+            search_dirs.append(fallback)
+
+    def find_cam_file(name: str) -> Path | None:
+        for d in search_dirs:
+            p = d / name
+            if p.is_file():
+                return p
+        return None
+
+    out: dict[str, bytes] = {}
+    specs = (
+        ("wide", BIXI_CAM_WIDE_MODULE, "camera-ovx8000-wide-mode19.tab", BIXI_CAM_WIDE_TUNED, "camera-ovx8000.isp"),
+        ("front", BIXI_CAM_FRONT_MODULE, "camera-ov32b40-front-mode3.tab", BIXI_CAM_FRONT_TUNED, "camera-ov32b40.isp"),
+    )
+    for role, mod_name, tab_name, tuned_name, isp_name in specs:
+        mod_path = find_cam_file(mod_name)
+        if mod_path is None:
+            say(f"  [CAM MISS] {mod_name} not found in {[str(d) for d in search_dirs]}")
+            continue
+        mod_bytes = mod_path.read_bytes()
+        blob, summary = bcp.export_bixi_profile(mod_bytes, role)
+        out[tab_name] = blob
+        say(
+            f"  [CAM FW OK] fw/{tab_name} <- {mod_path} "
+            f"({len(blob)} B, mode={summary['mode']}, {summary['width']}x{summary['height']}, vc={summary['virtual_channel']})"
+        )
+        tuned_path = find_cam_file(tuned_name)
+        if tuned_path is not None:
+            try:
+                isp_blob, isp_sum = bcp.export_bixi_tuning(tuned_path.read_bytes(), mod_bytes, int(summary["mode"]))
+                out[isp_name] = isp_blob
+                say(
+                    f"  [CAM ISP OK] fw/{isp_name} <- {tuned_path} "
+                    f"({len(isp_blob)} B, ccm={isp_sum['ccm_lux_ranges']}, lsc={isp_sum['lsc_lux_ranges']}, refs={isp_sum['ref_lights']})"
+                )
+            except Exception as exc:
+                say(f"  [CAM ISP WARN] failed to parse {tuned_path}: {exc} (continuing without ISP tuning)")
+        else:
+            say(f"  [CAM ISP SKIP] {tuned_name} absent (sensor will still capture with default neutral matrices)")
+    return out
+
+
+def inject_bixi_media_dylib(staging: Path, media_dylib: str | None) -> bool:
+    """Replace /annibale/lib/libannibale-media.dylib with the bixi-adapted build and purge stale K90 camera tables."""
+    if not media_dylib:
+        return False
+    src = Path(media_dylib)
+    if not src.is_file():
+        raise SystemExit(f"ERROR: --media-dylib not found: {src}")
+    dst = staging / "lib/libannibale-media.dylib"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o755)
+    for stale in ("camera-ov20b-front-mode4.tab", "camera-ovx8000-wide-mode24.tab", "camera-ov20b40.isp"):
+        sp = staging / "fw" / stale
+        if sp.is_file():
+            sp.unlink()
+    say(f"  [CAM LIB OK] Replaced lib/libannibale-media.dylib ({dst.stat().st_size} B) with bixi Stage 5 build")
+    return True
+
+
 def cmd_repack_payload(args) -> None:
-    """Fast zero-IPSW-redownload upgrade: unpack existing root.apfs (or ESP payload), inject bixi WCN7860 Wi-Fi/BT fw/, repack with new kernel."""
+    """Fast zero-IPSW-redownload upgrade: unpack existing root.apfs (or ESP payload), inject bixi WCN7860 Wi-Fi/BT/Camera fw/, repack with new kernel."""
     release_dir = Path(args.release).resolve()
     kernel_path = Path(args.kernel).resolve()
     out_dir = Path(args.output).resolve()
@@ -1187,7 +1272,8 @@ def cmd_repack_payload(args) -> None:
 
     wifi_fw_map = load_bixi_wifi_firmware(Path(args.wifi_fw_dir), required=not args.no_wifi_fw)
     bt_fw_map = {} if args.no_bt_fw else load_bixi_bt_firmware(Path(args.bt_fw_dir), required=False)
-    extra_fw_map = {**wifi_fw_map, **bt_fw_map}
+    cam_fw_map = {} if args.no_camera_fw else load_bixi_camera_firmware(Path(args.camera_fw_dir))
+    extra_fw_map = {**wifi_fw_map, **bt_fw_map, **cam_fw_map}
 
     with tempfile.TemporaryDirectory(prefix="bixi_repack_") as td:
         work = Path(td)
@@ -1231,7 +1317,7 @@ def cmd_repack_payload(args) -> None:
                 os.chmod(dp, 0o644)
                 say(f"  [FW OK] fw/{dst_name} <- {lp} ({dp.stat().st_size} B)")
 
-        # Inject / refresh bixi WCN7860 Wi-Fi 7 & Bluetooth firmware
+        # Inject / refresh bixi WCN7860 Wi-Fi 7, Bluetooth & Camera firmware
         for fname, fdata in extra_fw_map.items():
             fp = fw_dir / fname
             fp.write_bytes(fdata)
@@ -1240,14 +1326,15 @@ def cmd_repack_payload(args) -> None:
         rebrand_control_ipa(staging / "share/AnnibaleControl.ipa")
         inject_bixi_oslog_dylib(staging, args.oslog_dylib)
         inject_bixi_fixes_dylib(staging, args.fixes_dylib)
+        inject_bixi_media_dylib(staging, args.media_dylib)
 
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
-        say(f"Rebuilding compressed helper APFS volume with WCN7860 Wi-Fi/BT firmware -> {root_apfs}...")
+        say(f"Rebuilding compressed helper APFS volume with WCN7860 Wi-Fi/BT & Camera firmware -> {root_apfs}...")
         run_mkapfs_inproc(mkapfs_py, ["-z", "--plain", "fw", "-o", str(root_apfs), f"{vol_name}={staging}"])
         if extra_fw_map:
             verify_apfs_fw_files(release_dir, root_apfs, vol_name, {k: len(v) for k, v in extra_fw_map.items()})
-            say(f"[VERIFIED] All {len(extra_fw_map)} WCN7860 Wi-Fi/BT firmware files readable inside new root.apfs")
+            say(f"[VERIFIED] All {len(extra_fw_map)} bixi Wi-Fi/BT/Camera firmware files readable inside new root.apfs")
         say(f"[OK] root.apfs = {root_apfs.stat().st_size / (1 << 20):.2f} MiB (sha256={sha256_file(root_apfs)[:16]}...)")
 
         cmdline = finalize_cmdline(args.cmdline or DEFAULT_BIXI_CMDLINE, args.auto_wifi_mac, args.wifi_mac)
@@ -1292,8 +1379,11 @@ def main() -> None:
     p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 Wi-Fi firmware extraction")
     p.add_argument("--bt-fw-dir", default="/vendor/bt_firmware/image")
     p.add_argument("--no-bt-fw", action="store_true", help="Skip WCN7860 Bluetooth firmware extraction")
+    p.add_argument("--camera-fw-dir", default="/odm/lib64/camera")
+    p.add_argument("--no-camera-fw", action="store_true", help="Skip bixi stock camera RWCTAB03/RWCISP02 export")
     p.add_argument("--oslog-dylib", default=None, help="Optional temporary libbixi-oslog.dylib to inject into root.apfs")
     p.add_argument("--fixes-dylib", default=None, help="Optional libbixi-fixes.dylib to inject into root.apfs")
+    p.add_argument("--media-dylib", default=None, help="Optional bixi-adapted libannibale-media.dylib to install into root.apfs")
     p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--seven-zip", default=None)
@@ -1301,7 +1391,7 @@ def main() -> None:
     p.add_argument("--cmdline", default=DEFAULT_BIXI_CMDLINE)
     p.add_argument("-o", "--output", required=True)
 
-    p = sub.add_parser("repack-payload", help="Fast zero-IPSW upgrade: inject WCN7860 Wi-Fi/BT fw/ into existing root.apfs & repack with new kernel")
+    p = sub.add_parser("repack-payload", help="Fast zero-IPSW upgrade: inject WCN7860 Wi-Fi/BT/Camera fw/ into existing root.apfs & repack with new kernel")
     p.add_argument("--release", required=True)
     p.add_argument("--kernel", required=True, help="Path to new bixi mach.development.bixi")
     p.add_argument("--existing-root-apfs", default=None, help="Existing root.apfs path")
@@ -1312,8 +1402,11 @@ def main() -> None:
     p.add_argument("--no-wifi-fw", action="store_true", help="Skip WCN7860 Wi-Fi firmware injection")
     p.add_argument("--bt-fw-dir", default="/vendor/bt_firmware/image")
     p.add_argument("--no-bt-fw", action="store_true", help="Skip WCN7860 Bluetooth firmware injection")
+    p.add_argument("--camera-fw-dir", default="/odm/lib64/camera")
+    p.add_argument("--no-camera-fw", action="store_true", help="Skip bixi stock camera RWCTAB03/RWCISP02 export")
     p.add_argument("--oslog-dylib", default=None, help="Optional temporary libbixi-oslog.dylib to inject into root.apfs")
     p.add_argument("--fixes-dylib", default=None, help="Optional libbixi-fixes.dylib to inject into root.apfs")
+    p.add_argument("--media-dylib", default=None, help="Optional bixi-adapted libannibale-media.dylib to install into root.apfs")
     p.add_argument("--auto-wifi-mac", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--wifi-mac", default=None, help="Explicit wlan0 permanent MAC (overrides ethtool)")
     p.add_argument("--memsize", default="200000000", help="Hex XNU RAM window (default 0x200000000 = 8 GB)")
