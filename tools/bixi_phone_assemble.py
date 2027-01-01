@@ -34,6 +34,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+os.environ.setdefault("CRYPTOGRAPHY_OPENSSL_NO_LEGACY", "1")
 if os.environ.get("BIXI_PY_WRAPPER"):
     sys.executable = os.environ["BIXI_PY_WRAPPER"]
 

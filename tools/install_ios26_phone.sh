@@ -79,6 +79,8 @@ write_wrappers() {
 export SSL_CERT_FILE="${ENV_DIR}/etc/ssl/certs/ca-certificates.crt"
 export PYTHONHOME="${ENV_DIR}/usr"
 export PYTHONPATH="${ENV_DIR}/usr/lib/python3.12:${ENV_DIR}/usr/lib/python3.12/lib-dynload:${ENV_DIR}/usr/lib/python3.12/site-packages"
+export CRYPTOGRAPHY_OPENSSL_NO_LEGACY=1
+export OPENSSL_MODULES="${ENV_DIR}/usr/lib/ossl-modules"
 export BIXI_PY_WRAPPER="${PY_WRAP}"
 exec "${PY_LD}" --library-path "${PY_LIB}" "${PY_BIN}" "\$@"
 EOF
