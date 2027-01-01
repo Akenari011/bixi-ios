@@ -1641,7 +1641,7 @@ def verify_wcn7860_overlay(k90: Path) -> None:
         assert needle in defs_h, f"Missing {needle} in annibale_boot_defaults.h"
 
     esp_inc = (k90 / "xnuloader/bixi_esp_ext.inc").read_text(encoding="utf-8")
-    assert "0x100000000ULL" in esp_inc and "278528ULL" in esp_inc
+    assert "0x100000000ULL" in esp_inc and "(2048u << 10)" in esp_inc and "524288ULL" in esp_inc
 
     ufs_rw = (k90 / "xnu/files/bsd/dev/annibale/annibale_ufs_rw.inc").read_text(encoding="utf-8")
     for needle in (
@@ -1847,6 +1847,205 @@ def build_ufs_fat_test_source(k90: Path) -> str:
     return UFS_SLOT_B_FAT_TEST_HEADER_C + "\n" + txt[start:end] + "\n" + UFS_SLOT_B_FAT_TEST_MAIN_C
 
 
+RPMH_IPA_ICC_TEST_HEADER_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int lck_mtx_t;
+#define LCK_MTX_DECLARE(name, grp) int name = 0
+static int mock_lock_depth = 0;
+static void lck_mtx_lock(lck_mtx_t *m) { (void)m; mock_lock_depth++; }
+static void lck_mtx_unlock(lck_mtx_t *m) { (void)m; assert(mock_lock_depth > 0); mock_lock_depth--; }
+
+#define ANNIBALE_RPMH_CLIENTS      8u
+#define ANNIBALE_RPMH_CLIENT_LEGACY 0u
+#define ANNIBALE_RPMH_CLIENT_MODEM  2u
+#define ANNIBALE_RPMH_CLIENT_UFS    3u
+#define ANNIBALE_RPMPD_LEVEL_NOM    256u
+#define RSC_MAX_COMMANDS            16u
+#define RSC_ACTIVE_SLOTS            3u
+
+enum annibale_rpmh_ipa_icc_result {
+    ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED = 0,
+    ANNIBALE_RPMH_IPA_ICC_UNCONFIRMED,
+    ANNIBALE_RPMH_IPA_ICC_COMPLETED,
+};
+
+enum rpmh_tcs_result {
+    RPMH_TCS_NOT_SUBMITTED = 0,
+    RPMH_TCS_UNCONFIRMED,
+    RPMH_TCS_COMPLETED,
+    RPMH_TCS_DIAGNOSTIC_BUSY,
+};
+
+enum { BCM_MC0, BCM_SH0, BCM_SH1, BCM_SN0, BCM_SN3, BCM_CN0, BCM_ACV };
+static const struct {
+    const char *name;
+    uint32_t addr;
+    uint8_t aux[8];
+} mock_bcms[] = {
+    [BCM_MC0] = { "MC0", 0x50000u, {0x00, 0x3e, 0x49, 0x00, 16, 0, 0, 0} },
+    [BCM_SH0] = { "SH0", 0x50110u, {0x00, 0x3e, 0x49, 0x00, 64, 0, 1, 0} },
+    [BCM_SH1] = { "SH1", 0x50100u, {0x00, 0x3e, 0x49, 0x00, 64, 0, 1, 0} },
+    [BCM_SN0] = { "SN0", 0x50120u, {0x50, 0x16, 0x08, 0x00, 16, 0, 3, 0} },
+    [BCM_SN3] = { "SN3", 0x50130u, {0x50, 0x16, 0x08, 0x00, 16, 0, 3, 0} },
+    [BCM_CN0] = { "CN0", 0x50140u, {0xe0, 0x22, 0x02, 0x00, 4, 0, 5, 0} },
+    [BCM_ACV] = { "ACV", 0x50150u, {0x01, 0x00, 0x00, 0x00, 0, 0, 13, 0} },
+};
+
+static uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data, uint32_t *len) {
+    for (unsigned i = 0; i < sizeof(mock_bcms) / sizeof(mock_bcms[0]); i++) {
+        if (strcmp(mock_bcms[i].name, name) == 0) {
+            if (data) *data = mock_bcms[i].aux;
+            if (len) *len = sizeof(mock_bcms[i].aux);
+            return mock_bcms[i].addr;
+        }
+    }
+    return 0;
+}
+
+static uint32_t mock_sent_addrs[16], mock_sent_vals[16];
+static unsigned mock_sent_count = 0, mock_send_calls = 0;
+static uint32_t mock_sent_wait = 0;
+static enum rpmh_tcs_result mock_next_result = RPMH_TCS_COMPLETED;
+
+static enum rpmh_tcs_result rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals,
+    unsigned count, uint32_t wait_mask, uint32_t slot_mask,
+    unsigned timeout_ms, unsigned poll_us, unsigned settle_us) {
+    (void)slot_mask; (void)timeout_ms; (void)poll_us; (void)settle_us;
+    mock_send_calls++;
+    mock_sent_count = count;
+    mock_sent_wait = wait_mask;
+    for (unsigned i = 0; i < count && i < 16u; i++) {
+        mock_sent_addrs[i] = addrs[i];
+        mock_sent_vals[i] = vals[i];
+    }
+    return mock_next_result;
+}
+
+static enum rpmh_tcs_result rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count) {
+    return rpmh_tcs_send_slots(addrs, vals, count, (1u << count) - 1u, (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);
+}
+
+static bool rpmh_arc_wait_for_diagnostic(uint32_t addr) { (void)addr; return false; }
+'''
+
+RPMH_IPA_ICC_TEST_MAIN_C = r'''
+static unsigned count_used_slots(void) {
+    unsigned used = 0;
+    for (unsigned i = 0; i < RPMH_REQUESTS; i++) {
+        if (rpmh_requests[i].addr != 0) used++;
+    }
+    return used;
+}
+
+int main(void) {
+    /* Case 1: Exact bixi ufs=2 scenario — only MC0 & SH0 seeded by modem proxy; SH1/SN0/CN0 unallocated */
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    mock_next_result = RPMH_TCS_COMPLETED;
+    mock_send_calls = 0;
+
+    uint32_t mpss_vote = annibale_rpmh_bcm_kbps("MC0", 1600000u, 0u);
+    assert(mpss_vote == 333u);
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "MC0", mpss_vote, mpss_vote, true));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "SH0", 0u, 0u, true));
+    assert(count_used_slots() == 2u);
+
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(mock_lock_depth == 0);
+    assert(mock_sent_count == 5u);
+    /* VCD boundaries: MC0(0)->commit, SH0(1), SH1(1)->commit, SN0(3)->commit, CN0(5)->commit => 0b11101 = 0x1d */
+    assert(mock_sent_wait == 0x1du);
+    assert(mock_sent_addrs[0] == mock_bcms[BCM_MC0].addr);
+    assert(mock_sent_addrs[1] == mock_bcms[BCM_SH0].addr);
+    assert(mock_sent_addrs[2] == mock_bcms[BCM_SH1].addr);
+    assert(mock_sent_addrs[3] == mock_bcms[BCM_SN0].addr);
+    assert(mock_sent_addrs[4] == mock_bcms[BCM_CN0].addr);
+    assert(mock_sent_vals[0] == (0x60000000u | (mpss_vote << 14) | 1083u));
+    assert(mock_sent_vals[1] == 0x20004001u);
+    assert(mock_sent_vals[2] == 0x60000001u);
+    assert(mock_sent_vals[3] == 0x60004001u);
+    assert(mock_sent_vals[4] == 0x60000001u);
+    /* Distinct slots for all 5 required BCMs; optional SN3/ACV stay unallocated */
+    assert(count_used_slots() == 5u);
+    assert(rpmh_request_of(mock_bcms[BCM_SH1].addr)->addr == mock_bcms[BCM_SH1].addr);
+    assert(rpmh_request_of(mock_bcms[BCM_SH1].addr)->mask == true);
+    assert(rpmh_request_of(mock_bcms[BCM_SH1].addr)->keepalive == false);
+    assert(rpmh_request_of(mock_bcms[BCM_SN0].addr)->addr == mock_bcms[BCM_SN0].addr);
+    assert(rpmh_request_of(mock_bcms[BCM_SN0].addr)->keepalive == true);
+    assert(rpmh_request_of(mock_bcms[BCM_CN0].addr)->addr == mock_bcms[BCM_CN0].addr);
+    assert(rpmh_request_of(mock_bcms[BCM_CN0].addr)->mask == true);
+    assert(rpmh_request_of(mock_bcms[BCM_CN0].addr)->keepalive == true);
+    assert(rpmh_request_of(mock_bcms[BCM_SN3].addr)->addr == 0u);
+    assert(rpmh_request_of(mock_bcms[BCM_ACV].addr)->addr == 0u);
+
+    /* Case 2: Subsequent LEGACY mask vote on newly allocated SH1 ORs cleanly with IPA mask */
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, "SH1", 1u, 2u, false));
+    assert(mock_sent_vals[0] == 0x60004003u);
+
+    /* Case 3: Release IPA keeps MODEM/keepalive floors and drops IPA mask bit on SH1 */
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(mock_sent_count == 5u && mock_sent_wait == 0x1du);
+    assert(mock_sent_vals[0] == (0x60000000u | (mpss_vote << 14) | mpss_vote));
+    assert(mock_sent_vals[1] == 0x20004001u);
+    assert(mock_sent_vals[2] == 0x60004002u);
+    assert(mock_sent_vals[3] == 0x60004001u);
+    assert(mock_sent_vals[4] == 0x60004001u);
+
+    /* Case 4: Cold empty table acquire -> release (SH1 retires cleanly with 0x40000000) */
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(count_used_slots() == 5u);
+    assert(mock_sent_vals[0] == (0x60000000u | 1083u));
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(mock_sent_vals[0] == 0x60004001u);
+    assert(mock_sent_vals[1] == 0x20004001u);
+    assert(mock_sent_vals[2] == 0x40000000u);
+    assert(mock_sent_vals[3] == 0x60004001u);
+    assert(mock_sent_vals[4] == 0x60004001u);
+
+    /* Case 5: Atomic rollback on TCS submission failure — zero leaked slots */
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    mock_next_result = RPMH_TCS_NOT_SUBMITTED;
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+    assert(mock_lock_depth == 0);
+    assert(count_used_slots() == 0u);
+
+    /* Case 6: Atomic rollback when rpmh_requests[] has fewer free slots than required BCMs */
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    mock_next_result = RPMH_TCS_COMPLETED;
+    for (unsigned i = 0; i < RPMH_REQUESTS - 2u; i++) {
+        rpmh_requests[i].addr = 0x90000u + i * 4u;
+    }
+    unsigned calls_before = mock_send_calls;
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+    assert(mock_lock_depth == 0);
+    assert(mock_send_calls == calls_before);
+    assert(count_used_slots() == RPMH_REQUESTS - 2u);
+    assert(rpmh_requests[RPMH_REQUESTS - 2u].addr == 0u);
+    assert(rpmh_requests[RPMH_REQUESTS - 1u].addr == 0u);
+
+    printf("[PASS] bixi RPMh IPA ICC slot allocation, VCD batching, keepalive/mask & atomic rollback\n");
+    return 0;
+}
+'''
+
+
+def build_rpmh_ipa_icc_test_source(k90: Path) -> str:
+    rpmh = (k90 / "xnu/files/bsd/dev/annibale/annibale_rpmh.c").read_text(encoding="utf-8")
+    start = rpmh.index("#define RPMH_REQUESTS")
+    end = rpmh.index('#include "annibale_rpmh_sleep.inc"', start)
+    # Also verify Stage 4.1 sibling patches are in place
+    ipa_data = (k90 / "xnu/files/bsd/dev/annibale/annibale_ipa_data.inc").read_text(encoding="utf-8")
+    assert "step POWER icc failed rc=%d" in ipa_data, "Missing IPA power_started unwind guard"
+    bb_cpp = (k90 / "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp").read_text(encoding="utf-8")
+    assert "annibale-bb: radio nas0=" in bb_cpp, "Missing baseband radio summary report"
+    return RPMH_IPA_ICC_TEST_HEADER_C + "\n" + rpmh[start:end] + "\n" + RPMH_IPA_ICC_TEST_MAIN_C
+
+
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
     c_file = td / f"{label}.c"
     bin_file = td / label
@@ -1902,6 +2101,7 @@ def main() -> None:
         compile_and_run(LOWDMA_ALIGN_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_lowdma_align", td, extra_inc=stub_dir)
         compile_and_run(WIFI_WCN7860_MHI_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_wifi_wcn7860_mhi", td, extra_inc=stub_dir)
         compile_and_run(build_ufs_fat_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_ufs_slot_b_fat", td, extra_inc=stub_dir)
+        compile_and_run(build_rpmh_ipa_icc_test_source(k90), k90 / "xnu/files/bsd/dev/annibale", "test_rpmh_ipa_icc", td, extra_inc=stub_dir)
         verify_wcn7860_overlay(k90)
 
 

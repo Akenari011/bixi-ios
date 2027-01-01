@@ -18,7 +18,7 @@
 #   sh /data/local/tmp/install_ios26_phone.sh --no-gpu      # disable Adreno 830 (software render fallback)
 set -eu
 
-BIXI_TAG="${BIXI_TAG:-v0.6.0-stage4-cellular-bringup}"
+BIXI_TAG="${BIXI_TAG:-v0.6.1-stage4-cellular-ipa-fix}"
 BIXI_BASE_URL="https://github.com/Akenari011/bixi-ios/releases/download/${BIXI_TAG}"
 K90_REL_URL="https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.3.15/hackios-k90-v0.3.15.tar.gz"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/v3.21}"
@@ -49,7 +49,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================="
-echo " bixi-ios Stage 4.0 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
+echo " bixi-ios Stage 4.1 On-Device iOS 26.6.2 (23G90) Installer/Upgrader"
 echo " Release: ${BIXI_TAG} | Zero-PC | Zero-Termux | Zero-Slot-Write"
 echo "================================================================="
 
@@ -171,7 +171,7 @@ fi
 # -------------------------------------------------------------------------
 # Build CMDLINE (native 1224x2910 aspect + centered Dynamic Island + WCN7860 Wi-Fi 7 + BT)
 # -------------------------------------------------------------------------
-CMDLINE="boot_defaults=0 debug=0x8 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=1 ufs_native_auto_hibern8=2 cpufreq=1 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_speed=14 adreno8_secure_preflight=4 gpu_log=0 gpu_coherent=1 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 battery=1 hv_haptic=4 fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4"
+CMDLINE="boot_defaults=0 rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 autounlock=1 small_cores_after=0 bootcpu=7 cpus=7 dl_max=1 ufs=2 ufs_native=1 ufs_native_auto_hibern8=2 cpufreq=1 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_speed=14 adreno8_secure_preflight=4 gpu_log=0 gpu_coherent=1 metal=1 touchscreen=2 touch_poll_us=4000 buttons=1 battery=1 hv_haptic=4 fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4"
 if [ "${NO_WIFI}" = "0" ]; then
     CMDLINE="${CMDLINE} pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_awdl=0 wifi_card_sleep=0"
     if [ "${NO_BT}" = "0" ]; then
@@ -183,7 +183,7 @@ else
     echo "  [INFO] --no-wifi active: booting without WCN7860 PCIe/Wi-Fi/BT."
 fi
 if [ "${NO_MODEM}" = "0" ]; then
-    CMDLINE="${CMDLINE} modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2"
+    CMDLINE="${CMDLINE} modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2 bb_radio_diag=1"
 else
     echo "  [INFO] --no-modem active: booting without SM8750 MPSS/IPA cellular."
 fi
@@ -296,7 +296,7 @@ sync
 
 echo ""
 echo "================================================================="
-echo " DONE! Xiaomi MIX Flip 2 (bixi) Stage 4.0 iOS 26.6.2 is READY!"
-echo " Features: 1224x2910 + Island + Audio + Wi-Fi 7/BT + 5G Cellular"
+echo " DONE! Xiaomi MIX Flip 2 (bixi) Stage 4.1 iOS 26.6.2 is READY!"
+echo " Features: 1224x2910 + Island + Audio + Wi-Fi 7/BT + 5G/IPA"
 echo " Next: Reboot into PABL-FB -> select [1] iOS 26.6.2 (23G90)!"
 echo "================================================================="

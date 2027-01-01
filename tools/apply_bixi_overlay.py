@@ -2730,11 +2730,278 @@ def main():
         "bixi-ufs-slot-b-fat32-modem-fw",
     )
 
+    # 30. Stage 4.1: Fix IPA 5.5 POWER failure (stop=5) on bixi when ufs_native falls back to ufs=2.
+    #     On K90, annibale_ufshc_power.inc pre-registers MC0/SH0/SH1/SN0/CN0 in rpmh_requests[].
+    #     On bixi under PABL-FB UEFI, native UFS is not used, so SH1/SN0/CN0 have addr==0 when
+    #     annibale_rpmh_ipa_icc_active() runs. Upstream returned NOT_SUBMITTED on addr==0 for
+    #     required BCMs, stalling IPA at IPA_STOP_POWER (stop=5) and breaking QMI 0x31 / WDS.
+    #     Safely allocate distinct slots for uninitialized required BCMs (preserving mask & keepalive
+    #     semantics matching K90/Linux sm8750.c) and atomically roll back newly allocated slots if
+    #     the table is full or TCS submission fails.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_rpmh.c"),
+        [
+            (
+                '\tuint32_t addresses[count_bcms], addresses_to_send[count_bcms], values[count_bcms];\n'
+                '\tstruct rpmh_request *requests[count_bcms];\n'
+                '\tstruct rpmh_ipa_vote votes[count_bcms];\n'
+                '\tunsigned count = 0;\n'
+                '\tuint32_t wait_mask = 0;\n'
+                '\tuint8_t last_vcd = 0;\n'
+                '\tenum rpmh_tcs_result result = RPMH_TCS_NOT_SUBMITTED;\n'
+                '\n'
+                '\tfor (unsigned i = 0; i < count_bcms; i++) {\n'
+                '\t\tconst uint8_t *data = NULL;\n'
+                '\t\tuint32_t len = 0;\n'
+                '\t\taddresses[i] = annibale_cmd_db_lookup(bcms[i].name, &data, &len);\n'
+                '\t\tif (((addresses[i] >> 16) & 7u) != 5u || data == NULL || len != 8u || data[6] != bcms[i].vcd) {\n'
+                '\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t}\n'
+                '\t\tif (i == mc0_index && data[4] == 0 && data[5] == 0) {\n'
+                '\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t}\n'
+                '\t\tfor (unsigned j = 0; j < i; j++) {\n'
+                '\t\t\tif (addresses[j] == addresses[i]) {\n'
+                '\t\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\n'
+                '\tuint32_t mc0_peak = 0;\n'
+                '\tif (acquire) {\n'
+                '\t\t/* llcc_to_ebi1, 1,300,000 kB/s peak. SLAVE_EBI1 is 4 bytes wide. */\n'
+                '\t\tmc0_peak = annibale_rpmh_bcm_kbps("MC0", 1300000u, 4u);\n'
+                '\t\tif (mc0_peak == 0) {\n'
+                '\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\n'
+                '\tlck_mtx_lock(&annibale_rpmh_request_lock);\n'
+                '\tfor (unsigned i = 0; i < count_bcms; i++) {\n'
+                '\t\tstruct rpmh_request *request = rpmh_request_of(addresses[i]);\n'
+                '\t\tif (request == NULL || request->addr == 0) {\n'
+                '\t\t\t/* A firmware vote can precede our first locally managed request. */\n'
+                '\t\t\tif (bcms[i].kind == RPMH_IPA_NONE) {\n'
+                '\t\t\t\tcontinue;\n'
+                '\t\t\t}\n'
+                '\t\t\tgoto out;\n'
+                '\t\t}\n'
+                '\t\tstruct rpmh_request updated = *request;\n'
+                '\t\tupdated.ipa = (struct rpmh_ipa_vote){ 0 };\n'
+                '\t\tif (acquire) {\n'
+                '\t\t\tupdated.ipa.kind = bcms[i].kind;\n'
+                '\t\t\tupdated.ipa.y = i == mc0_index ? mc0_peak : bcms[i].kind == RPMH_IPA_MASK;\n'
+                '\t\t}\n'
+                '\t\tif (count != 0 && bcms[i].vcd != last_vcd) {\n'
+                '\t\t\tvalues[count - 1u] |= BCM_CMD_COMMIT;\n'
+                '\t\t\twait_mask |= 1u << (count - 1u);\n'
+                '\t\t}\n'
+                '\t\tlast_vcd = bcms[i].vcd;\n'
+                '\t\taddresses_to_send[count] = addresses[i];\n'
+                '\t\tvalues[count] = rpmh_bcm_value(&updated);\n'
+                '\t\trequests[count] = request;\n'
+                '\t\tvotes[count++] = updated.ipa;\n'
+                '\t}\n'
+                '\tvalues[count - 1u] |= BCM_CMD_COMMIT;\n'
+                '\twait_mask |= 1u << (count - 1u);\n'
+                '\tresult = rpmh_tcs_send_slots(addresses_to_send, values, count, wait_mask,\n'
+                '\t    (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);\n'
+                '\t/* On a late response, retain the intent until a later transaction can complete. */\n'
+                '\tif (result == RPMH_TCS_COMPLETED || result == RPMH_TCS_UNCONFIRMED) {\n'
+                '\t\tfor (unsigned i = 0; i < count; i++) {\n'
+                '\t\t\trequests[i]->ipa = votes[i];\n'
+                '\t\t}\n'
+                '\t}\n'
+                'out:\n'
+                '\tlck_mtx_unlock(&annibale_rpmh_request_lock);',
+                '\tuint32_t addresses[count_bcms], addresses_to_send[count_bcms], values[count_bcms];\n'
+                '\tstruct rpmh_request *requests[count_bcms];\n'
+                '\tstruct rpmh_ipa_vote votes[count_bcms];\n'
+                '\tbool is_new[count_bcms], new_mask[count_bcms], new_keepalive[count_bcms];\n'
+                '\tunsigned count = 0;\n'
+                '\tuint32_t wait_mask = 0;\n'
+                '\tuint8_t last_vcd = 0;\n'
+                '\tenum rpmh_tcs_result result = RPMH_TCS_NOT_SUBMITTED;\n'
+                '\n'
+                '\tfor (unsigned i = 0; i < count_bcms; i++) {\n'
+                '\t\tconst uint8_t *data = NULL;\n'
+                '\t\tuint32_t len = 0;\n'
+                '\t\taddresses[i] = annibale_cmd_db_lookup(bcms[i].name, &data, &len);\n'
+                '\t\tif (((addresses[i] >> 16) & 7u) != 5u || data == NULL || len != 8u || data[6] != bcms[i].vcd) {\n'
+                '#ifdef KERNEL\n'
+                '\t\t\tprintf("annibale-rpmh: ipa_icc cmd_db check failed for %s addr=%#x len=%u vcd=%u(exp %u)\\n",\n'
+                '\t\t\t    bcms[i].name, addresses[i], len, data != NULL && len >= 7u ? data[6] : 0xffu, bcms[i].vcd);\n'
+                '#endif\n'
+                '\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t}\n'
+                '\t\tif (i == mc0_index && data[4] == 0 && data[5] == 0) {\n'
+                '\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t}\n'
+                '\t\tfor (unsigned j = 0; j < i; j++) {\n'
+                '\t\t\tif (addresses[j] == addresses[i]) {\n'
+                '\t\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\n'
+                '\tuint32_t mc0_peak = 0;\n'
+                '\tif (acquire) {\n'
+                '\t\t/* llcc_to_ebi1, 1,300,000 kB/s peak. SLAVE_EBI1 is 4 bytes wide. */\n'
+                '\t\tmc0_peak = annibale_rpmh_bcm_kbps("MC0", 1300000u, 4u);\n'
+                '\t\tif (mc0_peak == 0) {\n'
+                '\t\t\treturn ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\n'
+                '\tlck_mtx_lock(&annibale_rpmh_request_lock);\n'
+                '\tfor (unsigned i = 0; i < count_bcms; i++) {\n'
+                '\t\tstruct rpmh_request *request = rpmh_request_of(addresses[i]);\n'
+                '\t\tif (request == NULL) {\n'
+                '\t\t\tif (bcms[i].kind == RPMH_IPA_NONE) {\n'
+                '\t\t\t\tcontinue;\n'
+                '\t\t\t}\n'
+                '#ifdef KERNEL\n'
+                '\t\t\tprintf("annibale-rpmh: ipa_icc request table full for %s (%#x)\\n", bcms[i].name, addresses[i]);\n'
+                '#endif\n'
+                '\t\t\tgoto rollback;\n'
+                '\t\t}\n'
+                '\t\tbool allocated = false;\n'
+                '\t\tif (request->addr == 0) {\n'
+                '\t\t\t/* Optional BCMs (SN3, ACV) with no local owner are skipped; required BCMs (e.g. SH1/SN0/CN0\n'
+                '\t\t\t * when native UFS did not pre-seed rpmh_requests[]) allocate a slot here and claim addr\n'
+                '\t\t\t * immediately so subsequent iterations do not collide on the same spare slot. */\n'
+                '\t\t\tif (bcms[i].kind == RPMH_IPA_NONE) {\n'
+                '\t\t\t\tcontinue;\n'
+                '\t\t\t}\n'
+                '\t\t\t*request = (struct rpmh_request){ 0 };\n'
+                '\t\t\trequest->addr = addresses[i];\n'
+                '\t\t\tallocated = true;\n'
+                '\t\t}\n'
+                '\t\tbool want_mask = rpmh_bcm_is_mask(bcms[i].name);\n'
+                '\t\tbool want_keepalive = bcms[i].kind == RPMH_IPA_BANDWIDTH_FLOOR ||\n'
+                '\t\t    bcms[i].kind == RPMH_IPA_MASK_FLOOR;\n'
+                '\t\tstruct rpmh_request updated = *request;\n'
+                '\t\tupdated.mask = updated.mask || want_mask;\n'
+                '\t\tif (allocated) {\n'
+                '\t\t\tupdated.keepalive = want_keepalive;\n'
+                '\t\t}\n'
+                '\t\tupdated.ipa = (struct rpmh_ipa_vote){ 0 };\n'
+                '\t\tif (acquire) {\n'
+                '\t\t\tupdated.ipa.kind = bcms[i].kind;\n'
+                '\t\t\tupdated.ipa.y = i == mc0_index ? mc0_peak : bcms[i].kind == RPMH_IPA_MASK;\n'
+                '\t\t}\n'
+                '\t\tif (count != 0 && bcms[i].vcd != last_vcd) {\n'
+                '\t\t\tvalues[count - 1u] |= BCM_CMD_COMMIT;\n'
+                '\t\t\twait_mask |= 1u << (count - 1u);\n'
+                '\t\t}\n'
+                '\t\tlast_vcd = bcms[i].vcd;\n'
+                '\t\taddresses_to_send[count] = addresses[i];\n'
+                '\t\tvalues[count] = rpmh_bcm_value(&updated);\n'
+                '\t\trequests[count] = request;\n'
+                '\t\tvotes[count] = updated.ipa;\n'
+                '\t\tis_new[count] = allocated;\n'
+                '\t\tnew_mask[count] = want_mask;\n'
+                '\t\tnew_keepalive[count] = want_keepalive;\n'
+                '\t\tcount++;\n'
+                '\t}\n'
+                '\tif (count == 0) {\n'
+                '\t\tgoto rollback;\n'
+                '\t}\n'
+                '\tvalues[count - 1u] |= BCM_CMD_COMMIT;\n'
+                '\twait_mask |= 1u << (count - 1u);\n'
+                '\tresult = rpmh_tcs_send_slots(addresses_to_send, values, count, wait_mask,\n'
+                '\t    (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);\n'
+                '\t/* On a late response, retain the intent until a later transaction can complete. */\n'
+                '\tif (result == RPMH_TCS_COMPLETED || result == RPMH_TCS_UNCONFIRMED) {\n'
+                '\t\tfor (unsigned i = 0; i < count; i++) {\n'
+                '\t\t\tif (is_new[i]) {\n'
+                '\t\t\t\trequests[i]->mask = requests[i]->mask || new_mask[i];\n'
+                '\t\t\t\trequests[i]->keepalive = requests[i]->keepalive || new_keepalive[i];\n'
+                '\t\t\t}\n'
+                '\t\t\trequests[i]->ipa = votes[i];\n'
+                '\t\t}\n'
+                '\t\tgoto out;\n'
+                '\t}\n'
+                'rollback:\n'
+                '\tfor (unsigned i = 0; i < count; i++) {\n'
+                '\t\tif (is_new[i]) {\n'
+                '\t\t\t*requests[i] = (struct rpmh_request){ 0 };\n'
+                '\t\t}\n'
+                '\t}\n'
+                '#ifdef KERNEL\n'
+                '\tprintf("annibale-rpmh: ipa_icc(acq=%d) failed count=%u result=%d\\n", acquire ? 1 : 0, count, (int)result);\n'
+                '#endif\n'
+                'out:\n'
+                '\tlck_mtx_unlock(&annibale_rpmh_request_lock);',
+            ),
+        ],
+        "bixi-rpmh-ipa-icc-alloc-slots",
+    )
+
+    # 31. Stage 4.1: Do not leave ipa_power_started latched when IPA ICC vote was never submitted,
+    #     so annibale_ipa_return_safe() does not falsely block MPSS SSR recovery on an unpowered IPA.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_ipa_data.inc"),
+        [
+            (
+                '\t__atomic_store_n(&ipa_power_started, true, __ATOMIC_RELEASE);\n'
+                '#ifdef KERNEL\n'
+                '\tprintf("annibale-ipa: step POWER starting (IP0 addr=%#x vote=%u)\\n", addr, vote);\n'
+                '#endif\n'
+                '\tif (annibale_rpmh_ipa_icc_active(true) != ANNIBALE_RPMH_IPA_ICC_COMPLETED) {\n'
+                '\t\treturn EIO;\n'
+                '\t}',
+                '\t__atomic_store_n(&ipa_power_started, true, __ATOMIC_RELEASE);\n'
+                '#ifdef KERNEL\n'
+                '\tprintf("annibale-ipa: step POWER starting (IP0 addr=%#x vote=%u)\\n", addr, vote);\n'
+                '#endif\n'
+                '\tenum annibale_rpmh_ipa_icc_result icc_rc = annibale_rpmh_ipa_icc_active(true);\n'
+                '\tif (icc_rc != ANNIBALE_RPMH_IPA_ICC_COMPLETED) {\n'
+                '\t\tif (icc_rc == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED) {\n'
+                '\t\t\t__atomic_store_n(&ipa_power_started, false, __ATOMIC_RELEASE);\n'
+                '\t\t}\n'
+                '#ifdef KERNEL\n'
+                '\t\tprintf("annibale-ipa: step POWER icc failed rc=%d\\n", (int)icc_rc);\n'
+                '#endif\n'
+                '\t\treturn EIO;\n'
+                '\t}',
+            ),
+        ],
+        "bixi-ipa-power-not-submitted-reset",
+    )
+
+    # 32. Stage 4.1: Append a compact 1-line radio/DMS/IPA status summary to annibale_bb_report()
+    #     so every periodic 10s snapshot reports SIM1/SIM2 NAS reg/RAT, DMS mode/ack/seen, SSR stops,
+    #     and IPA readiness even if userspace bluetoothd scans fill the console ring.
+    patch_file(
+        os.path.join(k90, "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp"),
+        [
+            (
+                '\t\tIOLog("annibale-bb: shared port svc 0x%x sub %u %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "\n'
+                '\t\t    "given up %u\\n", bbq_mux_service(m), bbq_mux_sub(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting,\n'
+                '\t\t    x->answered, x->indications, x->dropped, x->evicted);\n'
+                '\t}\n'
+                '\tIOLockUnlock(bb_lock);',
+                '\t\tIOLog("annibale-bb: shared port svc 0x%x sub %u %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "\n'
+                '\t\t    "given up %u\\n", bbq_mux_service(m), bbq_mux_sub(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting,\n'
+                '\t\t    x->answered, x->indications, x->dropped, x->evicted);\n'
+                '\t}\n'
+                '\tIOLog("annibale-bb: radio nas0=%d/%u nas1=%d/%u dms=%d(ack=%d seen=%d sets=%u) stops=%u ipa=%d\\n",\n'
+                '\t    bb_serving[0].known ? (int)bb_serving[0].reg : -1, bb_serving[0].rat,\n'
+                '\t    bb_serving[1].known ? (int)bb_serving[1].reg : -1, bb_serving[1].rat,\n'
+                '\t    bb_dms_mode, bb_dms.ack, bb_dms.seen, bb_dms_sets, bb_mpss_stops,\n'
+                '\t    annibale_ipa_data_ready() ? 1 : 0);\n'
+                '\tIOLockUnlock(bb_lock);',
+            ),
+        ],
+        "bixi-bb-report-radio-summary",
+    )
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage4.0"
+        env["LOADER_VERSION"] = "bixi-stage4.1"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")
