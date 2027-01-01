@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 
 os.environ.setdefault("CRYPTOGRAPHY_OPENSSL_NO_LEGACY", "1")
@@ -704,6 +705,164 @@ def run_mkapfs_inproc(mkapfs_py: Path, mkapfs_args: list[str]) -> None:
         concurrent.futures.ProcessPoolExecutor = orig_pool
 
 
+def rebrand_control_ipa(ipa_path: Path, zh_name: str = "bixi 控制", en_name: str = "bixi Control") -> bool:
+    """Rename built-in AnnibaleControl.ipa display strings from K90 to bixi while preserving ad-hoc signature integrity.
+
+    Updates Info.plist, en.lproj/zh-Hans.lproj InfoPlist.strings & Localizable.strings,
+    recomputes SHA-1/SHA-256 hashes in _CodeSignature/CodeResources, and updates
+    CodeDirectory special slots -1 (Info.plist) and -3 (CodeResources) in-place.
+    Idempotent: returns False if already renamed and verified.
+    """
+    if not ipa_path.is_file():
+        return False
+
+    app_prefix = "Payload/AnnibaleControl.app/"
+    p_info = app_prefix + "Info.plist"
+    p_en_ip = app_prefix + "en.lproj/InfoPlist.strings"
+    p_zh_ip = app_prefix + "zh-Hans.lproj/InfoPlist.strings"
+    p_en_loc = app_prefix + "en.lproj/Localizable.strings"
+    p_zh_loc = app_prefix + "zh-Hans.lproj/Localizable.strings"
+    p_cr = app_prefix + "_CodeSignature/CodeResources"
+    p_exe = app_prefix + "AnnibaleControl"
+
+    with zipfile.ZipFile(ipa_path, "r") as zf:
+        infos = zf.infolist()
+        entries = {zi.filename: zf.read(zi.filename) for zi in infos}
+
+    required = (p_info, p_en_ip, p_zh_ip, p_en_loc, p_zh_loc, p_cr, p_exe)
+    if any(k not in entries for k in required):
+        return False
+
+    old_info_raw = entries[p_info]
+    old_cr_raw = entries[p_cr]
+    info_pl = plistlib.loads(old_info_raw)
+
+    new_en_ip = f'"CFBundleDisplayName" = "{en_name}";\n"CFBundleName" = "{en_name}";\n'.encode("utf-8")
+    new_zh_ip = f'"CFBundleDisplayName" = "{zh_name}";\n"CFBundleName" = "{zh_name}";\n'.encode("utf-8")
+
+    en_loc_txt = entries[p_en_loc].decode("utf-8")
+    new_en_loc_txt = en_loc_txt.replace('"K90 控制" = "K90 Control";', f'"K90 控制" = "{en_name}";')
+    new_en_loc = new_en_loc_txt.encode("utf-8")
+
+    zh_loc_txt = entries[p_zh_loc].decode("utf-8")
+    zh_line = f'"K90 控制" = "{zh_name}";'
+    if '"K90 控制" =' not in zh_loc_txt:
+        sep = "" if (not zh_loc_txt or zh_loc_txt.endswith("\n")) else "\n"
+        new_zh_loc_txt = zh_loc_txt + sep + zh_line + "\n"
+    else:
+        new_zh_loc_txt = re.sub(r'"K90 控制"\s*=\s*"[^"]*";', zh_line, zh_loc_txt)
+    new_zh_loc = new_zh_loc_txt.encode("utf-8")
+
+    # Fast idempotency check
+    if (
+        info_pl.get("CFBundleDisplayName") == en_name
+        and entries[p_en_ip] == new_en_ip
+        and entries[p_zh_ip] == new_zh_ip
+        and entries[p_en_loc] == new_en_loc
+        and entries[p_zh_loc] == new_zh_loc
+    ):
+        say(f"  [OK] AnnibaleControl.ipa already branded as '{zh_name}' / '{en_name}'")
+        return False
+
+    info_pl["CFBundleDisplayName"] = en_name
+    new_info_raw = plistlib.dumps(info_pl, fmt=plistlib.FMT_XML, sort_keys=True)
+
+    updated = {
+        "Info.plist": new_info_raw,
+        "en.lproj/InfoPlist.strings": new_en_ip,
+        "zh-Hans.lproj/InfoPlist.strings": new_zh_ip,
+        "en.lproj/Localizable.strings": new_en_loc,
+        "zh-Hans.lproj/Localizable.strings": new_zh_loc,
+    }
+
+    cr_pl = plistlib.loads(old_cr_raw)
+    files1 = cr_pl.get("files", {})
+    files2 = cr_pl.get("files2", {})
+    for rel, raw in updated.items():
+        h1 = hashlib.sha1(raw).digest()
+        h2 = hashlib.sha256(raw).digest()
+        if rel in files1:
+            if isinstance(files1[rel], dict):
+                files1[rel]["hash"] = h1
+            else:
+                files1[rel] = h1
+        if rel in files2:
+            if isinstance(files2[rel], dict):
+                files2[rel]["hash2"] = h2
+            else:
+                files2[rel] = h2
+    new_cr_raw = plistlib.dumps(cr_pl, fmt=plistlib.FMT_XML, sort_keys=True)
+
+    # Update Mach-O ad-hoc CodeDirectory special[-1] (Info.plist) and special[-3] (CodeResources) in-place.
+    exe = bytearray(entries[p_exe])
+    magic, _cput, _cpus, _ft, ncmds, _scmds, _fl, _res = struct.unpack_from("<8I", exe, 0)
+    if magic != 0xFEEDFACF:
+        raise ValueError(f"AnnibaleControl Mach-O magic mismatch: {hex(magic)}")
+    cs_off = cs_sz = 0
+    off = 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<2I", exe, off)
+        if cmd == 0x1D:  # LC_CODE_SIGNATURE
+            cs_off, cs_sz = struct.unpack_from("<2I", exe, off + 8)
+            break
+        off += cmdsize
+    if cs_off == 0 or cs_off + cs_sz > len(exe):
+        raise ValueError("AnnibaleControl missing LC_CODE_SIGNATURE")
+    sb_magic, _sb_len, sb_cnt = struct.unpack_from(">3I", exe, cs_off)
+    if sb_magic != 0xFADE0CC0:
+        raise ValueError(f"AnnibaleControl SuperBlob magic mismatch: {hex(sb_magic)}")
+
+    cd_abs = None
+    for i in range(sb_cnt):
+        st, so = struct.unpack_from(">2I", exe, cs_off + 12 + i * 8)
+        if st == 0:  # CSSLOT_CODEDIRECTORY
+            cd_abs = cs_off + so
+            break
+    if cd_abs is None:
+        raise ValueError("AnnibaleControl missing CodeDirectory")
+
+    cd_magic, _cd_len, _cd_ver, cd_flags, hash_off, _ident_off, n_spec, _n_code, _code_lim, hash_sz, hash_type = (
+        struct.unpack_from(">9I2B", exe, cd_abs)
+    )
+    if cd_magic != 0xFADE0C02 or (cd_flags & 0x2) == 0 or hash_type != 2 or hash_sz != 32 or n_spec < 3:
+        raise ValueError(
+            f"Unsupported AnnibaleControl CodeDirectory (magic={hex(cd_magic)} flags={hex(cd_flags)} "
+            f"hashType={hash_type} hashSize={hash_sz} nSpec={n_spec})"
+        )
+
+    slot1_off = cd_abs + hash_off - 1 * hash_sz
+    slot3_off = cd_abs + hash_off - 3 * hash_sz
+    if bytes(exe[slot1_off : slot1_off + 32]) != hashlib.sha256(old_info_raw).digest():
+        raise ValueError("AnnibaleControl CodeDirectory slot[-1] does not match original Info.plist")
+    if bytes(exe[slot3_off : slot3_off + 32]) != hashlib.sha256(old_cr_raw).digest():
+        raise ValueError("AnnibaleControl CodeDirectory slot[-3] does not match original CodeResources")
+
+    new_info_h2 = hashlib.sha256(new_info_raw).digest()
+    new_cr_h2 = hashlib.sha256(new_cr_raw).digest()
+    exe[slot1_off : slot1_off + 32] = new_info_h2
+    exe[slot3_off : slot3_off + 32] = new_cr_h2
+
+    for rel, raw in updated.items():
+        entries[app_prefix + rel] = raw
+    entries[p_cr] = new_cr_raw
+    entries[p_exe] = bytes(exe)
+
+    tmp_ipa = ipa_path.with_suffix(".ipa.tmp")
+    with zipfile.ZipFile(tmp_ipa, "w") as zout:
+        for zi in infos:
+            nzi = zipfile.ZipInfo(filename=zi.filename, date_time=zi.date_time)
+            nzi.compress_type = zi.compress_type
+            nzi.create_system = zi.create_system
+            nzi.external_attr = zi.external_attr
+            nzi.internal_attr = zi.internal_attr
+            nzi.flag_bits = zi.flag_bits
+            zout.writestr(nzi, entries[zi.filename])
+    os.chmod(tmp_ipa, 0o644)
+    tmp_ipa.replace(ipa_path)
+    say(f"  [OK] Renamed built-in AnnibaleControl.ipa -> '{zh_name}' / '{en_name}' (sha256={sha256_file(ipa_path)[:16]}...)")
+    return True
+
+
 def extract_ramdisk_from_xnup(payload_path: Path, dst_apfs: Path) -> None:
     """Extract the embedded `ramdisk` (root.apfs) entry from an existing XNUP payload container."""
     with open(payload_path, "rb") as f:
@@ -919,6 +1078,8 @@ def cmd_build_payload(args) -> None:
             fp.write_bytes(fdata)
             os.chmod(fp, 0o644)
 
+        rebrand_control_ipa(staging / "share/AnnibaleControl.ipa")
+
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
         say(f"Building compressed helper APFS volume -> {root_apfs}...")
@@ -1006,6 +1167,8 @@ def cmd_repack_payload(args) -> None:
             fp = fw_dir / fname
             fp.write_bytes(fdata)
             os.chmod(fp, 0o644)
+
+        rebrand_control_ipa(staging / "share/AnnibaleControl.ipa")
 
         root_apfs = out_dir / "root.apfs"
         mkapfs_py = release_dir / "hackios-xnu-userland/tools/apfs/mkapfs.py"
