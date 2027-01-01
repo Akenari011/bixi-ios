@@ -221,9 +221,14 @@ bixi_esp_load_payload(void)
 	BS->free_pool(handles);
 }
 
+#define BIXI_LOG_IO_CAP  (512u << 10)
+static uint8_t bixi_log_io_buf[BIXI_LOG_IO_CAP] __attribute__((aligned(0x2000)));
+
 static efi_block_io *bixi_nvram_bio = NULL;
+static uint64_t bixi_watch_start_ticks = 0;
 static uint64_t bixi_watch_last_flush_ticks = 0;
 static uint32_t bixi_watch_last_klog_len = 0;
+static uint32_t bixi_watch_last_ring_at = 0;
 
 static void
 bixi_nvram_cache_bio(void)
@@ -243,27 +248,61 @@ bixi_nvram_save_raw_log(const char *data, uint64_t len, int quiet)
 	if (bio == NULL || bio->media == NULL || bio->media->block_size == 0) return;
 
 	uint64_t bs = bio->media->block_size;
-	/* Write at +16 MiB inside 32 MiB darwin_nvram (well clear of NVRAM banks at offset 0) */
-	uint64_t start_lba = (16ULL << 20) / bs;
-	if (bio->media->last_block <= start_lba + 64) return;
+	/*
+	 * Write at +24 MiB inside 32 MiB darwin_nvram:
+	 *   +0 .. +16 MiB : CHRP NVRAM banks + fastboot latch
+	 *   +16 .. +24 MiB: XNU native KLOG panic log (annibale_nvram.inc)
+	 *   +24 .. +32 MiB: Core 0 live BIXILOG1 blackbox (never overlaps XNU KLOG)
+	 * Uses dedicated bixi_log_io_buf so shared block_buffer (ufs=2) is never touched.
+	 */
+	uint64_t start_lba = (24ULL << 20) / bs;
+	if (bio->media->last_block <= start_lba + (BIXI_LOG_IO_CAP / bs)) return;
 
-	uint64_t max_payload = (1ULL << 20) - 16; /* cap at 1 MiB */
-	if (len > max_payload) len = max_payload;
-	uint64_t total = 16 + len;
-	uint64_t aligned = (total + bs - 1) / bs * bs;
-	if (aligned > sizeof(block_buffer)) aligned = sizeof(block_buffer);
+	uint64_t max_payload = BIXI_LOG_IO_CAP - 16ULL;
+	uint64_t out_len = len;
+	if (out_len > max_payload) {
+		static const char mid[] = "\n...[bixi blackbox truncated middle]...\n";
+		uint64_t head_keep = 16384ULL;
+		uint64_t mid_len = sizeof(mid) - 1ULL;
+		uint64_t tail_keep = max_payload - head_keep - mid_len;
+		out_len = max_payload;
+		uint64_t total = 16ULL + out_len;
+		uint64_t aligned = (total + bs - 1ULL) / bs * bs;
+		if (aligned > BIXI_LOG_IO_CAP) aligned = BIXI_LOG_IO_CAP;
+		memset(bixi_log_io_buf, 0, aligned);
+		memcpy(bixi_log_io_buf, "BIXILOG1", 8);
+		memcpy(bixi_log_io_buf + 8, &out_len, 8);
+		memcpy(bixi_log_io_buf + 16, data, head_keep);
+		memcpy(bixi_log_io_buf + 16 + head_keep, mid, mid_len);
+		memcpy(bixi_log_io_buf + 16 + head_keep + mid_len, data + (len - tail_keep), tail_keep);
+		clean_dcache((uint64_t)(uintptr_t)bixi_log_io_buf, (uint64_t)(uintptr_t)bixi_log_io_buf + aligned);
+		efi_status ws = bio->write_blocks(bio, bio->media->media_id, start_lba, aligned, bixi_log_io_buf);
+		if (!EFI_ERROR(ws)) {
+			bio->flush_blocks(bio);
+			if (!quiet) {
+				print("bixi-log: raw blackbox saved %d bytes (head+tail) to darwin_nvram +24MiB\n", out_len);
+			}
+		} else if (!quiet) {
+			print("bixi-log: raw blackbox write failed (%x)\n", ws);
+		}
+		return;
+	}
 
-	memset(block_buffer, 0, aligned);
-	memcpy(block_buffer, "BIXILOG1", 8);
-	memcpy(block_buffer + 8, &len, 8);
-	memcpy(block_buffer + 16, data, len);
-	clean_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + aligned);
+	uint64_t total = 16ULL + out_len;
+	uint64_t aligned = (total + bs - 1ULL) / bs * bs;
+	if (aligned > BIXI_LOG_IO_CAP) aligned = BIXI_LOG_IO_CAP;
 
-	efi_status ws = bio->write_blocks(bio, bio->media->media_id, start_lba, aligned, block_buffer);
+	memset(bixi_log_io_buf, 0, aligned);
+	memcpy(bixi_log_io_buf, "BIXILOG1", 8);
+	memcpy(bixi_log_io_buf + 8, &out_len, 8);
+	memcpy(bixi_log_io_buf + 16, data, out_len);
+	clean_dcache((uint64_t)(uintptr_t)bixi_log_io_buf, (uint64_t)(uintptr_t)bixi_log_io_buf + aligned);
+
+	efi_status ws = bio->write_blocks(bio, bio->media->media_id, start_lba, aligned, bixi_log_io_buf);
 	if (!EFI_ERROR(ws)) {
 		bio->flush_blocks(bio);
 		if (!quiet) {
-			print("bixi-log: raw blackbox saved %d bytes to darwin_nvram +16MiB\n", len);
+			print("bixi-log: raw blackbox saved %d bytes to darwin_nvram +24MiB\n", out_len);
 		}
 	} else if (!quiet) {
 		print("bixi-log: raw blackbox write failed (%x)\n", ws);
@@ -279,26 +318,49 @@ bixi_watch_flush_blackbox(const struct kernel_live *live, uint64_t slide)
 	uint64_t now = READ_SYSREG(CNTVCT_EL0);
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
 	if (freq == 0) return;
-	if (bixi_watch_last_flush_ticks != 0 && (now - bixi_watch_last_flush_ticks) < freq * 2ULL) {
-		return;
+	if (bixi_watch_start_ticks == 0) {
+		bixi_watch_start_ticks = now;
 	}
 
 	flush_dcache(live->log_len + slide, live->log_len + slide + 4);
+	flush_dcache(live->log_ring_at + slide, live->log_ring_at + slide + 4);
+	flush_dcache(live->log_wrapped + slide, live->log_wrapped + slide + 4);
+
 	uint32_t klen = *(volatile uint32_t *)(live->log_len + slide);
+	uint32_t ring_at = *(volatile uint32_t *)(live->log_ring_at + slide);
+	uint8_t wrapped = *(volatile uint8_t *)(live->log_wrapped + slide);
 	uint64_t max_klen = live->log_head + live->log_ring;
-	if (klen == 0 || klen > max_klen || klen == bixi_watch_last_klog_len) {
+	if (klen == 0 || klen > max_klen) {
+		return;
+	}
+	if (klen == bixi_watch_last_klog_len && ring_at == bixi_watch_last_ring_at) {
+		return;
+	}
+
+	/* First 25s of boot: flush every 250ms (or 80ms on 2 KiB bursts); steady state: every 2s. */
+	int early_boot = (now - bixi_watch_start_ticks) < (freq * 25ULL);
+	uint64_t min_gap = early_boot ? (freq / 4ULL) : (freq * 2ULL);
+	if (early_boot && !wrapped && klen > bixi_watch_last_klog_len &&
+	    (klen - bixi_watch_last_klog_len) >= 2048u) {
+		min_gap = freq / 12ULL;
+	}
+	if (bixi_watch_last_flush_ticks != 0 && (now - bixi_watch_last_flush_ticks) < min_gap) {
 		return;
 	}
 
 	const char *klog = (const char *)(live->log + slide);
-	flush_dcache((uint64_t)(uintptr_t)klog, (uint64_t)(uintptr_t)(klog + klen));
-	flush_dcache(live->log_ring_at + slide, live->log_ring_at + slide + 4);
-	flush_dcache(live->log_wrapped + slide, live->log_wrapped + slide + 4);
+	if (!wrapped && bixi_watch_last_klog_len <= klen) {
+		uint32_t from = bixi_watch_last_klog_len > 64u ? (bixi_watch_last_klog_len - 64u) : 0u;
+		flush_dcache((uint64_t)(uintptr_t)(klog + from), (uint64_t)(uintptr_t)(klog + klen));
+	} else {
+		flush_dcache((uint64_t)(uintptr_t)klog, (uint64_t)(uintptr_t)(klog + max_klen));
+	}
 
 	compose_live_log(live, slide);
 	if (staged_len > 0) {
 		bixi_nvram_save_raw_log(staged_data, staged_len, 1);
 		bixi_watch_last_klog_len = klen;
+		bixi_watch_last_ring_at = ring_at;
 		bixi_watch_last_flush_ticks = now;
 	}
 }
@@ -394,7 +456,7 @@ bixi_esp_save_log(const char *data, uint64_t len)
 		data = staged_data;
 		len = staged_len;
 	}
-	/* Channel 1: polled raw BlockIo write to darwin_nvram +16 MiB (works even under held_irq_mask) */
+	/* Channel 1: polled raw BlockIo write to darwin_nvram +24 MiB (works even under held_irq_mask) */
 	bixi_nvram_save_raw_log(data, len, 0);
 	/* Channel 2: standard FAT32 file on win_esp */
 	bixi_esp_save_file(log_path, data, len);
@@ -405,8 +467,10 @@ bixi_esp_save_preboot_log(void)
 {
 	static const char16 pre_path[] = u"\\EFI\\bixi-ios\\bixi_xnu_preboot.log";
 	static const char16 last_path[] = u"\\EFI\\bixi-ios\\bixi_xnu_last.log";
+	bixi_watch_start_ticks = 0;
 	bixi_watch_last_flush_ticks = 0;
 	bixi_watch_last_klog_len = 0;
+	bixi_watch_last_ring_at = 0;
 	bixi_nvram_cache_bio();
 	/* Remove stale bixi_xnu_last.log from prior boots so logs can never be confused */
 	bixi_esp_delete_file(last_path);
