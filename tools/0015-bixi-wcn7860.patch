@@ -228,3 +228,489 @@
  	}
  
  	ret = ath12k_dp_tx_htt_h2t_ver_req_msg(ab);
+--- a/hw.h
++++ b/hw.h
+@@ -78,6 +78,7 @@
+ #define ATH12K_DEFAULT_CAL_FILE		"caldata.bin"
+ #define ATH12K_AMSS_FILE		"amss.bin"
+ #define ATH12K_M3_FILE			"m3.bin"
++#define ATH12K_QDSS_FILE		"qdss.cfg"
+ #define ATH12K_AUX_UC_FILE		"aux_ucode.bin"
+ #define ATH12K_REGDB_FILE_NAME		"regdb.bin"
+ 
+--- a/qmi.h
++++ b/qmi.h
+@@ -157,9 +157,10 @@
+ 	struct m3_mem_region aux_uc_mem;
+ 	unsigned int service_ins_id;
+ 	struct dev_mem_info dev_mem[ATH12K_QMI_WLFW_MAX_DEV_MEM_NUM_V01];
++	u8 dynamic_ddr_support;
+ };
+ 
+-#define QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN		261
++#define QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN		265
+ #define QMI_WLANFW_HOST_CAP_REQ_V01			0x0034
+ #define QMI_WLANFW_HOST_CAP_RESP_MSG_V01_MAX_LEN	7
+ #define QMI_WLFW_HOST_CAP_RESP_V01			0x0034
+@@ -259,7 +260,8 @@
+ 	struct wlfw_host_mlo_chip_info_s_v01 mlo_chip_info[QMI_WLFW_MAX_NUM_MLO_CHIPS_V01];
+ 	u8 feature_list_valid;
+ 	u64 feature_list;
+-
++	u8 dynamic_mem_support_valid;
++	u8 dynamic_mem_support;
+ };
+ 
+ struct qmi_wlanfw_host_cap_resp_msg_v01 {
+@@ -268,7 +270,7 @@
+ 
+ #define QMI_WLANFW_PHY_CAP_REQ_MSG_V01_MAX_LEN		0
+ #define QMI_WLANFW_PHY_CAP_REQ_V01			0x0057
+-#define QMI_WLANFW_PHY_CAP_RESP_MSG_V01_MAX_LEN		18
++#define QMI_WLANFW_PHY_CAP_RESP_MSG_V01_MAX_LEN		22
+ #define QMI_WLANFW_PHY_CAP_RESP_V01			0x0057
+ 
+ struct qmi_wlanfw_phy_cap_req_msg_v01 {
+@@ -282,6 +284,8 @@
+ 	u32 board_id;
+ 	u8 single_chip_mlo_support_valid;
+ 	u8 single_chip_mlo_support;
++	u8 dynamic_ddr_support_valid;
++	u8 dynamic_ddr_support;
+ };
+ 
+ #define QMI_WLANFW_IND_REGISTER_REQ_MSG_V01_MAX_LEN		54
+@@ -529,6 +533,27 @@
+ 	struct qmi_response_type_v01 resp;
+ };
+ 
++#define QMI_WLANFW_QDSS_DOWNLOAD_REQ_MSG_V01_MAX_LEN	6167
++#define QMI_WLANFW_QDSS_DOWNLOAD_RESP_MSG_V01_MAX_LEN	7
++#define QMI_WLANFW_QDSS_DOWNLOAD_RESP_V01		0x0044
++#define QMI_WLANFW_QDSS_DOWNLOAD_REQ_V01		0x0044
++
++struct qmi_wlanfw_qdss_download_req_msg_v01 {
++	u8 total_size_valid;
++	u32 total_size;
++	u8 seg_id_valid;
++	u32 seg_id;
++	u8 data_valid;
++	u32 data_len;
++	u8 data[QMI_WLANFW_MAX_DATA_SIZE_V01];
++	u8 end_valid;
++	u8 end;
++};
++
++struct qmi_wlanfw_qdss_download_resp_msg_v01 {
++	struct qmi_response_type_v01 resp;
++};
++
+ #define QMI_WLANFW_M3_INFO_REQ_MSG_V01_MAX_MSG_LEN	18
+ #define QMI_WLANFW_M3_INFO_RESP_MSG_V01_MAX_MSG_LEN	7
+ #define QMI_WLANFW_M3_INFO_RESP_V01		0x003C
+--- a/qmi.c
++++ b/qmi.c
+@@ -507,6 +507,24 @@
+ 					   feature_list),
+ 	},
+ 	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x33,
++		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
++					   dynamic_mem_support_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x33,
++		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
++					   dynamic_mem_support),
++	},
++	{
+ 		.data_type	= QMI_EOTI,
+ 		.array_type	= NO_ARRAY,
+ 		.tlv_type	= QMI_COMMON_TLV_TYPE,
+@@ -603,6 +621,24 @@
+ 					   single_chip_mlo_support),
+ 	},
+ 	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x17,
++		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
++					   dynamic_ddr_support_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x17,
++		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
++					   dynamic_ddr_support),
++	},
++	{
+ 		.data_type	= QMI_EOTI,
+ 		.array_type	= NO_ARRAY,
+ 		.tlv_type	= QMI_COMMON_TLV_TYPE,
+@@ -1582,6 +1618,113 @@
+ 	},
+ };
+ 
++static const struct qmi_elem_info qmi_wlanfw_qdss_download_req_msg_v01_ei[] = {
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x10,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   total_size_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x10,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   total_size),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x11,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   seg_id_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x11,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   seg_id),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   data_valid),
++	},
++	{
++		.data_type	= QMI_DATA_LEN,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u16),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   data_len),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= QMI_WLANFW_MAX_DATA_SIZE_V01,
++		.elem_size	= sizeof(u8),
++		.array_type	= VAR_LEN_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   data),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   end_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   end),
++	},
++	{
++		.data_type	= QMI_EOTI,
++		.array_type	= NO_ARRAY,
++		.tlv_type	= QMI_COMMON_TLV_TYPE,
++	},
++};
++
++static const struct qmi_elem_info qmi_wlanfw_qdss_download_resp_msg_v01_ei[] = {
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	= sizeof(struct qmi_response_type_v01),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x02,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_resp_msg_v01,
++					   resp),
++		.ei_array	= qmi_response_type_v01_ei,
++	},
++	{
++		.data_type	= QMI_EOTI,
++		.array_type	= NO_ARRAY,
++		.tlv_type	= QMI_COMMON_TLV_TYPE,
++	},
++};
++
+ static const struct qmi_elem_info qmi_wlanfw_m3_info_req_msg_v01_ei[] = {
+ 	{
+ 		.data_type	= QMI_UNSIGNED_8_BYTE,
+@@ -2248,6 +2391,11 @@
+ 	if (ret < 0)
+ 		goto out;
+ 
++	if (ab->qmi.dynamic_ddr_support) {
++		req.dynamic_mem_support_valid = 1;
++		req.dynamic_mem_support = 1;
++	}
++
+ 	ret = qmi_txn_init(&ab->qmi.handle, &txn,
+ 			   qmi_wlanfw_host_cap_resp_msg_v01_ei, &resp);
+ 	if (ret < 0)
+@@ -2319,11 +2467,15 @@
+ 
+ 	ab->qmi.num_radios = resp.num_phy;
+ 
++	if (resp.dynamic_ddr_support_valid)
++		ab->qmi.dynamic_ddr_support = resp.dynamic_ddr_support;
++
+ 	ath12k_dbg(ab, ATH12K_DBG_QMI,
+-		   "phy capability resp valid %d single_chip_mlo_support %d valid %d num_phy %d valid %d board_id %d\n",
++		   "phy capability resp valid %d single_chip_mlo_support %d valid %d num_phy %d valid %d board_id %d dynamic_ddr_valid %u dynamic_ddr_support %u\n",
+ 		   resp.single_chip_mlo_support_valid, resp.single_chip_mlo_support,
+ 		   resp.num_phy_valid, resp.num_phy,
+-		   resp.board_id_valid, resp.board_id);
++		   resp.board_id_valid, resp.board_id,
++		   resp.dynamic_ddr_support_valid, resp.dynamic_ddr_support);
+ 
+ 	return;
+ 
+@@ -3403,6 +3555,98 @@
+ 	return ret;
+ }
+ 
++/* clang stack usage explodes if this is inlined */
++static noinline_for_stack
++int ath12k_qmi_wlanfw_qdss_dnld_send(struct ath12k_base *ab)
++{
++	struct qmi_wlanfw_qdss_download_req_msg_v01 *req;
++	struct qmi_wlanfw_qdss_download_resp_msg_v01 resp = {};
++	struct qmi_txn txn;
++	const struct firmware *fw;
++	const u8 *tmp;
++	u32 remaining;
++	char path[100];
++	int ret = 0;
++
++	fw = ath12k_core_firmware_request(ab, ATH12K_QDSS_FILE);
++	if (IS_ERR(fw)) {
++		ret = PTR_ERR(fw);
++		ath12k_core_create_firmware_path(ab, ATH12K_QDSS_FILE,
++						 path, sizeof(path));
++		ath12k_err(ab, "qmi failed to load qdss %s: %d\n", path, ret);
++		return ret;
++	}
++
++	tmp = fw->data;
++	remaining = fw->size;
++
++	req = kzalloc_obj(*req);
++	if (!req) {
++		ret = -ENOMEM;
++		goto req_out;
++	}
++
++	while (remaining) {
++		req->total_size_valid = 1;
++		req->total_size = remaining;
++		req->seg_id_valid = 1;
++		req->data_valid = 1;
++		req->end_valid = 1;
++		req->end = 0;
++
++		if (remaining > QMI_WLANFW_MAX_DATA_SIZE_V01) {
++			req->data_len = QMI_WLANFW_MAX_DATA_SIZE_V01;
++		} else {
++			req->data_len = remaining;
++			req->end = 1;
++		}
++
++		memcpy(req->data, tmp, req->data_len);
++		memset(&resp, 0, sizeof(resp));
++
++		ret = qmi_txn_init(&ab->qmi.handle, &txn,
++				   qmi_wlanfw_qdss_download_resp_msg_v01_ei,
++				   &resp);
++		if (ret < 0)
++			goto out;
++
++		ret = qmi_send_request(&ab->qmi.handle, NULL, &txn,
++				       QMI_WLANFW_QDSS_DOWNLOAD_REQ_V01,
++				       QMI_WLANFW_QDSS_DOWNLOAD_REQ_MSG_V01_MAX_LEN,
++				       qmi_wlanfw_qdss_download_req_msg_v01_ei,
++				       req);
++		if (ret < 0) {
++			qmi_txn_cancel(&txn);
++			ath12k_warn(ab, "failed to send QDSS download request, err: %d\n",
++				    ret);
++			goto out;
++		}
++
++		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
++		if (ret < 0) {
++			ath12k_warn(ab, "qmi failed QDSS download request %d\n", ret);
++			goto out;
++		}
++
++		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++			ath12k_warn(ab, "qmi QDSS download request failed, result: %d, err: %d\n",
++				    resp.resp.result, resp.resp.error);
++			ret = -EINVAL;
++			goto out;
++		}
++
++		remaining -= req->data_len;
++		tmp += req->data_len;
++		req->seg_id++;
++	}
++
++out:
++	kfree(req);
++req_out:
++	release_firmware(fw);
++	return ret;
++}
++
+ static int ath12k_qmi_wlanfw_mode_send(struct ath12k_base *ab,
+ 				       u32 mode)
+ {
+@@ -3807,6 +4051,14 @@
+ 			return ret;
+ 		}
+ 	}
++
++	if (!(hw_params->qmi_cnss_feature_bitmap & BIT(CNSS_QDSS_CFG_MISS_V01))) {
++		ret = ath12k_qmi_wlanfw_qdss_dnld_send(ab);
++		if (ret < 0) {
++			ath12k_warn(ab, "qmi failed to send qdss info req: %d\n", ret);
++			return ret;
++		}
++	}
+ 
+ 	return ret;
+ }
+--- a/wifi7/hal_rx_desc.h
++++ b/wifi7/hal_rx_desc.h
+@@ -140,6 +140,38 @@
+ 	__le32 res1;
+ } __packed;
+ 
++struct rx_mpdu_start_qcc2072 {
++	__le32 info0;
++	__le32 info2;
++	__le32 reo_queue_desc_lo;
++	__le32 info1;
++	__le32 pn[4];
++	__le32 info4;
++	__le32 peer_meta_data;
++	__le16 ast_index;
++	__le16 sw_peer_id;
++	__le16 info3;
++	__le16 phy_ppdu_id;
++	__le32 info5;
++	__le32 info6;
++	__le16 frame_ctrl;
++	__le16 duration;
++	u8 addr1[ETH_ALEN];
++	u8 addr2[ETH_ALEN];
++	u8 addr3[ETH_ALEN];
++	__le16 seq_ctrl;
++	u8 addr4[ETH_ALEN];
++	__le16 qos_ctrl;
++	__le32 ht_ctrl;
++	__le32 info7;
++	__le32 res0;
++	__le32 res1;
++	__le32 res2;
++	__le32 info8;
++	__le32 res3;
++	__le32 res4;
++} __packed;
++
+ #define QCN9274_MPDU_START_SELECT_MPDU_START_TAG			BIT(0)
+ #define QCN9274_MPDU_START_SELECT_INFO0_REO_QUEUE_DESC_LO		BIT(1)
+ #define QCN9274_MPDU_START_SELECT_INFO1_PN_31_0				BIT(2)
+@@ -1492,7 +1524,7 @@
+ 	struct rx_msdu_end_qcn9274 msdu_end;
+ 	u8 rx_padding0[RX_BE_PADDING0_BYTES];
+ 	__le32 mpdu_start_tag;
+-	struct rx_mpdu_start_qcn9274 mpdu_start;
++	struct rx_mpdu_start_qcc2072 mpdu_start;
+ 	struct rx_pkt_hdr_tlv_qcc2072 pkt_hdr_tlv;
+ 	u8 msdu_payload[];
+ };
+--- a/wifi7/hal_qcc2072.c
++++ b/wifi7/hal_qcc2072.c
+@@ -388,30 +388,30 @@
+ 	rx_desc_data->is_last_msdu = ath12k_hal_rx_desc_get_last_msdu_qcc2072(ldesc);
+ 	rx_desc_data->l3_pad_bytes = ath12k_hal_rx_desc_get_l3_pad_bytes_qcc2072(ldesc);
+ 	rx_desc_data->enctype = ath12k_hal_rx_desc_get_encrypt_type_qcc2072(rx_desc);
+-	rx_desc_data->decap_type = ath12k_hal_rx_desc_get_decap_type_qcc2072(rx_desc);
++	rx_desc_data->decap_type = ath12k_hal_rx_desc_get_decap_type_qcc2072(ldesc);
+ 	rx_desc_data->mesh_ctrl_present =
+-				ath12k_hal_rx_desc_get_mesh_ctl_qcc2072(rx_desc);
++				ath12k_hal_rx_desc_get_mesh_ctl_qcc2072(ldesc);
+ 	rx_desc_data->seq_ctl_valid =
+ 				ath12k_hal_rx_desc_get_mpdu_seq_ctl_vld_qcc2072(rx_desc);
+ 	rx_desc_data->fc_valid = ath12k_hal_rx_desc_get_mpdu_fc_valid_qcc2072(rx_desc);
+ 	rx_desc_data->seq_no = ath12k_hal_rx_desc_get_mpdu_start_seq_no_qcc2072(rx_desc);
+ 	rx_desc_data->msdu_len = ath12k_hal_rx_desc_get_msdu_len_qcc2072(ldesc);
+-	rx_desc_data->sgi = ath12k_hal_rx_desc_get_msdu_sgi_qcc2072(rx_desc);
+-	rx_desc_data->rate_mcs = ath12k_hal_rx_desc_get_msdu_rate_mcs_qcc2072(rx_desc);
+-	rx_desc_data->bw = ath12k_hal_rx_desc_get_msdu_rx_bw_qcc2072(rx_desc);
+-	rx_desc_data->phy_meta_data = ath12k_hal_rx_desc_get_msdu_freq_qcc2072(rx_desc);
+-	rx_desc_data->pkt_type = ath12k_hal_rx_desc_get_msdu_pkt_type_qcc2072(rx_desc);
+-	rx_desc_data->nss = hweight8(ath12k_hal_rx_desc_get_msdu_nss_qcc2072(rx_desc));
++	rx_desc_data->sgi = ath12k_hal_rx_desc_get_msdu_sgi_qcc2072(ldesc);
++	rx_desc_data->rate_mcs = ath12k_hal_rx_desc_get_msdu_rate_mcs_qcc2072(ldesc);
++	rx_desc_data->bw = ath12k_hal_rx_desc_get_msdu_rx_bw_qcc2072(ldesc);
++	rx_desc_data->phy_meta_data = ath12k_hal_rx_desc_get_msdu_freq_qcc2072(ldesc);
++	rx_desc_data->pkt_type = ath12k_hal_rx_desc_get_msdu_pkt_type_qcc2072(ldesc);
++	rx_desc_data->nss = hweight8(ath12k_hal_rx_desc_get_msdu_nss_qcc2072(ldesc));
+ 	rx_desc_data->tid = ath12k_hal_rx_desc_get_mpdu_tid_qcc2072(rx_desc);
+ 	rx_desc_data->peer_id = ath12k_hal_rx_desc_get_mpdu_peer_id_qcc2072(rx_desc);
+ 	rx_desc_data->addr2_present = ath12k_hal_rx_desc_mac_addr2_valid_qcc2072(rx_desc);
+ 	rx_desc_data->addr2 = ath12k_hal_rx_desc_mpdu_start_addr2_qcc2072(rx_desc);
+-	rx_desc_data->is_mcbc = ath12k_hal_rx_desc_is_da_mcbc_qcc2072(rx_desc);
++	rx_desc_data->is_mcbc = ath12k_hal_rx_desc_is_da_mcbc_qcc2072(ldesc);
+ 	rx_desc_data->msdu_done = ath12k_hal_rx_h_msdu_done_qcc2072(ldesc);
+-	rx_desc_data->l4_csum_fail = ath12k_hal_rx_h_l4_cksum_fail_qcc2072(rx_desc);
+-	rx_desc_data->ip_csum_fail = ath12k_hal_rx_h_ip_cksum_fail_qcc2072(rx_desc);
+-	rx_desc_data->is_decrypted = ath12k_hal_rx_h_is_decrypted_qcc2072(rx_desc);
+-	rx_desc_data->err_bitmap = ath12k_hal_rx_h_mpdu_err_qcc2072(rx_desc);
++	rx_desc_data->l4_csum_fail = ath12k_hal_rx_h_l4_cksum_fail_qcc2072(ldesc);
++	rx_desc_data->ip_csum_fail = ath12k_hal_rx_h_ip_cksum_fail_qcc2072(ldesc);
++	rx_desc_data->is_decrypted = ath12k_hal_rx_h_is_decrypted_qcc2072(ldesc);
++	rx_desc_data->err_bitmap = ath12k_hal_rx_h_mpdu_err_qcc2072(ldesc);
+ }
+ 
+ static int ath12k_hal_srng_create_config_qcc2072(struct ath12k_hal *hal)

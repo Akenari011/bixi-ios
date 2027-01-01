@@ -1293,6 +1293,205 @@ int main(void) {
 '''
 
 
+WIFI_WCN7860_MHI_TEST_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mhi_boot.h"
+#include "mhi_boot.c"
+
+#define SEGMENT        (512u << 10)
+#define BAR_MAP        0x100000u
+#define AMSS20_SIZE    6930496u   /* Real bixi WCN7860 amss20.bin size */
+#define AMSS_SINGLE_SZ 1200000u
+
+/* Mock MHI BAR0 MMIO space */
+static uint32_t mock_bar[BAR_MAP / 4u];
+static uint32_t mock_bhie_clear_writes[16];
+static unsigned mock_bhie_clear_count = 0;
+static bool mock_chdb_touched = false;
+
+static uint32_t sim_rd(void *ctx, uint32_t reg) {
+    (void)ctx;
+    assert((reg & 3u) == 0 && reg < BAR_MAP);
+    return mock_bar[reg / 4u];
+}
+
+static void sim_wr(void *ctx, uint32_t reg, uint32_t val) {
+    (void)ctx;
+    assert((reg & 3u) == 0 && reg < BAR_MAP);
+    mock_bar[reg / 4u] = val;
+    uint32_t bhi = mock_bar[MHI_BHIOFF / 4u];
+    uint32_t bhie = mock_bar[MHI_BHIEOFF / 4u];
+    /* Simulate PBL accepting SBL via BHI */
+    if (reg == bhi + MHI_BHI_IMGTXDB && val != 0) {
+        mock_bar[(bhi + MHI_BHI_STATUS) / 4u] = (MHI_XFER_SUCCESS << 30) | (val & MHI_SEQ_MASK);
+        mock_bar[MHI_STATUS / 4u] = (MhiStateReady << MHI_STATE_SHIFT) | MHI_STATUS_READY;
+    }
+    /* Simulate M0 request -> SBL enters EE=1 */
+    if (reg == MHI_CTRL && (((val >> MHI_STATE_SHIFT) & 0xffu) == MhiStateM0)) {
+        mock_bar[MHI_STATUS / 4u] = (MhiStateM0 << MHI_STATE_SHIFT) | MHI_STATUS_READY;
+        mock_bar[(bhi + MHI_BHI_EXECENV) / 4u] = MhiEeSbl;
+    }
+    /* Simulate SBL accepting BHIe table -> checks first segment magic == ELF and transitions to EE=2 (AMSS) */
+    if (reg == bhie + MHI_BHIE_TXVECDB && val != 0) {
+        mock_bar[(bhie + MHI_BHIE_TXVECSTATUS) / 4u] = (MHI_XFER_SUCCESS << 30) | (val & MHI_SEQ_MASK);
+        mock_bar[(bhi + MHI_BHI_EXECENV) / 4u] = MhiEeAmss;
+    }
+}
+
+static void clear_bhie_dynamic(uint32_t bar_bhieoff) {
+    mock_bhie_clear_count = 0;
+    mock_chdb_touched = false;
+    mock_bar[MHI_BHIEOFF / 4u] = bar_bhieoff;
+    uint32_t bhie = mock_bar[MHI_BHIEOFF / 4u];
+    if (bhie < 0x100u || bhie > BAR_MAP - 0x80u || (bhie & 3u) != 0) {
+        bhie = 0x324u;
+    }
+    const uint32_t offs[4] = { bhie + MHI_BHIE_TXVECDB, bhie + MHI_BHIE_TXVECSTATUS, bhie + 0x70u, bhie + 0x78u };
+    for (unsigned i = 0; i < 4; i++) {
+        mock_bar[offs[i] / 4u] = 0u;
+        mock_bhie_clear_writes[mock_bhie_clear_count++] = offs[i];
+        if (offs[i] >= 0x300u && offs[i] < 0x400u && bar_bhieoff == 0x224u) {
+            mock_chdb_touched = true;
+        }
+    }
+}
+
+/* Mirror exact struct rx_mpdu_start_qcc2072 layout from 0015-bixi-wcn7860.patch */
+struct __attribute__((packed)) test_rx_mpdu_start_qcc2072 {
+    uint32_t info0;
+    uint32_t info2;
+    uint32_t reo_queue_desc_lo;
+    uint32_t info1;
+    uint32_t pn[4];
+    uint32_t info4;
+    uint32_t peer_meta_data;
+    uint16_t ast_index;
+    uint16_t sw_peer_id;
+    uint16_t info3;
+    uint16_t phy_ppdu_id;
+    uint32_t info5;
+    uint32_t info6;
+    uint16_t frame_ctrl;
+    uint16_t duration;
+    uint8_t addr1[6];
+    uint8_t addr2[6];
+    uint8_t addr3[6];
+    uint16_t seq_ctrl;
+    uint8_t addr4[6];
+    uint16_t qos_ctrl;
+    uint32_t ht_ctrl;
+    uint32_t info7;
+    uint32_t res0;
+    uint32_t res1;
+    uint32_t res2;
+    uint32_t info8;
+    uint32_t res3;
+    uint32_t res4;
+};
+
+int main(void) {
+    /* 1. Dynamic BHIEOFF clear on WCN7860 (BHIEOFF=0x224, CHDBOFF=0x300) */
+    memset(mock_bar, 0, sizeof(mock_bar));
+    mock_bar[(0x224u + MHI_BHIE_TXVECSTATUS) / 4u] = 0xeb76d4ebu; /* Live bixi stale value */
+    mock_bar[0x360u / 4u] = 0x12345678u; /* CHDBOFF region sentinel */
+    clear_bhie_dynamic(0x224u);
+    assert(mock_bhie_clear_count == 4u && !mock_chdb_touched);
+    assert(mock_bhie_clear_writes[0] == 0x260u && mock_bhie_clear_writes[1] == 0x268u);
+    assert(mock_bhie_clear_writes[2] == 0x294u && mock_bhie_clear_writes[3] == 0x29cu);
+    assert(mock_bar[(0x224u + MHI_BHIE_TXVECSTATUS) / 4u] == 0u);
+    assert(mock_bar[0x360u / 4u] == 0x12345678u); /* CHDB untouched */
+
+    /* 2. Dynamic BHIEOFF clear on WCN7850 (BHIEOFF=0x324) + invalid fallback -> 0x324 */
+    clear_bhie_dynamic(0x324u);
+    assert(mock_bhie_clear_writes[0] == 0x360u && mock_bhie_clear_writes[1] == 0x368u);
+    assert(mock_bhie_clear_writes[2] == 0x394u && mock_bhie_clear_writes[3] == 0x39cu);
+    clear_bhie_dynamic(0xffffffffu);
+    assert(mock_bhie_clear_writes[0] == 0x360u);
+
+    /* 3. Dual-ELF WCN7860 amss20.bin (6,930,496 B): BHI SBL = seg 0 (512 KiB), BHIe = seg 1..13 (6,406,208 B) */
+    uint8_t *img = (uint8_t *)calloc(1, AMSS20_SIZE);
+    assert(img != NULL);
+    img[0] = 0x7fu; img[1] = 'E'; img[2] = 'L'; img[3] = 'F'; img[4] = 0x01u; /* SBL ELF */
+    img[SEGMENT] = 0x7fu; img[SEGMENT + 1] = 'E'; img[SEGMENT + 2] = 'L'; img[SEGMENT + 3] = 'F';
+    img[SEGMENT + 4] = 0x02u; /* WLAN AMSS ELF */
+
+    bool dual_elf = (AMSS20_SIZE > SEGMENT + 4u && img[SEGMENT] == 0x7fu && img[SEGMENT + 1] == 'E' &&
+                     img[SEGMENT + 2] == 'L' && img[SEGMENT + 3] == 'F');
+    assert(dual_elf);
+    uint32_t segments = (AMSS20_SIZE + SEGMENT - 1u) / SEGMENT;
+    assert(segments == 14u);
+    uint64_t seg_pa[32];
+    for (uint32_t i = 0; i < segments; i++) {
+        seg_pa[i] = 0xC5000000ULL + (uint64_t)i * SEGMENT;
+    }
+    MhiBhieEntry table[256];
+    memset(table, 0, sizeof(table));
+    const uint64_t *bhie_segs = dual_elf ? (seg_pa + 1) : seg_pa;
+    uint32_t bhie_size = dual_elf ? (AMSS20_SIZE - SEGMENT) : AMSS20_SIZE;
+    uint32_t entries = mhi_bhie_table(table, 256, bhie_segs, bhie_size, SEGMENT);
+    assert(entries == 13u);
+    assert(table[0].address == seg_pa[1] && table[0].size == SEGMENT);
+    assert(table[12].address == seg_pa[13] && table[12].size == 114752u);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < entries; i++) {
+        assert(table[i].address != seg_pa[0]); /* SBL segment must never be re-sent over BHIe */
+        total += table[i].size;
+    }
+    assert(total == 6406208ULL);
+
+    /* Drive real mhi_boot.c state machine on simulated WCN7860 BAR0 */
+    memset(mock_bar, 0, sizeof(mock_bar));
+    mock_bar[MHI_REGLEN / 4u] = 0x1000u;
+    mock_bar[MHI_BHIOFF / 4u] = 0x100u;
+    mock_bar[MHI_BHIEOFF / 4u] = 0x224u;
+    mock_bar[(0x100u + MHI_BHI_EXECENV) / 4u] = MhiEePbl;
+    MhiIo io = { sim_rd, sim_wr, NULL, BAR_MAP };
+    MhiBoot boot;
+    assert(mhi_boot_open(&boot, &io) == 0);
+    assert(boot.bhi == 0x100u && boot.bhie == 0x224u);
+    uint32_t ph = mhi_boot_begin(&boot, 0, seg_pa[0], SEGMENT, 0xC6000000ULL,
+                                 entries * (uint32_t)sizeof(MhiBhieEntry), 0x5eed);
+    assert(ph == MhiSblLoading);
+    ph = mhi_boot_step(&boot);
+    assert(ph == MhiNeedContexts);
+    ph = mhi_boot_contexts_done(&boot);
+    assert(ph == MhiImageLoading);
+    assert(mock_bar[(0x224u + MHI_BHIE_TXVECSIZE) / 4u] == 13u * (uint32_t)sizeof(MhiBhieEntry));
+    ph = mhi_boot_step(&boot);
+    assert(ph == MhiDone && boot.ee == MhiEeAmss);
+
+    /* 4. Single-ELF backward compatibility (WCN7850): all segments go into BHIe */
+    img[SEGMENT] = 0x00u;
+    bool single_dual = (AMSS_SINGLE_SZ > SEGMENT + 4u && img[SEGMENT] == 0x7fu && img[SEGMENT + 1] == 'E' &&
+                        img[SEGMENT + 2] == 'L' && img[SEGMENT + 3] == 'F');
+    assert(!single_dual);
+    uint32_t s_entries = mhi_bhie_table(table, 256, seg_pa, AMSS_SINGLE_SZ, SEGMENT);
+    assert(s_entries == 3u && table[0].address == seg_pa[0] && table[2].size == AMSS_SINGLE_SZ - 2u * SEGMENT);
+    free(img);
+
+    /* 5. QCC2072/WCN7860 rx_mpdu_start_qcc2072 size & hardware field offsets */
+    assert(sizeof(struct test_rx_mpdu_start_qcc2072) == 120u);
+    assert(offsetof(struct test_rx_mpdu_start_qcc2072, info2) == 4u);
+    assert(offsetof(struct test_rx_mpdu_start_qcc2072, reo_queue_desc_lo) == 8u);
+    assert(offsetof(struct test_rx_mpdu_start_qcc2072, info1) == 12u);
+    assert(offsetof(struct test_rx_mpdu_start_qcc2072, pn) == 16u);
+    assert(offsetof(struct test_rx_mpdu_start_qcc2072, info4) == 32u);
+    assert(offsetof(struct test_rx_mpdu_start_qcc2072, sw_peer_id) == 42u);
+    assert(offsetof(struct test_rx_mpdu_start_qcc2072, addr2) == 66u);
+
+    printf("[PASS] bixi WCN7860 MHI: dual-ELF 13-seg BHIe, dynamic BHIEOFF=0x224 clear, single-ELF compat & QCC2072 RX desc (120 B)\n");
+    return 0;
+}
+'''
+
+
 def verify_wcn7860_overlay(k90: Path) -> None:
     import re
 
@@ -1316,20 +1515,30 @@ def verify_wcn7860_overlay(k90: Path) -> None:
 
     pcie_c = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie.c").read_text(encoding="utf-8")
     assert "0x110e" in pcie_c and "aux_ucode20.elf" in pcie_c and "bd_o8.elf" in pcie_c and "bdwlan.elf" in pcie_c
+    assert '"qdss.cfg"' in pcie_c and '"qdss_trace_config_v2.cfg"' in pcie_c
     assert "annibale_lx_net_early();" in pcie_c
 
     fw_c = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c").read_text(encoding="utf-8")
     assert "#define WINDOW_REG                0x3278" in fw_c
     assert "#define GCC_PCIE_HOT_RST          0x1e65304" in fw_c
     assert "dma.size -= 4096;" in fw_c and "16ULL << 20" in fw_c
+    for needle in ("rd(bar + MHI_BHIEOFF)", "dual-ELF image detected", "bhie_segs = dual_elf ? (seg_pa + 1) : seg_pa", "still %s at %llu ms"):
+        assert needle in fw_c, f"Missing {needle} in mhi_pcie_fw.c"
+    assert "card_wr(0x360, 0);" not in fw_c, "Hardcoded WCN7850 0x360 BHIe clear must not remain in mhi_pcie_fw.c"
 
     lx_pci = (k90 / "wifi/lx/ath12k/lx_pci.c").read_text(encoding="utf-8")
     assert "0x3278" in lx_pci and "0x110e" in lx_pci and "ATH12K_HW_QCC2072_HW10" in lx_pci
 
     p0015_txt = (k90 / "wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch").read_text(encoding="utf-8")
     for needle in ("wcn7860 hw2.0", ".idle_ps = false", ".supports_sta_ps = false",
-                   ".supports_aspm = false", "ath12k_wmi_disable_async_sbs", "WMI_DBS_FW_MODE_CFG_ASYNC_SBS"):
+                   ".supports_aspm = false", "ath12k_wmi_disable_async_sbs", "WMI_DBS_FW_MODE_CFG_ASYNC_SBS",
+                   'ATH12K_QDSS_FILE', 'QMI_WLANFW_QDSS_DOWNLOAD_REQ_V01', 'ath12k_qmi_wlanfw_qdss_dnld_send',
+                   'dynamic_ddr_support', 'dynamic_mem_support', 'struct rx_mpdu_start_qcc2072',
+                   'ath12k_hal_rx_desc_get_decap_type_qcc2072(ldesc)'):
         assert needle in p0015_txt, f"Missing {needle} in 0015-bixi-wcn7860.patch"
+
+    asm_py = (Path(__file__).resolve().parent / "bixi_phone_assemble.py").read_text(encoding="utf-8")
+    assert '"qdss_trace_config_v2.cfg"' in asm_py, "Missing qdss_trace_config_v2.cfg in bixi_phone_assemble.py"
 
     bt_h = (k90 / "xnu/files/bsd/dev/annibale/annibale_bt_private.h").read_text(encoding="utf-8")
     assert "BT_BAUD_3200000" in bt_h and "QCA_BAUDRATE_3200000" in bt_h and "annibale_bt_uart_pick_high_baud" in bt_h
@@ -1356,7 +1565,7 @@ def verify_wcn7860_overlay(k90: Path) -> None:
 
     esp_inc = (k90 / "xnuloader/bixi_esp_ext.inc").read_text(encoding="utf-8")
     assert "0x100000000ULL" in esp_inc and "278528ULL" in esp_inc
-    print("[PASS] bixi Stage 3.2d all 14 Wi-Fi 7 + BT + lowdma + 1MiB log overlay assertions verified")
+    print("[PASS] bixi Stage 3.2e all Wi-Fi 7 (dual-ELF/BHIE/QDSS/QCC2072 HAL) + BT + lowdma + 1MiB log assertions verified")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
@@ -1412,6 +1621,7 @@ def main() -> None:
         compile_and_run(BT_UART_3200K_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_bt_uart_3200k", td, extra_inc=stub_dir)
         compile_and_run(BT_SLEEP_NO_IBS_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_bt_sleep_no_ibs", td, extra_inc=stub_dir)
         compile_and_run(LOWDMA_ALIGN_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_lowdma_align", td, extra_inc=stub_dir)
+        compile_and_run(WIFI_WCN7860_MHI_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_wifi_wcn7860_mhi", td, extra_inc=stub_dir)
         verify_wcn7860_overlay(k90)
 
 

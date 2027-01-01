@@ -50,6 +50,7 @@ BIXI_WIFI_REQUIRED_FW = (
     "amss20.bin",
     "aux_ucode20.elf",
     "phy_ucode20.elf",
+    "qdss_trace_config_v2.cfg",
     "regdb.bin",
     "bdwlan.elf",
 )
@@ -58,7 +59,7 @@ BIXI_AMSS20_EXPECTED_SIZE = 6930496
 # Local WCN7860 Bluetooth firmware files on bixi (/vendor/bt_firmware/image/)
 BIXI_BT_REQUIRED_FW = ("gngbtfw20.mbn", "gngbtnv20.bin")
 
-# Hardware-verified Stage 3.2d SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
+# Hardware-verified Stage 3.2e SpringBoard baseline for Xiaomi MIX Flip 2 (bixi):
 #   - Core 7 + 7 cores (Core 0 stays with UEFI loader for live blackbox & block fallback)
 #   - Native UFS 4.0 (ufs_native=1) + CPUCP SCMI cpufreq=1 (unlocks TSENS & 1100 MHz Adreno 830)
 #   - Adreno 830 hardware Metal (adreno8=23, adreno8_return=0, gpu_log=0, metal=1, apple3=1)
