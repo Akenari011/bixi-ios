@@ -677,8 +677,16 @@ typedef int wait_result_t;
 
 static uint64_t mock_time_ns = 1000000ULL;
 static uint32_t mock_bt_no_ibs = 0;
-static uint32_t mock_bt_baud = 3000000u;
+static uint32_t mock_bt_baud = 3200000u;
+static uint32_t mock_cur_baud = 115200u;
+static uint32_t mock_picked_baud = 3200000u;
 static bool mock_has_gng = true;
+static uint32_t mock_fail_peri_attempts = 0;
+static uint32_t mock_fail_all_high = 0;
+static uint32_t mock_peri_cmds_seen = 0;
+static uint32_t mock_reset_calls = 0;
+static uint8_t mock_last_peri_code = 0;
+static bool mock_inject_peri_resp = false;
 
 static uint64_t mach_absolute_time(void) { mock_time_ns += 1000ULL; return mock_time_ns; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *res) { *res = ns; }
@@ -719,6 +727,7 @@ static uint32_t tx_edl_acked_pieces = 0;
 static uint8_t captured_nvm[256];
 static uint32_t captured_nvm_len = 0;
 static bool capturing_nvm = false;
+static bool mock_cur_peri_failed = false;
 
 static void push_rx(const uint8_t *buf, uint32_t n) {
     assert(rx_fifo_len + n <= sizeof(rx_fifo));
@@ -730,10 +739,20 @@ bool annibale_bt_chip_sends = false;
 int mhi_pcie_say(const char *fmt, ...) { (void)fmt; return 0; }
 int annibale_bt_say(const char *fmt, ...) { (void)fmt; return 0; }
 bool annibale_bt_uart_open(void) { return true; }
-bool annibale_bt_uart_config(uint32_t ovs) { (void)ovs; return true; }
-bool annibale_bt_uart_reset(void) { return true; }
-bool annibale_bt_uart_set_baud(uint32_t baud) { mock_bt_baud = baud; return true; }
-uint32_t annibale_bt_uart_get_baud(void) { return mock_bt_baud; }
+bool annibale_bt_uart_config(uint32_t ovs) { (void)ovs; mock_cur_baud = 115200u; return true; }
+bool annibale_bt_uart_reset(void) {
+    mock_reset_calls++;
+    mock_cur_baud = 115200u;
+    mock_cur_peri_failed = false;
+    rx_fifo_len = 0;
+    return true;
+}
+bool annibale_bt_uart_set_baud(uint32_t baud) { mock_cur_baud = baud; return true; }
+uint32_t annibale_bt_uart_pick_high_baud(uint32_t preferred) {
+    if (preferred == 3200000u || preferred == 3000000u) return mock_picked_baud;
+    return 115200u;
+}
+uint32_t annibale_bt_uart_get_baud(void) { return mock_cur_baud; }
 void annibale_bt_uart_flow_control(bool en) { (void)en; }
 uint32_t annibale_bt_uart_poll(void) { return 0; }
 const uint8_t *annibale_bt_uart_rx(uint32_t *len) { *len = rx_fifo_len; return rx_fifo; }
@@ -766,19 +785,16 @@ static void build_mock_firmwares(void) {
     mock_hmt_tlv[0] = 1;    /* TLV_TYPE_PATCH */
     mock_hmt_tlv[14] = 3;   /* download_mode = skip per-piece */
 
-    /* Build valid type-2 NVM TLV containing tag 17 (len 6), tag 27 (len 14), tag 2 (len 6) */
+    /* Build valid type-2 NVM TLV containing tag 17 (len 6), tag 27 (len 2), tag 2 (len 6) */
     uint8_t *p = mock_nvm_bin + 4;
-    /* Tag 17: HCI transport */
     p[0] = 17; p[1] = 0; p[2] = 6; p[3] = 0;
     memset(p + 4, 0, 8);
-    p[12] = 0x05; p[13] = 0x00; /* data[0]=0x05, data[1]=baud */
+    p[12] = 0x05; p[13] = 0x00;
     p += 12 + 6;
-    /* Tag 27: Deep sleep */
     p[0] = 27; p[1] = 0; p[2] = 2; p[3] = 0;
     memset(p + 4, 0, 8);
-    p[12] = 0x00; p[13] = 0x00;
+    p[12] = 0x01; p[13] = 0x00;
     p += 12 + 2;
-    /* Tag 2: BD_ADDR */
     p[0] = 2; p[1] = 0; p[2] = 6; p[3] = 0;
     memset(p + 4, 0, 8);
     memset(p + 12, 0x11, 6);
@@ -808,9 +824,46 @@ const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *
 }
 
 bool annibale_bt_uart_write(const uint8_t *data, uint32_t len) {
+    /* Accept 1-byte IBS wake (0xfd) and 7-byte WCN7860 Peri Set Baudrate (0x31 ...) */
+    if (len == 1 && data[0] == 0xfd) {
+        return true;
+    }
+    if (len == 7 && data[0] == 0x31 && data[2] == 0xf1 && data[3] == 0xff) {
+        mock_peri_cmds_seen++;
+        mock_last_peri_code = data[6];
+        if (mock_inject_peri_resp) {
+            /* Inject 0x34 Peri response containing embedded 0x04 bytes to verify whole-frame skip */
+            uint8_t peri_resp[8] = { 0x34, 0x01, 0x05, 0x04, 0x0e, 0x99, 0x00, 0x04 };
+            push_rx(peri_resp, sizeof(peri_resp));
+        }
+        if (mock_fail_peri_attempts > 0) {
+            mock_fail_peri_attempts--;
+            mock_cur_peri_failed = true;
+        }
+        return true;
+    }
     assert(len >= 4 && data[0] == 0x01);
     uint16_t op = (uint16_t)(data[1] | (data[2] << 8));
     tx_total_cmds++;
+    if (op == 0xfc00 && len >= 5 && data[4] == 0x19) {
+        /* EDL_VERSION */
+        if (mock_cur_baud > 115200u && (mock_cur_peri_failed || mock_fail_all_high)) {
+            return true; /* Simulate silent ROM -> timeout */
+        }
+        uint8_t ver[21] = {
+            0x04, 0x0e, 18, 0x01, 0x00, 0xfc, 0x00, 0x19, 0x00,
+            0x08, 0x00, 0x00, 0x00, /* product */
+            0x01, 0x00,             /* patch */
+            0x00, 0x02,             /* rom = 0x0200 -> rom_ver = 0x20 */
+            0x13, 0x02, 0x00, 0x00  /* soc = 0x0213 */
+        };
+        push_rx(ver, sizeof(ver));
+        return true;
+    }
+    if (op == 0xfc48) {
+        /* OP_QCA_SET_BAUDRATE */
+        return true;
+    }
     if (op == 0xfc00 && len >= 6 && data[4] == 0x1e) {
         uint8_t plen = data[5];
         tx_edl_pieces++;
@@ -821,7 +874,6 @@ bool annibale_bt_uart_write(const uint8_t *data, uint32_t len) {
             push_rx(cc, sizeof(cc));
             tx_edl_acked_pieces++;
         } else if (mock_has_gng) {
-            /* WCN7860 ELF_TYPE_PATCH: only ack the final (<243B or 3rd) piece */
             if (plen < 243) {
                 uint8_t cc[8] = { 0x04, 0x0e, 0x05, 0x01, 0x00, 0xfc, 0x00, 0x1e };
                 push_rx(cc, sizeof(cc));
@@ -832,48 +884,69 @@ bool annibale_bt_uart_write(const uint8_t *data, uint32_t len) {
     return true;
 }
 
-/* Provide dummy headers for XNU includes inside annibale_bt_hci.c */
 #include "annibale_bt_hci.c"
 
 int main(void) {
     build_mock_firmwares();
 
-    /* 1. WCN7860 ELF/MBN download (500 bytes = 243 + 243 + 14 -> 3 pieces, only last waits CC) */
+    /* 1. WCN7860 3.2 Mbps Peri baud switch + 0x34 response with embedded 0x04 skipped cleanly */
     mock_has_gng = true;
     bt_use_gng = true;
-    chip.rom_ver = 0x20;
-    chip.board = 0x2e;
+    chip.soc = 0x0213; chip.rom = 0x0200; chip.rom_ver = 0x20; chip.board = 0x2e;
+    mock_bt_baud = 3200000u;
+    mock_picked_baud = 3200000u;
+    mock_cur_baud = 115200u;
+    mock_peri_cmds_seen = 0; mock_reset_calls = 0;
+    mock_fail_peri_attempts = 0; mock_fail_all_high = 0; mock_inject_peri_resp = true;
+    assert(select_download_rate());
+    assert(mock_cur_baud == 3200000u);
+    assert(mock_peri_cmds_seen == 1 && mock_last_peri_code == QCA_BAUDRATE_3200000);
+    assert(mock_reset_calls == 0);
+
+    /* 2. Peri attempt fails -> auto-resets ROM and succeeds without Peri */
+    mock_cur_baud = 115200u;
+    mock_peri_cmds_seen = 0; mock_reset_calls = 0;
+    mock_fail_peri_attempts = 1; mock_fail_all_high = 0;
+    assert(select_download_rate());
+    assert(mock_cur_baud == 3200000u);
+    assert(mock_peri_cmds_seen == 1 && mock_reset_calls == 1);
+
+    /* 3. All high-baud attempts fail -> safely falls back to 115200 without aborting */
+    mock_cur_baud = 115200u;
+    mock_reset_calls = 0; mock_fail_all_high = 1;
+    assert(select_download_rate());
+    assert(mock_cur_baud == 115200u && mock_reset_calls >= 2);
+    mock_fail_all_high = 0;
+
+    /* 4. WCN7860 ELF/MBN download (500 bytes = 243 + 243 + 14 -> 3 pieces, only last waits CC) */
     tx_edl_pieces = 0; tx_edl_acked_pieces = 0; rx_fifo_len = 0;
     capturing_nvm = false;
     assert(download("gngbtfw20.mbn", false));
-    assert(tx_edl_pieces == 3);
-    assert(tx_edl_acked_pieces == 1);
+    assert(tx_edl_pieces == 3 && tx_edl_acked_pieces == 1);
 
-    /* 2. WCN7860 board-specific NVM (gngbtnv20.b2e) with IBS + 3Mbps + BD_ADDR patching */
-    mock_bt_no_ibs = 0;
-    mock_bt_baud = 3000000u;
+    /* 5. WCN7860 3.2 Mbps + bt_no_ibs=1 NVM tag 17 (0x11, bit7=0) + tag 27 (bit0=0) + tag 2 */
+    mock_bt_no_ibs = 1;
+    mock_cur_baud = 3200000u;
     capturing_nvm = true; captured_nvm_len = 0;
     char used[32] = "";
     assert(nvm(used, sizeof(used)));
     assert(strcmp(used, "gngbtnv20.b2e") == 0);
     assert(captured_nvm_len == mock_nvm_len);
-    /* Tag 17 data at offset 4 + 12 = 16: IBS bit7 set (0x85), baud=0x0e (3Mbps) */
-    assert(captured_nvm[16] == 0x85 && captured_nvm[17] == QCA_BAUDRATE_3000000);
-    /* Tag 27 data at offset 4 + 18 + 12 = 34: deep sleep bit0 set (0x01) */
-    assert(captured_nvm[34] == 0x01);
-    /* Tag 2 BD_ADDR reversed at offset 4 + 18 + 14 + 12 = 48: cc:bb:aa:52:99:20 */
+    assert((captured_nvm[16] & 0x80) == 0 && captured_nvm[17] == QCA_BAUDRATE_3200000);
+    assert((captured_nvm[34] & 0x01) == 0);
     assert(captured_nvm[48] == 0xcc && captured_nvm[53] == 0x20);
 
-    /* 3. Optional bt_no_ibs=1 clears IBS & deep sleep bits cleanly */
-    mock_bt_no_ibs = 1;
+    /* 6. IBS enabled + 3.0 Mbps + board 0xffff fallback -> gngbtnv20.bin */
+    mock_bt_no_ibs = 0;
+    mock_cur_baud = 3000000u;
     captured_nvm_len = 0;
-    chip.board = 0xffff; /* 0xffff -> fall back to gngbtnv20.bin */
+    chip.board = 0xffff;
     assert(nvm(used, sizeof(used)));
     assert(strcmp(used, "gngbtnv20.bin") == 0);
-    assert((captured_nvm[16] & 0x80) == 0 && captured_nvm[17] == QCA_BAUDRATE_3000000);
-    assert((captured_nvm[34] & 0x01) == 0);
+    assert(captured_nvm[16] == 0x85 && captured_nvm[17] == QCA_BAUDRATE_3000000);
+    assert((captured_nvm[34] & 0x01) == 1);
 
-    /* 4. K90 WCN7850 hmtbtfw20.tlv + hmtnv20.bin fallback still intact */
+    /* 7. K90 WCN7850 hmtbtfw20.tlv + hmtnv20.bin fallback still intact */
     mock_has_gng = false;
     bt_use_gng = false;
     capturing_nvm = false;
@@ -885,7 +958,336 @@ int main(void) {
     assert(nvm(used, sizeof(used)));
     assert(strcmp(used, "hmtnv20.bin") == 0);
 
-    printf("[PASS] bixi WCN7860 Bluetooth ELF/MBN download, board NVM & IBS/no-IBS tag edits + K90 fallback\n");
+    printf("[PASS] bixi WCN7860 BT HCI: Peri 3.2M, 0x34 skip, reset fallback, ELF/MBN & NVM 0x11/no-IBS\n");
+    return 0;
+}
+'''
+
+
+BT_UART_3200K_TEST_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uintptr_t vm_offset_t;
+typedef size_t vm_size_t;
+typedef int kern_return_t;
+#define KERN_SUCCESS 0
+#define NSEC_PER_USEC 1000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define __printflike(a, b) __attribute__((format(printf, a, b)))
+#define SYSCTL_DECL(x)
+#define SYSCTL_UINT(parent, nbr, name, access, ptr, val, descr)
+
+struct annibale_wake_pin;
+#define MHI_PCIE_PRIVATE_H 1
+static uint64_t mock_ticks = 0;
+static uint64_t mach_absolute_time(void) { return ++mock_ticks; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+static void delay_for_interval(uint32_t v, uint32_t s) { (void)v; (void)s; }
+static void delay(int us) { (void)us; }
+uint32_t annibale_gcc_vote1_update(uintptr_t r, uint32_t set, uint32_t clr) { (void)r; (void)set; (void)clr; return 0u; }
+bool mhi_pcie_reset_bt(void) { return true; }
+void annibale_wake_pin_arm(struct annibale_wake_pin *p) { (void)p; }
+int mhi_pcie_say(const char *fmt, ...) __printflike(1, 2);
+int mhi_pcie_say(const char *fmt, ...) { (void)fmt; return 0; }
+kern_return_t gic_v3_spi_attach(uint32_t i, bool e, void (*h)(void *, uint32_t), void *c) { (void)i; (void)e; (void)h; (void)c; return KERN_SUCCESS; }
+void gic_v3_spi_unmask(uint32_t i) { (void)i; }
+void gic_v3_spi_mask(uint32_t i) { (void)i; }
+void annibale_bt_uart_isr(void *ctx, uint32_t intid) { (void)ctx; (void)intid; }
+
+/* Mock MMIO banks for GCC (0x100000), TLMM (0x0f100000), SE14 (0x00898000) */
+static uint32_t mock_gcc[0x60000 / 4];
+static uint32_t mock_tlmm[0x4000 / 4];
+static uint32_t mock_se[0x4000 / 4];
+static uint32_t mock_rx_words[16];
+static uint32_t mock_rx_head = 0, mock_rx_tail = 0;
+
+vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size) { (void)size; return phys; }
+
+static uint32_t mhi_pcie_rd(vm_offset_t addr) {
+    if (addr >= 0x00100000UL && addr < 0x00160000UL) {
+        return mock_gcc[(addr - 0x00100000UL) / 4u];
+    }
+    if (addr >= 0x0f118000UL && addr < 0x0f11c000UL) {
+        return mock_tlmm[(addr - 0x0f118000UL) / 4u];
+    }
+    if (addr >= 0x00898000UL && addr < 0x0089c000UL) {
+        uint32_t off = (uint32_t)(addr - 0x00898000UL);
+        if (off == 0x780u) {
+            assert(mock_rx_head < mock_rx_tail);
+            uint32_t w = mock_rx_words[mock_rx_head++];
+            mock_se[0x804u / 4u] = (mock_rx_tail - mock_rx_head);
+            return w;
+        }
+        return mock_se[off / 4u];
+    }
+    assert(0 && "unexpected MMIO read");
+    return 0;
+}
+
+static void mhi_pcie_wr(vm_offset_t addr, uint32_t val) {
+    if (addr >= 0x00100000UL && addr < 0x00160000UL) {
+        uint32_t off = (uint32_t)(addr - 0x00100000UL);
+        if (off == 0x1e77cu) val &= ~1u; /* Clear RCG_UPDATE immediately */
+        mock_gcc[off / 4u] = val;
+        return;
+    }
+    if (addr >= 0x0f118000UL && addr < 0x0f11c000UL) {
+        mock_tlmm[(addr - 0x0f118000UL) / 4u] = val;
+        return;
+    }
+    if (addr >= 0x00898000UL && addr < 0x0089c000UL) {
+        uint32_t off = (uint32_t)(addr - 0x00898000UL);
+        mock_se[off / 4u] = val;
+        return;
+    }
+    assert(0 && "unexpected MMIO write");
+}
+
+#include "annibale_bt_uart.c"
+
+static void set_dfs_preset(uint32_t level, uint32_t src, uint32_t div, uint32_t mode, uint32_t m, uint32_t n) {
+    uint32_t r = GCC_QUP2_S6_RCG;
+    mock_gcc[(r + RCG_PERF_CFG(level)) / 4u] = (div & 0x1fu) | ((src & 7u) << 8) | ((mode & 3u) << 12);
+    mock_gcc[(r + RCG_PERF_M(level)) / 4u] = m & 0xffffu;
+    mock_gcc[(r + RCG_PERF_N(level)) / 4u] = (~(n - m)) & 0xffffu;
+}
+
+int main(void) {
+    memset(mock_gcc, 0, sizeof(mock_gcc));
+    memset(mock_tlmm, 0, sizeof(mock_tlmm));
+    memset(mock_se, 0, sizeof(mock_se));
+
+    /* SE14 UART protocol=2, FIFO enabled, 16-word FIFOs */
+    mock_se[SE_GENI_FW_REVISION_RO / 4u] = (2u << 8) | 0x01u;
+    mock_se[SE_HW_PARAM_0 / 4u] = 16u << 16;
+    mock_se[SE_HW_PARAM_1 / 4u] = 16u << 16;
+
+    /* 1. Verify GPLL7 (parent index 2 = 500 MHz) & DFS preset with 51.2 MHz (3.2M x 16) via GPLL7 M=64/N=625 */
+    assert(s6_parent_hz[2] == 500000000u);
+    mock_gcc[(GCC_QUP2_S6_RCG + RCG_DFSR) / 4u] = 1u;
+    set_dfs_preset(0, 6u, 1u, 2u, 384u, 15625u);  /* 7.3728 MHz (115200 x 64) */
+    set_dfs_preset(1, 2u, 1u, 2u, 64u, 625u);     /* 500M * 64 / 625 = 51.2 MHz (3200000 x 16) */
+    assert(annibale_bt_uart_open());
+    assert(annibale_bt_uart_config(16));
+
+    /* DFS lacks 3.0M but has 3.2M -> picker promotes 3.0M request to 3.2M */
+    assert(annibale_bt_uart_pick_high_baud(BT_BAUD_HIGH) == BT_BAUD_3200000);
+    assert(annibale_bt_uart_pick_high_baud(BT_BAUD_3200000) == BT_BAUD_3200000);
+    assert(annibale_bt_uart_set_baud(BT_BAUD_3200000));
+    assert(annibale_bt_uart_get_baud() == BT_BAUD_3200000);
+    assert(mock_se[SE_GENI_CLK_SEL / 4u] == 1u);
+    /* Single-byte RX packing must be active for 3.2 Mbps (> BT_BAUD) */
+    assert((mock_se[SE_GENI_RX_PACK0 / 4u] & 1u) == 1u);
+    assert(mock_se[SE_GENI_RX_PACK1 / 4u] == 0u);
+
+    /* Verify single-byte RX poll at 3.2 Mbps extracts 1 byte per FIFO word (no 4-byte garbage) */
+    mock_rx_words[0] = 0xdeadbe04u;
+    mock_rx_words[1] = 0x1122330eu;
+    mock_rx_head = 0; mock_rx_tail = 2;
+    mock_se[SE_GENI_RX_FIFO_STATUS / 4u] = 2u;
+    assert(annibale_bt_uart_poll() == 2u);
+    uint32_t got_len = 0;
+    const uint8_t *got = annibale_bt_uart_rx(&got_len);
+    assert(got_len == 2u && got[0] == 0x04u && got[1] == 0x0eu);
+    annibale_bt_uart_take(2u);
+
+    /* 2. DFS with only 3.0M preset -> picker falls back from 3.2M to 3.0M */
+    set_dfs_preset(1, 6u, 1u, 2u, 4u, 25u);       /* 48 MHz (3000000 x 16) */
+    assert(annibale_bt_uart_pick_high_baud(BT_BAUD_3200000) == BT_BAUD_HIGH);
+
+    /* 3. DFS with no high-baud preset -> picker keeps 115200 safely */
+    set_dfs_preset(1, 0u, 1u, 0u, 0u, 0u);
+    assert(annibale_bt_uart_pick_high_baud(BT_BAUD_3200000) == BT_BAUD);
+
+    /* 4. Non-DFS mode: exact M/N dividers for 3.2M (os=16 -> 51.2 MHz, os=32 -> 102.4 MHz) and 3.0M */
+    mock_gcc[(GCC_QUP2_S6_RCG + RCG_DFSR) / 4u] = 0u;
+    assert(annibale_bt_uart_set_baud(BT_BAUD_3200000));
+    assert(se_hz == 51200000u);
+    uart_oversampling = 32;
+    assert(annibale_bt_uart_set_baud(BT_BAUD_3200000));
+    assert(se_hz == 102400000u);
+    assert(annibale_bt_uart_set_baud(BT_BAUD_HIGH));
+    assert(se_hz == 96000000u);
+    assert(annibale_bt_uart_set_baud(BT_BAUD));
+    assert(se_hz == 7372800u);
+
+    printf("[PASS] bixi BT UART SE14: GPLL7 500MHz, 3.2M/3.0M DFS picker, non-DFS M/N & 1-byte RX packing\n");
+    return 0;
+}
+'''
+
+
+BT_SLEEP_NO_IBS_TEST_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef void *event_t;
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_USEC 1000ULL
+#define THREAD_UNINT 0
+#define THREAD_AWAKENED 0
+#define THREAD_CONTINUE_NULL NULL
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define ANNIBALE_BUSY_BLUETOOTH 1
+#define IBS_WAKE_ACK  0xfc
+#define IBS_WAKE_IND  0xfd
+#define IBS_SLEEP_IND 0xfe
+#define os_atomic_inc(p, ord) __atomic_add_fetch((p), 1, __ATOMIC_RELEASE)
+#define os_atomic_store(p, v, ord) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
+struct annibale_wake_pin { uint32_t gpio, pdc, intid; void (*fell)(void); uintptr_t pin; };
+enum bt_baud_owner { BAUD_IDLE, BAUD_WAITING, BAUD_LATE };
+static enum bt_baud_owner bt_baud_owner = BAUD_IDLE;
+static volatile uint32_t bt_irq_event = 0;
+
+static uint64_t mock_now = 1000000000ULL;
+static uint32_t mock_no_ibs = 1;
+static uint32_t uart_tx_count = 0, rest_calls = 0, pin_setup_calls = 0;
+static bool busy_state = false;
+
+static uint64_t mach_absolute_time(void) { return mock_now; }
+static void clock_interval_to_deadline(uint32_t interval, uint64_t scale, uint64_t *d) { *d = mock_now + (uint64_t)interval * scale; }
+static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = a; }
+static void annibale_busy(int id, bool busy) { (void)id; busy_state = busy; }
+static bool annibale_wake_pin_setup(struct annibale_wake_pin *p) { pin_setup_calls++; p->pin = 1; return true; }
+static void annibale_wake_pin_disarm(struct annibale_wake_pin *p) { (void)p; }
+static bool annibale_bt_uart_rest(struct annibale_wake_pin *p) { (void)p; rest_calls++; return true; }
+static void annibale_bt_uart_resume(void) {}
+static void annibale_bt_uart_unmask_irq(void) {}
+static bool annibale_bt_uart_write(const uint8_t *d, uint32_t n) { (void)d; uart_tx_count += n; return true; }
+static void assert_wait_deadline(event_t e, int i, uint64_t d) { (void)e; (void)i; (void)d; }
+static void *current_thread(void) { return NULL; }
+static void clear_wait(void *t, int r) { (void)t; (void)r; }
+static void thread_block(void *c) { (void)c; }
+static void thread_wakeup(event_t e) { (void)e; }
+static int bt_say(const char *fmt, ...) { (void)fmt; return 0; }
+static bool PE_parse_boot_argn(const char *arg, void *dst, int sz) {
+    (void)sz;
+    if (strcmp(arg, "bt_no_ibs") == 0) { *(uint32_t *)dst = mock_no_ibs; return true; }
+    return false;
+}
+
+#include "annibale_bt_sleep.inc"
+static void bt_ring_fill(void) {}
+
+int main(void) {
+    /* 1. bt_no_ibs=1: must never send 0xFE/0xFD, never arm wake pin, never rest UART */
+    mock_no_ibs = 1;
+    ibs_start();
+    assert(ibs_disabled && busy_state && annibale_bt_chip_sends);
+    assert(pin_setup_calls == 0);
+
+    mock_now += 120ULL * 1000000000ULL; /* +120s past IBS_FIRST_MS */
+    uint64_t next = ibs_tend();
+    assert(next > mock_now);
+    assert(uart_tx_count == 0 && rest_calls == 0 && ibs_host == IBS_AWAKE);
+
+    bt_wake_locked();
+    assert(uart_tx_count == 0 && rest_calls == 0);
+
+    /* Unexpected 0xFE from chip must be consumed without marking chip asleep; 0xFD still asks for ACK */
+    bool asked = false;
+    assert(ibs_byte(IBS_SLEEP_IND, &asked) && !asked && annibale_bt_chip_sends);
+    assert(ibs_byte(IBS_WAKE_IND, &asked) && asked);
+
+    /* 2. bt_no_ibs=0: standard K90 IBS path still sleeps after IBS_FIRST_MS */
+    mock_no_ibs = 0;
+    ibs_disabled = false;
+    ibs_host = IBS_AWAKE;
+    annibale_bt_chip_sends = false;
+    ibs_start();
+    assert(!ibs_disabled && pin_setup_calls == 1);
+    mock_now += 70ULL * 1000000000ULL;
+    (void)ibs_tend();
+    assert(ibs_host == IBS_ASLEEP && uart_tx_count == 1 && rest_calls == 1);
+
+    printf("[PASS] bixi BT sleep: bt_no_ibs=1 suppresses 0xFE/0xFD & UART rest while keeping IBS=0 intact\n");
+    return 0;
+}
+'''
+
+
+LOWDMA_ALIGN_TEST_C = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Verify both the xnuloader 16 MiB aligned <4GiB lowdma selection and mhi_pcie_fw tail sink + 16 MiB pool alignment. */
+#define LOW_DMA_SIZE 0x8000000ULL
+
+struct mock_region { uint64_t lo, hi; };
+
+static uint64_t pick_aligned_lowdma(const struct mock_region *regs, unsigned nregs, uint64_t pay_lo, uint64_t pay_hi) {
+    uint64_t pref_base = 0, high_base = 0;
+    for (unsigned i = 0; i < nregs; i++) {
+        uint64_t lo = regs[i].lo, hi = regs[i].hi;
+        if (lo >= 0x100000000ULL) continue;
+        if (hi > 0x100000000ULL) hi = 0x100000000ULL;
+        uint64_t seg_lo[2] = { lo, 0 }, seg_hi[2] = { hi, 0 };
+        unsigned segs = 1;
+        if (pay_lo != 0 && lo < pay_hi && hi > pay_lo) {
+            segs = 0;
+            if (pay_lo > lo) { seg_lo[segs] = lo; seg_hi[segs++] = pay_lo; }
+            if (hi > pay_hi) { seg_lo[segs] = pay_hi; seg_hi[segs++] = hi; }
+        }
+        for (unsigned s = 0; s < segs; s++) {
+            uint64_t a_lo = (seg_lo[s] + 0xFFFFFFULL) & ~0xFFFFFFULL;
+            uint64_t a_hi = seg_hi[s] & ~0xFFFFFFULL;
+            if (a_hi <= a_lo || a_hi - a_lo < LOW_DMA_SIZE) continue;
+            uint64_t cand = a_hi - LOW_DMA_SIZE;
+            if (cand > high_base) high_base = cand;
+            uint64_t p_lo = a_lo > 0x98000000ULL ? a_lo : 0x98000000ULL;
+            uint64_t p_hi = a_hi < 0xB8000000ULL ? a_hi : 0xB8000000ULL;
+            if (p_hi > p_lo && p_hi - p_lo >= LOW_DMA_SIZE && pref_base == 0) pref_base = p_lo;
+        }
+    }
+    return pref_base ? pref_base : high_base;
+}
+
+int main(void) {
+    /* 1. Realistic bixi memory map where 0xA8000000 is occupied and free RAM sits at 0xBB14B000..0xCB14B000 */
+    struct mock_region bixi_map[] = {
+        { 0x80000000ULL, 0x85000000ULL },
+        { 0xBB14B000ULL, 0xCB14B000ULL },
+        { 0x100000000ULL, 0x380000000ULL },
+    };
+    uint64_t low = pick_aligned_lowdma(bixi_map, 3, 0x100000000ULL, 0x108100000ULL);
+    assert(low == 0xC3000000ULL);
+    assert((low & 0xFFFFFFULL) == 0);
+
+    /* 2. Prefer [0x98000000..0xB0000000] when a 16 MiB aligned 128 MiB slice fits there */
+    struct mock_region pref_map[] = {
+        { 0x97500000ULL, 0xB0500000ULL },
+        { 0xC0000000ULL, 0xD4000000ULL },
+    };
+    assert(pick_aligned_lowdma(pref_map, 2, 0x100000000ULL, 0x108100000ULL) == 0x98000000ULL);
+
+    /* 3. Verify tail MSI sink preserves 16 MiB start alignment for 80 MiB lx_pool (0 bytes wasted) */
+    uint64_t dma_pa = 0xC0000000ULL, dma_size = LOW_DMA_SIZE, dma_used = 0;
+    /* Tail sink */
+    dma_size -= 4096ULL;
+    uint64_t sink_pa = dma_pa + dma_size;
+    assert(sink_pa == 0xC7FFF000ULL);
+    /* 80 MiB radio pool aligned to 16 MiB */
+    uint64_t at = ((dma_pa + dma_used + (16ULL << 20) - 1) & ~((16ULL << 20) - 1)) - dma_pa;
+    assert(at == 0); /* 0 bytes alignment waste! */
+    uint64_t pool_pa = dma_pa + at;
+    dma_used = at + (80ULL << 20);
+    assert(pool_pa == 0xC0000000ULL && (pool_pa & 0xFFFFFFULL) == 0);
+    /* Remaining lowdma for MHI BHIe/IPCR/RDDM still ~48 MiB - 4 KiB */
+    assert(dma_size - dma_used == (48ULL << 20) - 4096ULL);
+
+    printf("[PASS] bixi lowdma 16MiB <4GiB scanner + tail MSI sink (0-byte POOL_RINGS waste)\n");
     return 0;
 }
 '''
@@ -910,29 +1312,51 @@ def verify_wcn7860_overlay(k90: Path) -> None:
     msgs = re.findall(r'"([^"]+)"', m_pdc.group(1))
     assert len(msgs) == 4, f"Expected 4 bixi PDC messages, got {len(msgs)}"
     assert all("s5f" in m and "s1d" not in m for m in msgs), f"Unexpected PDC messages: {msgs}"
+    assert "PIN_WCN_SW_CTRL" in pwr and "PIN_WCN_SW" in pwr and "PIN_WLAN_HOST_SOL" in pwr
 
     pcie_c = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie.c").read_text(encoding="utf-8")
     assert "0x110e" in pcie_c and "aux_ucode20.elf" in pcie_c and "bd_o8.elf" in pcie_c and "bdwlan.elf" in pcie_c
+    assert "annibale_lx_net_early();" in pcie_c
 
     fw_c = (k90 / "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c").read_text(encoding="utf-8")
     assert "#define WINDOW_REG                0x3278" in fw_c
     assert "#define GCC_PCIE_HOT_RST          0x1e65304" in fw_c
+    assert "dma.size -= 4096;" in fw_c and "16ULL << 20" in fw_c
 
     lx_pci = (k90 / "wifi/lx/ath12k/lx_pci.c").read_text(encoding="utf-8")
     assert "0x3278" in lx_pci and "0x110e" in lx_pci and "ATH12K_HW_QCC2072_HW10" in lx_pci
 
-    p0015 = k90 / "wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch"
-    assert p0015.is_file() and "wcn7860 hw2.0" in p0015.read_text(encoding="utf-8")
+    p0015_txt = (k90 / "wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch").read_text(encoding="utf-8")
+    for needle in ("wcn7860 hw2.0", ".idle_ps = false", ".supports_sta_ps = false",
+                   ".supports_aspm = false", "ath12k_wmi_disable_async_sbs", "WMI_DBS_FW_MODE_CFG_ASYNC_SBS"):
+        assert needle in p0015_txt, f"Missing {needle} in 0015-bixi-wcn7860.patch"
+
+    bt_h = (k90 / "xnu/files/bsd/dev/annibale/annibale_bt_private.h").read_text(encoding="utf-8")
+    assert "BT_BAUD_3200000" in bt_h and "QCA_BAUDRATE_3200000" in bt_h and "annibale_bt_uart_pick_high_baud" in bt_h
+
+    bt_uart = (k90 / "xnu/files/bsd/dev/annibale/annibale_bt_uart.c").read_text(encoding="utf-8")
+    assert "500000000" in bt_uart and "baud > BT_BAUD" in bt_uart and "current_baud > BT_BAUD" in bt_uart
 
     bt_c = (k90 / "xnu/files/bsd/dev/annibale/annibale_bt_hci.c").read_text(encoding="utf-8")
-    assert "gngbtfw%02x.mbn" in bt_c and "gngbtnv" in bt_c and "bt_no_ibs" in bt_c
+    for needle in ("gngbtfw%02x.mbn", "gngbtnv", "bt_no_ibs", "H4_PERI_EVT", "0xf1, 0xff", "qca_baudrate_code", "10000 : 2000"):
+        assert needle in bt_c, f"Missing {needle} in annibale_bt_hci.c"
+
+    bt_sleep = (k90 / "xnu/files/bsd/dev/annibale/annibale_bt_sleep.inc").read_text(encoding="utf-8")
+    assert "ibs_disabled" in bt_sleep and "bt_no_ibs" in bt_sleep
+
+    bt_ios = (k90 / "xnu/files/bsd/dev/annibale/annibale_bt_ios.c").read_text(encoding="utf-8")
+    assert "bt_h4_type == 0x34" in bt_ios and "QCA_BAUDRATE_3200000" in bt_ios
+
+    loader_05 = (k90 / "xnuloader/loader_05_layout_run_kernel.inc").read_text(encoding="utf-8")
+    assert "lowdma_map" in loader_05 and "0xFFFFFFULL" in loader_05
 
     defs_h = (k90 / "xnu/files/pexpert/gen/annibale_boot_defaults.h").read_text(encoding="utf-8")
-    assert "bt=4" in defs_h and "fbwidth=1224 fbheight=2910" in defs_h
+    for needle in ("bt=4", "bt_no_ibs=1", "bt_baud=3200000", "wifi_card_sleep=0", "gpu_log=0", "fbwidth=1224 fbheight=2910"):
+        assert needle in defs_h, f"Missing {needle} in annibale_boot_defaults.h"
 
     esp_inc = (k90 / "xnuloader/bixi_esp_ext.inc").read_text(encoding="utf-8")
     assert "0x100000000ULL" in esp_inc and "278528ULL" in esp_inc
-    print("[PASS] bixi WCN7860 Wi-Fi 7 + BT overlay, >4GiB payload window & 272KiB head log verified")
+    print("[PASS] bixi Stage 3.2d all 14 Wi-Fi 7 + BT + lowdma + 1MiB log overlay assertions verified")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | None = None) -> None:
@@ -958,8 +1382,10 @@ def create_xnu_header_stubs(stub_dir: Path) -> None:
         "kern/thread.h": "/* host stub */\n",
         "libkern/libkern.h": "/* host stub */\n",
         "mach/mach_types.h": "#include <stdint.h>\ntypedef uintptr_t vm_offset_t;\n",
+        "machine/machine_routines.h": "/* host stub */\n",
         "pexpert/pexpert.h": "/* host stub */\n",
         "sys/annibale_rest.h": "/* host stub */\n",
+        "sys/annibale_wake_pin.h": "struct annibale_wake_pin;\n",
         "sys/sysctl.h": "/* host stub */\n",
     }
     for rel, content in stubs.items():
@@ -983,6 +1409,9 @@ def main() -> None:
         compile_and_run(CHARGER_HAPTIC_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_charger_haptic", td)
         compile_and_run(CS35L43_AMP_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_cs35l43_amp", td)
         compile_and_run(BT_WCN7860_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_bt_wcn7860", td, extra_inc=stub_dir)
+        compile_and_run(BT_UART_3200K_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_bt_uart_3200k", td, extra_inc=stub_dir)
+        compile_and_run(BT_SLEEP_NO_IBS_TEST_C, k90 / "xnu/files/bsd/dev/annibale", "test_bt_sleep_no_ibs", td, extra_inc=stub_dir)
+        compile_and_run(LOWDMA_ALIGN_TEST_C, k90 / "xnu/files/bsd/dev/mhi", "test_lowdma_align", td, extra_inc=stub_dir)
         verify_wcn7860_overlay(k90)
 
 

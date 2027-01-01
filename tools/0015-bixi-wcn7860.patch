@@ -18,6 +18,15 @@
  		.single_pdev_only = true,
  		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850,
  		.internal_sleep_clock = true,
+@@ -707,7 +707,7 @@
+ 				   BIT(NL80211_IFTYPE_P2P_GO),
+ 		.supports_monitor = true,
+ 
+-		.idle_ps = true,
++		.idle_ps = false,
+ 		.download_calib = false,
+ 		.supports_suspend = true,
+ 		.tcl_ring_retry = false,
 @@ -721,8 +721,7 @@
  
  		.wmi_init = ath12k_wifi7_wmi_init_wcn7850,
@@ -28,6 +37,23 @@
  					   BIT(CNSS_AUX_UC_SUPPORT_V01),
  
  		.rfkill_pin = 0,
+@@ -736,14 +735,14 @@
+ 
+ 		.otp_board_id_register = 0,
+ 
+-		.supports_sta_ps = true,
++		.supports_sta_ps = false,
+ 
+ 		.acpi_guid = &wcn7850_uuid,
+ 		.supports_dynamic_smps_6ghz = false,
+ 
+ 		.iova_mask = 0,
+ 
+-		.supports_aspm = true,
++		.supports_aspm = false,
+ 
+ 		.ce_ie_addr = NULL,
+ 		.ce_remap = NULL,
 --- a/wifi7/dp_rx.c
 +++ b/wifi7/dp_rx.c
 @@ -2101,12 +2101,21 @@
@@ -105,3 +131,100 @@
  }
  
  void ath12k_wifi7_dp_rx_process_reo_status(struct ath12k_dp *dp)
+--- a/wmi.h
++++ b/wmi.h
+@@ -2660,6 +2660,15 @@
+ #define WMI_AVAIL_SERVICE_BITS_IN_SIZE32 32
+ #define WMI_SERVICE_BITS_IN_SIZE32 4
+ 
++struct ath12k_wmi_pdev_set_mac_config_cmd {
++	__le32 tlv_header;
++	__le32 pdev_id;
++	__le32 concurrent_scan_config_bits;
++	__le32 fw_mode_config_bits;
++} __packed;
++
++#define WMI_DBS_FW_MODE_CFG_ASYNC_SBS	BIT(26)
++
+ struct wmi_service_ready_ext_event {
+ 	__le32 default_conc_scan_config_bits;
+ 	__le32 default_fw_config_bits;
+@@ -5256,6 +5265,8 @@
+ 	struct ath12k_hw_mode_info hw_mode_info;
+ 
+ 	u8 dp_peer_meta_data_ver;
++	u32 default_conc_scan_config_bits;
++	u32 default_fw_config_bits;
+ };
+ 
+ struct wmi_pdev_set_bios_interface_cmd {
+@@ -6572,4 +6583,5 @@
+ 				       struct ath12k_reg_tpc_power_info *param);
+ int ath12k_wmi_send_mlo_link_set_active_cmd(struct ath12k_base *ab,
+ 					    struct wmi_mlo_link_set_active_arg *param);
++int ath12k_wmi_disable_async_sbs(struct ath12k_base *ab);
+ #endif
+--- a/wmi.c
++++ b/wmi.c
+@@ -4278,6 +4278,39 @@
+ 	return ret;
+ }
+ 
++int ath12k_wmi_disable_async_sbs(struct ath12k_base *ab)
++{
++	struct ath12k_wmi_base *wmi_ab = &ab->wmi_ab;
++	struct ath12k_wmi_pdev_set_mac_config_cmd *cmd;
++	u32 scan_config, fw_mode_config;
++	struct sk_buff *skb;
++	int ret;
++
++	scan_config = wmi_ab->default_conc_scan_config_bits;
++	fw_mode_config = wmi_ab->default_fw_config_bits &
++			 ~WMI_DBS_FW_MODE_CFG_ASYNC_SBS;
++
++	skb = ath12k_wmi_alloc_skb(wmi_ab, sizeof(*cmd));
++	if (!skb)
++		return -ENOMEM;
++
++	cmd = (struct ath12k_wmi_pdev_set_mac_config_cmd *)skb->data;
++	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_SET_MAC_CONFIG_CMD,
++						 sizeof(*cmd));
++	cmd->pdev_id = cpu_to_le32(WMI_PDEV_ID_SOC);
++	cmd->concurrent_scan_config_bits = cpu_to_le32(scan_config);
++	cmd->fw_mode_config_bits = cpu_to_le32(fw_mode_config);
++
++	ret = ath12k_wmi_cmd_send(&wmi_ab->wmi[0], skb,
++				  WMI_PDEV_SET_MAC_CONFIG_CMDID);
++	if (ret) {
++		ath12k_warn(ab, "failed to send WMI_PDEV_SET_MAC_CONFIG_CMDID: %d\n",
++			    ret);
++		dev_kfree_skb(skb);
++	}
++	return ret;
++}
++
+ int ath12k_wmi_cmd_init(struct ath12k_base *ab)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+@@ -4924,6 +4957,10 @@
+ 			ath12k_warn(ab, "unable to extract ext params\n");
+ 			return ret;
+ 		}
++		ab->wmi_ab.default_conc_scan_config_bits =
++			svc_rdy_ext->arg.default_conc_scan_config_bits;
++		ab->wmi_ab.default_fw_config_bits =
++			svc_rdy_ext->arg.default_fw_config_bits;
+ 		break;
+ 
+ 	case WMI_TAG_SOC_MAC_PHY_HW_MODE_CAPS:
+--- a/core.c
++++ b/core.c
+@@ -954,6 +954,8 @@
+ 			ath12k_err(ab, "failed to send dbs mode: %d\n", ret);
+ 			goto err_reo_cleanup;
+ 		}
++		if (ab->hw_rev == ATH12K_HW_QCC2072_HW10)
++			ath12k_wmi_disable_async_sbs(ab);
+ 	}
+ 
+ 	ret = ath12k_dp_tx_htt_h2t_ver_req_msg(ab);

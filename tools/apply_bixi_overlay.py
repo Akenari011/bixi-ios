@@ -504,9 +504,9 @@ def main():
                 '\t"fbwidth=1224 fbheight=2910 fbpitch=460 fb_threads=4 fb_flip=2 fb_direct=1 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \\\n'
                 '\t"fb_idle_probe=0 " \\\n'
                 '\t"pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 " \\\n'
-                '\t"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 " \\\n'
+                '\t"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 wifi_card_sleep=0 " \\\n'
                 '\t"ufs_native_auto_hibern8=2 " \\\n'
-                '\t"battery=1 hv_haptic=4 bt=4 mesa=0"',
+                '\t"battery=1 hv_haptic=4 bt=4 bt_no_ibs=1 bt_baud=3200000 mesa=0"',
             ),
         ],
         "bixi-safe-boot-defaults",
@@ -937,11 +937,45 @@ def main():
                 '\t"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}",\n'
                 '};',
             ),
+            (
+                '#define PIN_WLAN_EN             16\n'
+                '#define PIN_PERST               102\n'
+                '#define PIN_CLKREQ              103\n'
+                '#define PIN_WAKE                104\n'
+                '#define CTL_OUT_LOW_2MA         0x201               /* pull-down, gpio, 2 mA, output enable */\n'
+                '#define CTL_OUT_LOW_8MA         0x2c1               /* pull-down, gpio, 8 mA, output enable */\n'
+                '#define CTL_CLKREQ_FUNCTION     0x007               /* pull-up, function 1 (pcie0_clk_req_n) */\n'
+                '#define CTL_IN_PULL_UP          0x003',
+                '#define PIN_WLAN_EN             16\n'
+                '#define PIN_WCN_SW_CTRL         18\n'
+                '#define PIN_WCN_SW              19\n'
+                '#define PIN_PERST               102\n'
+                '#define PIN_CLKREQ              103\n'
+                '#define PIN_WAKE                104\n'
+                '#define PIN_WLAN_HOST_SOL       202\n'
+                '#define CTL_OUT_LOW_2MA         0x201               /* pull-down, gpio, 2 mA, output enable */\n'
+                '#define CTL_OUT_LOW_8MA         0x2c1               /* pull-down, gpio, 8 mA, output enable */\n'
+                '#define CTL_CLKREQ_FUNCTION     0x007               /* pull-up, function 1 (pcie0_clk_req_n) */\n'
+                '#define CTL_WCN_SW_FUNC         0x004               /* no-pull, function 1 (wcn_sw_ctrl / wcn_sw) */\n'
+                '#define CTL_HOST_SOL_PD_4MA     0x041               /* pull-down, gpio, 4 mA (wlan_host_sol) */\n'
+                '#define CTL_IN_PULL_UP          0x003',
+            ),
+            (
+                '\twr(PIN_IO(PIN_WLAN_EN), PIN_IO_OUT_HIGH);\n'
+                '\tdelay_for_interval(50, NSEC_PER_MSEC);',
+                '\t/* bixi stock CNSS pinctrl: GPIO18=wcn_sw_ctrl(func1), GPIO19=wcn_sw(func1), GPIO202=pd 4mA */\n'
+                '\twr(PIN_CTL(PIN_WCN_SW_CTRL), CTL_WCN_SW_FUNC);\n'
+                '\twr(PIN_CTL(PIN_WCN_SW), CTL_WCN_SW_FUNC);\n'
+                '\twr(PIN_CTL(PIN_WLAN_HOST_SOL), CTL_HOST_SOL_PD_4MA);\n'
+                '\twr(PIN_IO(PIN_WLAN_EN), PIN_IO_OUT_HIGH);\n'
+                '\tdelay_for_interval(50, NSEC_PER_MSEC);',
+            ),
         ],
         "bixi-wcn7860-power-and-pdc",
     )
 
-    # 18. WCN7860 (17cb:110e) PCI ID, QCC2072/WCN7860 window & hot-reset registers, and aux_ucode/board firmware mapping
+    # 18. WCN7860 (17cb:110e) PCI ID, QCC2072/WCN7860 window & hot-reset registers, aux_ucode/board firmware mapping,
+    #     and early en0 / AnnibaleWLAN attach before wifid starts (prevents race causing "Wi-Fi Unavailable").
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/mhi/mhi_pcie.c"),
         [
@@ -1001,6 +1035,20 @@ def main():
                 '\treturn file == NULL ? NULL : annibale_image_file("fw", file, size, &disk);\n'
                 '}',
             ),
+            (
+                '\tif (steps > 10) {\n'
+                '\t\tsteps = 10;\n'
+                '\t}\n'
+                '\tif (kernel_thread_start(pcie_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {',
+                '\tif (steps > 10) {\n'
+                '\t\tsteps = 10;\n'
+                '\t}\n'
+                '\tif (steps >= 10) {\n'
+                '\t\t/* Pre-attach en0 & AnnibaleWLAN synchronously before launchd starts wifid. */\n'
+                '\t\tannibale_lx_net_early();\n'
+                '\t}\n'
+                '\tif (kernel_thread_start(pcie_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {',
+            ),
         ],
         "bixi-wcn7860-mhi-pcie",
     )
@@ -1015,6 +1063,51 @@ def main():
             (
                 '#define GCC_PCIE_HOT_RST          0x1e40304',
                 '#define GCC_PCIE_HOT_RST          0x1e65304         /* WCN7860 / QCC2072 */',
+            ),
+            (
+                '/* for the driver (annibale_lx.c): its memory for the card, in pages; the card sees it at its physical address */\n'
+                'void *\n'
+                'mhi_pcie_radio_memory(uint64_t bytes, uint64_t *pa)\n'
+                '{\n'
+                '\treturn dma_alloc_aligned(bytes, 4096, pa);\n'
+                '}',
+                '/* for the driver (annibale_lx.c): prefer 16 MiB alignment for large pools so LX_ALIGN_NATURAL wastes 0 bytes */\n'
+                'void *\n'
+                'mhi_pcie_radio_memory(uint64_t bytes, uint64_t *pa)\n'
+                '{\n'
+                '\tif (bytes >= (16ULL << 20)) {\n'
+                '\t\tvoid *aligned = dma_alloc_aligned(bytes, 16ULL << 20, pa);\n'
+                '\t\tif (aligned != NULL) {\n'
+                '\t\t\treturn aligned;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\treturn dma_alloc_aligned(bytes, 4096, pa);\n'
+                '}',
+            ),
+            (
+                'uint64_t\n'
+                'mhi_pcie_get_sink_pa(void)\n'
+                '{\n'
+                '\tif (mhi_pcie_sink_pa == 0) {\n'
+                '\t\t(void)dma_alloc(4096, &mhi_pcie_sink_pa);\n'
+                '\t}\n'
+                '\treturn mhi_pcie_sink_pa;\n'
+                '}',
+                '/* Carve the 4 KiB MSI sink from the TAIL of lowdma so dma.pa keeps its 16 MiB alignment for POOL_RINGS. */\n'
+                'uint64_t\n'
+                'mhi_pcie_get_sink_pa(void)\n'
+                '{\n'
+                '\tif (mhi_pcie_sink_pa == 0 && dma_open() && dma.size - dma.used >= 4096) {\n'
+                '\t\tdma.size -= 4096;\n'
+                '\t\tmhi_pcie_sink_pa = dma.pa + dma.size;\n'
+                '\t\tbzero((void *)(dma.va + dma.size), 4096);\n'
+                '\t}\n'
+                '\treturn mhi_pcie_sink_pa;\n'
+                '}',
+            ),
+            (
+                '\tif (table == NULL || ctx_va == NULL || (mhi_pcie_sink_pa == 0 && dma_alloc(4096, &mhi_pcie_sink_pa) == NULL)) {',
+                '\tif (table == NULL || ctx_va == NULL || mhi_pcie_get_sink_pa() == 0) {',
             ),
         ],
         "bixi-wcn7860-mhi-fw-regs",
@@ -1070,11 +1163,331 @@ def main():
     )
     print("  [INSTALLED] 0015-bixi-wcn7860.patch -> wifi/lx/ath12k/patches/0015-bixi-wcn7860.patch")
 
-    # 20. WCN7860 Bluetooth (gngbtfwXX.mbn ELF_TYPE_PATCH + gngbtnvXX.bYY/.bin + gngbtfwXX.ver)
-    #     Mirrors mainline Linux drivers/bluetooth/btqca.c QCA_WCN7860 while keeping K90 hmt* fallback intact.
+    # 20. xnuloader: 16 MiB aligned <4 GiB lowdma allocation when 0xA8000000 is occupied (avoids 15 MiB alignment loss).
+    patch_file(
+        os.path.join(k90, "xnuloader/loader_05_layout_run_kernel.inc"),
+        [
+            (
+                '\tif (low_dma_requested && low_dma == 0) {\n'
+                '\t\tuint64_t at = LOW_DMA_AT;\n'
+                '\n'
+                '\t\tif (EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {\n'
+                '\t\t\tprint("low DMA memory: %x is in use\\n", LOW_DMA_AT);\n'
+                '\t\t\tat = 0xFFFFFFFFULL;\n'
+                '\t\t\tif (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {\n'
+                '\t\t\t\tat = 0;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t\tlow_dma = at;\n'
+                '\t\tprint("low DMA memory %x size %x\\n", low_dma, LOW_DMA_SIZE);\n'
+                '\t}',
+                '\tif (low_dma_requested && low_dma == 0) {\n'
+                '\t\tuint64_t at = LOW_DMA_AT;\n'
+                '\n'
+                '\t\tif (EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {\n'
+                '\t\t\tstatic uint8_t lowdma_map[65536];\n'
+                '\t\t\tuint64_t map_size = sizeof(lowdma_map), map_key, desc_size;\n'
+                '\t\t\tuint32_t desc_ver;\n'
+                '\t\t\tuint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_RESERVE_SIZE;\n'
+                '\t\t\tuint64_t pref_base = 0, high_base = 0;\n'
+                '\t\t\tunsigned shown = 0;\n'
+                '\n'
+                '\t\t\tprint("low DMA memory: %x is in use\\n", LOW_DMA_AT);\n'
+                '\t\t\tat = 0;\n'
+                '\t\t\tif (!EFI_ERROR(BS->get_memory_map(&map_size, lowdma_map, &map_key, &desc_size, &desc_ver)) &&\n'
+                '\t\t\t    desc_size >= sizeof(efi_memory_descriptor)) {\n'
+                '\t\t\t\tfor (uint64_t off = 0; off < map_size; off += desc_size) {\n'
+                '\t\t\t\t\tefi_memory_descriptor *d = (efi_memory_descriptor *)(lowdma_map + off);\n'
+                '\t\t\t\t\tif (d->type != EfiConventionalMemory) {\n'
+                '\t\t\t\t\t\tcontinue;\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t\tuint64_t lo = d->phys_start;\n'
+                '\t\t\t\t\tuint64_t hi = d->phys_start + (d->pages << 12);\n'
+                '\t\t\t\t\tif (lo >= 0x100000000ULL) {\n'
+                '\t\t\t\t\t\tcontinue;\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t\tif (hi > 0x100000000ULL) {\n'
+                '\t\t\t\t\t\thi = 0x100000000ULL;\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t\tif (hi > lo && hi - lo >= 0x1000000ULL && shown < 12) {\n'
+                '\t\t\t\t\t\tprint("low DMA map: %x..%x\\n", lo, hi);\n'
+                '\t\t\t\t\t\tshown++;\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t\tuint64_t seg_lo[2] = { lo, 0 }, seg_hi[2] = { hi, 0 };\n'
+                '\t\t\t\t\tunsigned segs = 1;\n'
+                '\t\t\t\t\tif (pay_lo != 0 && lo < pay_hi && hi > pay_lo) {\n'
+                '\t\t\t\t\t\tsegs = 0;\n'
+                '\t\t\t\t\t\tif (pay_lo > lo) {\n'
+                '\t\t\t\t\t\t\tseg_lo[segs] = lo;\n'
+                '\t\t\t\t\t\t\tseg_hi[segs++] = pay_lo;\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t\tif (hi > pay_hi) {\n'
+                '\t\t\t\t\t\t\tseg_lo[segs] = pay_hi;\n'
+                '\t\t\t\t\t\t\tseg_hi[segs++] = hi;\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t\tfor (unsigned s = 0; s < segs; s++) {\n'
+                '\t\t\t\t\t\tuint64_t a_lo = (seg_lo[s] + 0xFFFFFFULL) & ~0xFFFFFFULL;\n'
+                '\t\t\t\t\t\tuint64_t a_hi = seg_hi[s] & ~0xFFFFFFULL;\n'
+                '\t\t\t\t\t\tif (a_hi <= a_lo || a_hi - a_lo < LOW_DMA_SIZE) {\n'
+                '\t\t\t\t\t\t\tcontinue;\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t\tuint64_t cand = a_hi - LOW_DMA_SIZE;\n'
+                '\t\t\t\t\t\tif (cand > high_base) {\n'
+                '\t\t\t\t\t\t\thigh_base = cand;\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t\tuint64_t p_lo = a_lo > 0x98000000ULL ? a_lo : 0x98000000ULL;\n'
+                '\t\t\t\t\t\tuint64_t p_hi = a_hi < 0xB8000000ULL ? a_hi : 0xB8000000ULL;\n'
+                '\t\t\t\t\t\tif (p_hi > p_lo && p_hi - p_lo >= LOW_DMA_SIZE && pref_base == 0) {\n'
+                '\t\t\t\t\t\t\tpref_base = p_lo;\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t\tif (pref_base != 0) {\n'
+                '\t\t\t\tuint64_t try_at = pref_base;\n'
+                '\t\t\t\tif (!EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &try_at))) {\n'
+                '\t\t\t\t\tat = try_at;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t\tif (at == 0 && high_base != 0) {\n'
+                '\t\t\t\tuint64_t try_at = high_base;\n'
+                '\t\t\t\tif (!EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &try_at))) {\n'
+                '\t\t\t\t\tat = try_at;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t\tif (at == 0) {\n'
+                '\t\t\t\tat = 0xFFFFFFFFULL;\n'
+                '\t\t\t\tif (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {\n'
+                '\t\t\t\t\tat = 0;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t\tlow_dma = at;\n'
+                '\t\tprint("low DMA memory %x size %x\\n", low_dma, LOW_DMA_SIZE);\n'
+                '\t}',
+            ),
+        ],
+        "bixi-loader-lowdma-16m-align",
+    )
+
+    # 21. WCN7860 Bluetooth UART (SE14): fix GPLL7 parent (500 MHz), support 3.2 Mbps (bixi DT max-speed)
+    #     and 3.0 Mbps, add DFS high-baud picker, and fix single-byte RX packing for all high bauds (>115200).
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_bt_private.h"),
+        [
+            (
+                '#define BT_BAUD_HIGH            3000000u\n'
+                '#define QCA_BAUDRATE_115200     0x00\n'
+                '#define QCA_BAUDRATE_3000000    0x0e',
+                '#define BT_BAUD_HIGH            3000000u\n'
+                '#define BT_BAUD_3200000         3200000u\n'
+                '#define QCA_BAUDRATE_115200     0x00\n'
+                '#define QCA_BAUDRATE_3000000    0x0e\n'
+                '#define QCA_BAUDRATE_3200000    0x11',
+            ),
+            (
+                '/* dynamic baud rate switch (115200 <-> 3000000): reconfigures S6 RCG clock & GENI dividers */\n'
+                'bool annibale_bt_uart_set_baud(uint32_t baud);\n'
+                'uint32_t annibale_bt_uart_get_baud(void);',
+                '/* dynamic baud rate switch (115200 / 3000000 / 3200000): reconfigures S6 RCG clock & GENI dividers */\n'
+                'bool annibale_bt_uart_set_baud(uint32_t baud);\n'
+                'uint32_t annibale_bt_uart_pick_high_baud(uint32_t preferred);\n'
+                'uint32_t annibale_bt_uart_get_baud(void);',
+            ),
+        ],
+        "bixi-wcn7860-bt-private-3200k",
+    )
+
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_bt_uart.c"),
+        [
+            (
+                '/* parent map of the wrap2 engine clocks: XO, GPLL0, GPLL0 even at 6 (inferred from gcc-sm8750.c\'s map 0) */\n'
+                'static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 300000000, 0 };',
+                '/* gcc_parent_map_5 for gcc_qupv3_wrap2_s6_clk_src: 0=XO(19.2M), 1=GPLL0(600M), 2=GPLL7(500M), 6=GPLL0_EVEN(300M) */\n'
+                'static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 500000000, 0, 0, 0, 300000000, 0 };',
+            ),
+            (
+                '\twr(se + SE_GENI_RX_PACK0, baud == BT_BAUD_HIGH ? cfg[0] | 1u : cfg[0] | cfg[1] << 10);\n'
+                '\twr(se + SE_GENI_RX_PACK1, baud == BT_BAUD_HIGH ? 0 : cfg[2] | cfg[3] << 10);',
+                '\twr(se + SE_GENI_RX_PACK0, baud > BT_BAUD ? cfg[0] | 1u : cfg[0] | cfg[1] << 10);\n'
+                '\twr(se + SE_GENI_RX_PACK1, baud > BT_BAUD ? 0 : cfg[2] | cfg[3] << 10);',
+            ),
+            (
+                'bool\n'
+                'annibale_bt_uart_set_baud(uint32_t baud)\n'
+                '{\n'
+                '\tvm_offset_t r = gcc + GCC_QUP2_S6_RCG;\n'
+                '\tuint32_t oversampling = uart_oversampling;\n'
+                '\tuint32_t clock_hz = 0, select = 0;\n'
+                '\n'
+                '\tif (baud != BT_BAUD && baud != BT_BAUD_HIGH) {\n'
+                '\t\tbt_say("bt: stop: uart: unsupported baud %u (supported: 115200, 3000000)\\n", baud);\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (rd(r) & 1) {\n'
+                '\t\tbt_say("bt: stop: previous s6 clock update is pending\\n");\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tbool dfs = (rd(r + RCG_DFSR) & 1) != 0;\n'
+                '\tif (dfs) {\n'
+                '\t\tfor (uint32_t level = 0; level < 8; level++) {\n'
+                '\t\t\tuint32_t hz = rcg_hz(rd(r + RCG_PERF_CFG(level)), rd(r + RCG_PERF_M(level)), rd(r + RCG_PERF_N(level)));\n'
+                '\n'
+                '\t\t\tif (hz != 0 && hz % (baud * oversampling) == 0 && (clock_hz == 0 || hz < clock_hz)) {\n'
+                '\t\t\t\tclock_hz = hz;\n'
+                '\t\t\t\tselect = level;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t\tif (clock_hz == 0) {\n'
+                '\t\t\tbt_say("bt: stop: clock: no DFS preset rate divides into %u x %u\\n", baud, oversampling);\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tif (!stop_uart_commands()) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (!dfs) {\n'
+                '\t\t/* GPLL0 even (300 MHz) supplies either rate through its M/N divider. */\n'
+                '\t\tuint32_t m = baud == BT_BAUD ? 384 : oversampling / 4u;\n'
+                '\t\tuint32_t n = baud == BT_BAUD ? 15625 : 25;\n'
+                '\n'
+                '\t\twr(r + 8, m);\n'
+                '\t\twr(r + 0xc, ~(n - m) & 0xffffu);\n'
+                '\t\twr(r + 0x10, ~n & 0xffffu);\n'
+                '\t\twr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);\n'
+                '\t\twr(r, rd(r) | 1);\n'
+                '\t\tfor (int i = 0; i < 1000 && (rd(r) & 1); i++) {\n'
+                '\t\t\tus(1);\n'
+                '\t\t}\n'
+                '\t\tclock_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));\n'
+                '\t\tif ((rd(r) & 1) || clock_hz == 0 || clock_hz % (baud * oversampling) != 0) {\n'
+                '\t\t\tbt_say("bt: stop: clock: s6 rate %u Hz, update %#x, requested %u x %u\\n", clock_hz,\n'
+                '\t\t\t    rd(r), baud, oversampling);\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t}',
+                'static bool\n'
+                'dfs_has_baud(uint32_t baud, uint32_t oversampling)\n'
+                '{\n'
+                '\tvm_offset_t r = gcc + GCC_QUP2_S6_RCG;\n'
+                '\tfor (uint32_t level = 0; level < 8; level++) {\n'
+                '\t\tuint32_t hz = rcg_hz(rd(r + RCG_PERF_CFG(level)), rd(r + RCG_PERF_M(level)), rd(r + RCG_PERF_N(level)));\n'
+                '\t\tif (hz != 0 && hz % (baud * oversampling) == 0) {\n'
+                '\t\t\treturn true;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\treturn false;\n'
+                '}\n'
+                '\n'
+                'uint32_t\n'
+                'annibale_bt_uart_pick_high_baud(uint32_t preferred)\n'
+                '{\n'
+                '\tif (preferred != BT_BAUD_3200000 && preferred != BT_BAUD_HIGH) {\n'
+                '\t\treturn BT_BAUD;\n'
+                '\t}\n'
+                '\tvm_offset_t r = gcc + GCC_QUP2_S6_RCG;\n'
+                '\tif ((rd(r + RCG_DFSR) & 1) == 0) {\n'
+                '\t\treturn preferred;\n'
+                '\t}\n'
+                '\tif (dfs_has_baud(preferred, uart_oversampling)) {\n'
+                '\t\treturn preferred;\n'
+                '\t}\n'
+                '\tuint32_t alt = preferred == BT_BAUD_3200000 ? BT_BAUD_HIGH : BT_BAUD_3200000;\n'
+                '\tif (dfs_has_baud(alt, uart_oversampling)) {\n'
+                '\t\tbt_say("bt: clock: DFS lacks %u baud preset (os=%u), selecting %u baud\\n", preferred, uart_oversampling, alt);\n'
+                '\t\treturn alt;\n'
+                '\t}\n'
+                '\tbt_say("bt: clock: DFS has neither %u nor %u baud preset (os=%u), keeping %u baud\\n",\n'
+                '\t    preferred, alt, uart_oversampling, BT_BAUD);\n'
+                '\treturn BT_BAUD;\n'
+                '}\n'
+                '\n'
+                'bool\n'
+                'annibale_bt_uart_set_baud(uint32_t baud)\n'
+                '{\n'
+                '\tvm_offset_t r = gcc + GCC_QUP2_S6_RCG;\n'
+                '\tuint32_t oversampling = uart_oversampling;\n'
+                '\tuint32_t clock_hz = 0, select = 0;\n'
+                '\n'
+                '\tif (baud != BT_BAUD && baud != BT_BAUD_HIGH && baud != BT_BAUD_3200000) {\n'
+                '\t\tbt_say("bt: stop: uart: unsupported baud %u (supported: 115200, 3000000, 3200000)\\n", baud);\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (rd(r) & 1) {\n'
+                '\t\tbt_say("bt: stop: previous s6 clock update is pending\\n");\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tbool dfs = (rd(r + RCG_DFSR) & 1) != 0;\n'
+                '\tif (dfs) {\n'
+                '\t\tfor (uint32_t level = 0; level < 8; level++) {\n'
+                '\t\t\tuint32_t hz = rcg_hz(rd(r + RCG_PERF_CFG(level)), rd(r + RCG_PERF_M(level)), rd(r + RCG_PERF_N(level)));\n'
+                '\n'
+                '\t\t\tif (hz != 0 && hz % (baud * oversampling) == 0 && (clock_hz == 0 || hz < clock_hz)) {\n'
+                '\t\t\t\tclock_hz = hz;\n'
+                '\t\t\t\tselect = level;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t\tif (clock_hz == 0) {\n'
+                '\t\t\tbt_say("bt: stop: clock: no DFS preset rate divides into %u x %u\\n", baud, oversampling);\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tif (!stop_uart_commands()) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (!dfs) {\n'
+                '\t\t/* GPLL0 even (300 MHz): 115.2k -> 384/15625 (7.3728 MHz), 3.0M -> 4/25 or 8/25 (48/96 MHz), 3.2M -> 64/375 or 128/375 (51.2/102.4 MHz). */\n'
+                '\t\tuint32_t m, n;\n'
+                '\t\tif (baud == BT_BAUD) {\n'
+                '\t\t\tm = 384;\n'
+                '\t\t\tn = 15625;\n'
+                '\t\t} else if (baud == BT_BAUD_3200000) {\n'
+                '\t\t\tm = oversampling * 4u;\n'
+                '\t\t\tn = 375;\n'
+                '\t\t} else {\n'
+                '\t\t\tm = oversampling / 4u;\n'
+                '\t\t\tn = 25;\n'
+                '\t\t}\n'
+                '\t\tif (m == 0 || m >= n) {\n'
+                '\t\t\tbt_say("bt: stop: clock: invalid M/N %u/%u for %u baud os=%u\\n", m, n, baud, oversampling);\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\twr(r + 8, m);\n'
+                '\t\twr(r + 0xc, ~(n - m) & 0xffffu);\n'
+                '\t\twr(r + 0x10, ~n & 0xffffu);\n'
+                '\t\twr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);\n'
+                '\t\twr(r, rd(r) | 1);\n'
+                '\t\tfor (int i = 0; i < 1000 && (rd(r) & 1); i++) {\n'
+                '\t\t\tus(1);\n'
+                '\t\t}\n'
+                '\t\tclock_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));\n'
+                '\t\tif ((rd(r) & 1) || clock_hz == 0 || clock_hz % (baud * oversampling) != 0) {\n'
+                '\t\t\tbt_say("bt: stop: clock: s6 rate %u Hz, update %#x, requested %u x %u\\n", clock_hz,\n'
+                '\t\t\t    rd(r), baud, oversampling);\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t}',
+            ),
+            (
+                '\t\tuint32_t bytes = current_baud == BT_BAUD_HIGH ? 1 : 4;',
+                '\t\tuint32_t bytes = current_baud > BT_BAUD ? 1 : 4;',
+            ),
+        ],
+        "bixi-wcn7860-bt-uart-3200k",
+    )
+
+    # 22. WCN7860 Bluetooth HCI (gngbtfwXX.mbn ELF_TYPE_PATCH + gngbtnvXX.bYY/.bin + gngbtfwXX.ver,
+    #     Peri 0x31 set-baudrate + 0x34 response skip, 3.2 Mbps / 3.0 Mbps / 115200 auto-fallback, 10s ELF tail ack).
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_bt_hci.c"),
         [
+            (
+                '#define H4_EVENT                0x04',
+                '#define H4_EVENT                0x04\n'
+                '#define H4_PERI_EVT             0x34    /* WCN7860 peri response packet: 3-byte hdr + rx[2] payload */',
+            ),
             (
                 'static struct {\n'
                 '\tuint32_t product, soc;\n'
@@ -1086,7 +1499,33 @@ def main():
                 '\tuint16_t patch, rom, board;\n'
                 '\tuint8_t rom_ver;\n'
                 '} chip;\n'
-                'static bool bt_use_gng;',
+                'static bool bt_use_gng;\n'
+                '\n'
+                'static uint8_t\n'
+                'qca_baudrate_code(uint32_t baud)\n'
+                '{\n'
+                '\tif (baud == BT_BAUD_3200000) {\n'
+                '\t\treturn QCA_BAUDRATE_3200000;\n'
+                '\t}\n'
+                '\tif (baud == BT_BAUD_HIGH) {\n'
+                '\t\treturn QCA_BAUDRATE_3000000;\n'
+                '\t}\n'
+                '\treturn QCA_BAUDRATE_115200;\n'
+                '}',
+            ),
+            (
+                '\t\twhile (skip < have && rx[skip] != H4_EVENT && rx[skip] != H4_ACL && rx[skip] != H4_SCO) {',
+                '\t\twhile (skip < have && rx[skip] != H4_EVENT && rx[skip] != H4_ACL && rx[skip] != H4_SCO && rx[skip] != H4_PERI_EVT) {',
+            ),
+            (
+                '\t\t} else if (have >= 4 && rx[0] == H4_SCO) {\n'
+                '\t\t\twhole = 4u + rx[3];\n'
+                '\t\t}',
+                '\t\t} else if (have >= 4 && rx[0] == H4_SCO) {\n'
+                '\t\t\twhole = 4u + rx[3];\n'
+                '\t\t} else if (have >= 3 && rx[0] == H4_PERI_EVT) {\n'
+                '\t\t\twhole = 3u + rx[2];\n'
+                '\t\t}',
             ),
             (
                 '\t\tif (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 12) {\n'
@@ -1100,24 +1539,28 @@ def main():
                 '\t\t} else if (id == NVM_TAG_DEEP_SLEEP && len >= 1 && *count + 1 <= 12) {\n'
                 '\t\t\tbt_say("bt: nvm: tag 27 (deep sleep) %02x -> %02x\\n", data[d], data[d] | 1);\n'
                 '\t\t\tedit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] | 1) };\n'
-                '\t\t}',
-                '\t\tif (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 12) {\n'
+                '\t\t} else if (id == NVM_TAG_BD_ADDR && len == 6 && *count + 6 <= 12) {',
+                '\t\tif (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 32) {\n'
                 '\t\t\tuint32_t baud = annibale_bt_uart_get_baud(), no_ibs = 0;\n'
                 '\t\t\t(void)PE_parse_boot_argn("bt_no_ibs", &no_ibs, sizeof(no_ibs));\n'
                 '\t\t\tuint8_t flags = no_ibs ? (uint8_t)(data[d] & ~0x80u) : (uint8_t)(data[d] | 0x80u);\n'
-                '\t\t\tuint8_t code = baud == BT_BAUD_HIGH ? QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200;\n'
+                '\t\t\tuint8_t code = qca_baudrate_code(baud);\n'
                 '\t\t\tbt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x %02x: %s, %u baud\\n", data[d],\n'
                 '\t\t\t    data[d + 1], flags, code, no_ibs ? "no-ibs" : "in-band sleep", baud);\n'
                 '\t\t\tedit[(*count)++] = (struct edit){ d, flags };\n'
                 '\t\t\tedit[(*count)++] = (struct edit){ d + 1, code };\n'
                 '\t\t\thci = true;\n'
-                '\t\t} else if (id == NVM_TAG_DEEP_SLEEP && len >= 1 && *count + 1 <= 12) {\n'
+                '\t\t} else if (id == NVM_TAG_DEEP_SLEEP && len >= 1 && *count + 1 <= 32) {\n'
                 '\t\t\tuint32_t no_ibs = 0;\n'
                 '\t\t\t(void)PE_parse_boot_argn("bt_no_ibs", &no_ibs, sizeof(no_ibs));\n'
                 '\t\t\tuint8_t ds = no_ibs ? (uint8_t)(data[d] & ~1u) : (uint8_t)(data[d] | 1u);\n'
                 '\t\t\tbt_say("bt: nvm: tag 27 (deep sleep) %02x -> %02x\\n", data[d], ds);\n'
                 '\t\t\tedit[(*count)++] = (struct edit){ d, ds };\n'
-                '\t\t}',
+                '\t\t} else if (id == NVM_TAG_BD_ADDR && len == 6 && *count + 6 <= 32) {',
+            ),
+            (
+                '\tstruct edit edit[12];',
+                '\tstruct edit edit[32];',
             ),
             (
                 '\tif (nvm) {\n'
@@ -1164,6 +1607,11 @@ def main():
                 '\t\tbool answer = nvm || mode == 0 || (is_elf && (sent + piece) >= size);',
             ),
             (
+                '\t\t} else if ((n = hci_cmd(OP_EDL, cmd, 2 + piece, ev, sizeof(ev), 2000)) < 8 || ev[1] != EV_COMMAND_COMPLETE ||',
+                '\t\t} else if ((n = hci_cmd(OP_EDL, cmd, 2 + piece, ev, sizeof(ev),\n'
+                '\t\t    (is_elf && (sent + piece) >= size) ? 10000 : 2000)) < 8 || ev[1] != EV_COMMAND_COMPLETE ||',
+            ),
+            (
                 '\tif (!nvm && mode != 0) {',
                 '\tif (!nvm && mode != 0 && !is_elf) {',
             ),
@@ -1189,10 +1637,163 @@ def main():
                 '\tsnprintf(name, sizeof(name), "%s%02x.ver", bt_use_gng ? "gngbtfw" : "hmtbtfw", chip.rom_ver);',
             ),
             (
+                '/* WCN7850 changes speed after TX drains. Confirm the link with an EDL version request at the new rate. */\n'
+                'static bool\n'
+                'select_download_rate(void)\n'
+                '{\n'
+                '\tuint32_t baud = BT_BAUD;\n'
+                '\tuint32_t steps = 0;\n'
+                '\tuint8_t param = QCA_BAUDRATE_3000000;\n'
+                '\n'
+                '\tif (PE_parse_boot_argn("bt_baud", &baud, sizeof(baud)) && baud != BT_BAUD_HIGH) {\n'
+                '\t\treturn true;\n'
+                '\t}\n'
+                '\tif (baud != BT_BAUD_HIGH &&\n'
+                '\t    (PE_parse_boot_argn("bt", &steps, sizeof(steps)) && steps == 4)) {\n'
+                '\t\tbaud = BT_BAUD_HIGH;\n'
+                '\t}\n'
+                '\tif (baud != BT_BAUD_HIGH) {\n'
+                '\t\treturn true;\n'
+                '\t}\n'
+                '\tuint32_t soc = chip.soc;\n'
+                '\tuint16_t rom = chip.rom;\n'
+                '\tannibale_bt_uart_flow_control(false);\n'
+                '\tbool sent = hci_send(OP_QCA_SET_BAUDRATE, &param, sizeof(param));\n'
+                '\tbool switched = false;\n'
+                '\tif (sent) {\n'
+                '\t\tms(5);\n'
+                '\t\tswitched = annibale_bt_uart_set_baud(baud);\n'
+                '\t}\n'
+                '\tannibale_bt_uart_flow_control(true);\n'
+                '\tif (!switched || !rom_version("at download rate") || soc != chip.soc || rom != chip.rom) {\n'
+                '\t\tbt_say("bt: stop: ROM did not confirm %u baud\\n", baud);\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\treturn true;\n'
+                '}\n'
+                '\n'
+                'static void\n'
+                'bring_up(uint32_t steps)\n'
+                '{\n'
+                '\tuint8_t ev[64], addr[6] = { 0 };\n'
+                '\tchar patch[32], nvm_used[32] = "";\n'
+                '\tuint32_t n, manufacturer = 0, devices;\n'
+                '\tstatic const uint8_t logging_off[2] = { 0x14, 0x00 };\n'
+                '\n'
+                '\tif (!select_download_rate()) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
                 '\tsnprintf(patch, sizeof(patch), "hmtbtfw%02x.tlv", chip.rom_ver);\n'
                 '\tif (!download(patch, false)) {\n'
                 '\t\treturn;\n'
                 '\t}',
+                'static bool\n'
+                'reset_to_rom_115200(void)\n'
+                '{\n'
+                '\tif (!annibale_bt_uart_reset()) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tif (!annibale_bt_uart_set_baud(BT_BAUD)) {\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\tannibale_bt_uart_flow_control(true);\n'
+                '\tms(50);\n'
+                '\t(void)annibale_bt_uart_poll();\n'
+                '\t(void)discard_startup_rx();\n'
+                '\treturn rom_version("after baud reset");\n'
+                '}\n'
+                '\n'
+                'static bool\n'
+                'try_set_download_rate(uint32_t baud, bool with_peri, uint32_t soc, uint16_t rom)\n'
+                '{\n'
+                '\tuint8_t code = qca_baudrate_code(baud);\n'
+                '\n'
+                '\tif (with_peri) {\n'
+                '\t\t/* Linux hci_qca.c qca_send_peri_set_baudrate_cmd for WCN7860: wake + 0x31 peri frame */\n'
+                '\t\tstatic const uint8_t ibs_wake = 0xfd;\n'
+                '\t\tuint8_t peri_cmd[7] = { 0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, code };\n'
+                '\n'
+                '\t\t(void)annibale_bt_uart_write(&ibs_wake, 1);\n'
+                '\t\tms(10);\n'
+                '\t\t(void)annibale_bt_uart_write(peri_cmd, sizeof(peri_cmd));\n'
+                '\t\tms(100);\n'
+                '\t\t(void)annibale_bt_uart_poll();\n'
+                '\t}\n'
+                '\tannibale_bt_uart_flow_control(false);\n'
+                '\tbool sent = hci_send(OP_QCA_SET_BAUDRATE, &code, sizeof(code));\n'
+                '\tbool switched = false;\n'
+                '\tif (sent) {\n'
+                '\t\tms(5);\n'
+                '\t\tswitched = annibale_bt_uart_set_baud(baud);\n'
+                '\t}\n'
+                '\tannibale_bt_uart_flow_control(true);\n'
+                '\tif (switched && rom_version("at download rate") && soc == chip.soc && rom == chip.rom) {\n'
+                '\t\tbt_say("bt: download rate confirmed at %u baud (peri=%u)\\n", baud, with_peri ? 1u : 0u);\n'
+                '\t\treturn true;\n'
+                '\t}\n'
+                '\tbt_say("bt: baud switch attempt failed (%u baud, peri=%u, sent=%u, switched=%u)\\n",\n'
+                '\t    baud, with_peri ? 1u : 0u, sent ? 1u : 0u, switched ? 1u : 0u);\n'
+                '\treturn false;\n'
+                '}\n'
+                '\n'
+                '/* WCN7850/WCN7860 download baud switch with WCN7860 Peri protocol and safe reset fallback chain. */\n'
+                'static bool\n'
+                'select_download_rate(void)\n'
+                '{\n'
+                '\tuint32_t requested = BT_BAUD;\n'
+                '\tuint32_t steps = 0;\n'
+                '\n'
+                '\tif (!PE_parse_boot_argn("bt_baud", &requested, sizeof(requested))) {\n'
+                '\t\tif (PE_parse_boot_argn("bt", &steps, sizeof(steps)) && steps == 4) {\n'
+                '\t\t\trequested = bt_use_gng ? BT_BAUD_3200000 : BT_BAUD_HIGH;\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tif (requested <= BT_BAUD) {\n'
+                '\t\treturn true;\n'
+                '\t}\n'
+                '\tuint32_t primary = annibale_bt_uart_pick_high_baud(requested);\n'
+                '\tif (primary <= BT_BAUD) {\n'
+                '\t\treturn true;\n'
+                '\t}\n'
+                '\tuint32_t soc = chip.soc;\n'
+                '\tuint16_t rom = chip.rom;\n'
+                '\tuint32_t rates[2] = { primary, 0 };\n'
+                '\tunsigned nrates = 1;\n'
+                '\tuint32_t alt = primary == BT_BAUD_3200000 ? BT_BAUD_HIGH : BT_BAUD_3200000;\n'
+                '\tif (annibale_bt_uart_pick_high_baud(alt) == alt) {\n'
+                '\t\trates[nrates++] = alt;\n'
+                '\t}\n'
+                '\tbool first_try = true;\n'
+                '\tfor (unsigned r = 0; r < nrates; r++) {\n'
+                '\t\tbool peri_modes[2] = { bt_use_gng, false };\n'
+                '\t\tunsigned nmodes = bt_use_gng ? 2u : 1u;\n'
+                '\t\tfor (unsigned m = 0; m < nmodes; m++) {\n'
+                '\t\t\tif (!first_try && !reset_to_rom_115200()) {\n'
+                '\t\t\t\tbt_say("bt: stop: ROM reset failed during baud fallback\\n");\n'
+                '\t\t\t\treturn false;\n'
+                '\t\t\t}\n'
+                '\t\t\tfirst_try = false;\n'
+                '\t\t\tif (try_set_download_rate(rates[r], peri_modes[m], soc, rom)) {\n'
+                '\t\t\t\treturn true;\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}\n'
+                '\tbt_say("bt: high-baud switch exhausted; resetting ROM to 115200 baud fallback\\n");\n'
+                '\tif (!reset_to_rom_115200()) {\n'
+                '\t\tbt_say("bt: stop: ROM did not recover at 115200 baud\\n");\n'
+                '\t\treturn false;\n'
+                '\t}\n'
+                '\treturn true;\n'
+                '}\n'
+                '\n'
+                'static void\n'
+                'bring_up(uint32_t steps)\n'
+                '{\n'
+                '\tuint8_t ev[64], addr[6] = { 0 };\n'
+                '\tchar patch[32], nvm_used[32] = "";\n'
+                '\tuint32_t n, manufacturer = 0, devices;\n'
+                '\tstatic const uint8_t logging_off[2] = { 0x14, 0x00 };\n'
+                '\n'
                 '\tsnprintf(patch, sizeof(patch), "gngbtfw%02x.mbn", chip.rom_ver);\n'
                 '\tuint64_t patch_sz = 0;\n'
                 '\tif (annibale_image_file("fw", patch, &patch_sz, NULL) != NULL) {\n'
@@ -1200,6 +1801,9 @@ def main():
                 '\t} else {\n'
                 '\t\tbt_use_gng = false;\n'
                 '\t\tsnprintf(patch, sizeof(patch), "hmtbtfw%02x.tlv", chip.rom_ver);\n'
+                '\t}\n'
+                '\tif (!select_download_rate()) {\n'
+                '\t\treturn;\n'
                 '\t}\n'
                 '\tif (!download(patch, false)) {\n'
                 '\t\treturn;\n'
@@ -1209,11 +1813,172 @@ def main():
         "bixi-wcn7860-bt-hci",
     )
 
+    # 23. WCN7860 Bluetooth IBS disable (bt_no_ibs=1): bixi DTS specifies qcom,no-inband-sleep / qcom,no-deep-sleep;
+    #     prevent annibale_bt_sleep.inc from sending 0xFE/0xFD or stopping SE14 RX when bt_no_ibs=1.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_bt_sleep.inc"),
+        [
+            (
+                'static bool ibs_resting;                /* the receiver is stopped, the pin armed */',
+                'static bool ibs_resting;                /* the receiver is stopped, the pin armed */\n'
+                'static bool ibs_disabled;               /* bt_no_ibs=1 (bixi WCN7860 qcom,no-inband-sleep) */',
+            ),
+            (
+                'static void\n'
+                'ibs_note(void)\n'
+                '{\n'
+                '\tbool resting = __atomic_load_n(&ibs_resting, __ATOMIC_ACQUIRE);',
+                'static void\n'
+                'ibs_note(void)\n'
+                '{\n'
+                '\tif (ibs_disabled) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tbool resting = __atomic_load_n(&ibs_resting, __ATOMIC_ACQUIRE);',
+            ),
+            (
+                '\tcase IBS_SLEEP_IND:\n'
+                '\t\tibs_said.chip_sleeps++;\n'
+                '\t\t__atomic_store_n(&ibs_called, 0, __ATOMIC_RELEASE);\n'
+                '\t\tannibale_bt_chip_sends = *asked = false;\n'
+                '\t\tbreak;',
+                '\tcase IBS_SLEEP_IND:\n'
+                '\t\tibs_said.chip_sleeps++;\n'
+                '\t\t__atomic_store_n(&ibs_called, 0, __ATOMIC_RELEASE);\n'
+                '\t\t*asked = false;\n'
+                '\t\tif (!ibs_disabled) {\n'
+                '\t\t\tannibale_bt_chip_sends = false;\n'
+                '\t\t}\n'
+                '\t\tbreak;',
+            ),
+            (
+                'static void\n'
+                'bt_wake_locked(void)\n'
+                '{\n'
+                '\tconst uint8_t wake = IBS_WAKE_IND;\n'
+                '\tuint64_t began = mach_absolute_time(), us;',
+                'static void\n'
+                'bt_wake_locked(void)\n'
+                '{\n'
+                '\tif (ibs_disabled) {\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tconst uint8_t wake = IBS_WAKE_IND;\n'
+                '\tuint64_t began = mach_absolute_time(), us;',
+            ),
+            (
+                'static uint64_t\n'
+                'ibs_tend(void)\n'
+                '{\n'
+                '\tconst uint8_t sleep = IBS_SLEEP_IND;\n'
+                '\tuint64_t now = mach_absolute_time(), next = 0;',
+                'static uint64_t\n'
+                'ibs_tend(void)\n'
+                '{\n'
+                '\tif (ibs_disabled) {\n'
+                '\t\treturn ibs_in(IBS_LOOK_MS);\n'
+                '\t}\n'
+                '\tconst uint8_t sleep = IBS_SLEEP_IND;\n'
+                '\tuint64_t now = mach_absolute_time(), next = 0;',
+            ),
+            (
+                'static void\n'
+                'ibs_start(void)\n'
+                '{\n'
+                '\tibs_host_until = ibs_in(IBS_FIRST_MS);\n'
+                '\tibs_note();\n'
+                '\t(void)annibale_wake_pin_setup(&ibs_pin);\n'
+                '}',
+                'static void\n'
+                'ibs_start(void)\n'
+                '{\n'
+                '\tuint32_t no_ibs = 0;\n'
+                '\n'
+                '\t(void)PE_parse_boot_argn("bt_no_ibs", &no_ibs, sizeof(no_ibs));\n'
+                '\tif (no_ibs != 0) {\n'
+                '\t\tibs_disabled = true;\n'
+                '\t\tibs_host = IBS_AWAKE;\n'
+                '\t\tannibale_bt_chip_sends = true;\n'
+                '\t\tannibale_busy(ANNIBALE_BUSY_BLUETOOTH, true);\n'
+                '\t\tbt_say("bt: in-band sleep disabled (bt_no_ibs=1)\\n");\n'
+                '\t\treturn;\n'
+                '\t}\n'
+                '\tibs_host_until = ibs_in(IBS_FIRST_MS);\n'
+                '\tibs_note();\n'
+                '\t(void)annibale_wake_pin_setup(&ibs_pin);\n'
+                '}',
+            ),
+        ],
+        "bixi-wcn7860-bt-sleep-no-ibs",
+    )
+
+    # 24. WCN7860 Bluetooth iOS H4 pump: skip 0x34 Peri response packets cleanly and accept 3.2 Mbps (0x11) VSC baud.
+    patch_file(
+        os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_bt_ios.c"),
+        [
+            (
+                '\t\t\tif (bt_h4_type == 0x04 && bt_h4_hdr_pos == 2) { bt_h4_rem = b; bt_h4_type = 0; }\n'
+                '\t\t\telse if (bt_h4_type == 0x02 && bt_h4_hdr_pos == 3) { bt_h4_len_lo = b; }\n'
+                '\t\t\telse if (bt_h4_type == 0x02 && bt_h4_hdr_pos == 4) { bt_h4_rem = bt_h4_len_lo | ((uint32_t)b << 8); bt_h4_type = 0; }\n'
+                '\t\t\telse if (bt_h4_type == 0x03 && bt_h4_hdr_pos == 3) { bt_h4_rem = b; bt_h4_type = 0; }',
+                '\t\t\tif ((bt_h4_type == 0x04 || bt_h4_type == 0x34) && bt_h4_hdr_pos == 2) { bt_h4_rem = b; bt_h4_type = 0; }\n'
+                '\t\t\telse if (bt_h4_type == 0x02 && bt_h4_hdr_pos == 3) { bt_h4_len_lo = b; }\n'
+                '\t\t\telse if (bt_h4_type == 0x02 && bt_h4_hdr_pos == 4) { bt_h4_rem = bt_h4_len_lo | ((uint32_t)b << 8); bt_h4_type = 0; }\n'
+                '\t\t\telse if (bt_h4_type == 0x03 && bt_h4_hdr_pos == 3) { bt_h4_rem = b; bt_h4_type = 0; }',
+            ),
+            (
+                '\t\tif (b == 0x04 || b == 0x02 || b == 0x03) {\n'
+                '\t\t\tif (ring_full) break;\n'
+                '\t\t\tconsumed++;\n'
+                '\t\t\tif (!bt_h4_discard) bt_ring[bt_ring_staged++ % BT_RING] = b;\n'
+                '\t\t\tbt_h4_type = b;\n'
+                '\t\t\tbt_h4_hdr_pos = 0;\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}',
+                '\t\tif (b == 0x34) {\n'
+                '\t\t\t/* WCN7860 peri response packet (3-byte hdr + payload): discard whole frame cleanly. */\n'
+                '\t\t\tconsumed++;\n'
+                '\t\t\tbt_h4_discard = true;\n'
+                '\t\t\tbt_h4_type = b;\n'
+                '\t\t\tbt_h4_hdr_pos = 0;\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}\n'
+                '\t\tif (b == 0x04 || b == 0x02 || b == 0x03) {\n'
+                '\t\t\tif (ring_full) break;\n'
+                '\t\t\tconsumed++;\n'
+                '\t\t\tif (!bt_h4_discard) bt_ring[bt_ring_staged++ % BT_RING] = b;\n'
+                '\t\t\tbt_h4_type = b;\n'
+                '\t\t\tbt_h4_hdr_pos = 0;\n'
+                '\t\t\tcontinue;\n'
+                '\t\t}',
+            ),
+            (
+                '\tif (packet[1] == 0x48 && packet[2] == 0xfc) {\n'
+                '\t\tif (n != 5 || (packet[4] != QCA_BAUDRATE_115200 && packet[4] != QCA_BAUDRATE_3000000)) {\n'
+                '\t\t\treturn -EINVAL;\n'
+                '\t\t}\n'
+                '\t\tuint32_t baud = packet[4] == QCA_BAUDRATE_3000000 ? BT_BAUD_HIGH : BT_BAUD;\n'
+                '\t\treturn bt_change_baud(packet, n, baud);\n'
+                '\t}',
+                '\tif (packet[1] == 0x48 && packet[2] == 0xfc) {\n'
+                '\t\tif (n != 5 || (packet[4] != QCA_BAUDRATE_115200 && packet[4] != QCA_BAUDRATE_3000000 &&\n'
+                '\t\t    packet[4] != QCA_BAUDRATE_3200000)) {\n'
+                '\t\t\treturn -EINVAL;\n'
+                '\t\t}\n'
+                '\t\tuint32_t baud = packet[4] == QCA_BAUDRATE_3200000 ? BT_BAUD_3200000 :\n'
+                '\t\t    (packet[4] == QCA_BAUDRATE_3000000 ? BT_BAUD_HIGH : BT_BAUD);\n'
+                '\t\treturn bt_change_baud(packet, n, baud);\n'
+                '\t}',
+            ),
+        ],
+        "bixi-wcn7860-bt-ios-peri-and-3200k",
+    )
+
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage2.2"
+        env["LOADER_VERSION"] = "bixi-stage3.2d"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")
