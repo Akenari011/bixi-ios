@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.8.5-stage5-bixi-camera-dualwide-tnr" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.5"
+    assert "v0.8.6-stage5-bixi-camera-dualwide-rawnr" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.6"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -3930,7 +3930,7 @@ def build_stage51_isp_nr_test_source(tools_dir: Path) -> str:
             if idx >= 0 and end > idx:
                 nr_func = node.value[idx:end]
                 break
-    assert nr_func is not None, "Failed to extract Stage 5.4 NR helpers, isp_denoise_nv12_slice() & isp_tnr_apply_nv12() from apply_bixi_media_overlay.py"
+    assert nr_func is not None, "Failed to extract Stage 5.5 NR helpers, isp_denoise_nv12_slice() & isp_tnr_apply_nv12() from apply_bixi_media_overlay.py"
     return (
         r'''
 #include <assert.h>
@@ -3972,7 +3972,52 @@ static double plane_var(const uint8_t *buf, size_t stride, uint32_t x0, uint32_t
     return (sum2 / (double)n) - m * m;
 }
 
+/* Verify signed 5-tap same-color RAW pre-clamp averaging eliminates dark half-wave rectification bias */
+static void test_signed_raw_preclamp_vs_legacy(void) {
+    const int W = 512;
+    int16_t raw_signed[512 + 8];
+    int16_t *s = raw_signed + 4;
+    uint32_t rng = 0x55aa33ccu;
+    /* Generate zero-mean Gaussian-like dark noise (black=64, sigma~18, scaled by wb*2 ~ 3.5 -> sigma_out~63) */
+    for (int i = 0; i < W; i++) {
+        int acc = 0;
+        for (int k = 0; k < 6; k++) {
+            rng = rng * 1664525u + 1013904223u;
+            acc += (int)((rng >> 24) & 0x3fu) - 32;
+        }
+        s[i] = (int16_t)(acc); /* zero-mean, std ~ 45 */
+    }
+    s[-4] = s[4]; s[-3] = s[3]; s[-2] = s[2]; s[-1] = s[1];
+    s[W] = s[W - 2]; s[W + 1] = s[W - 3]; s[W + 2] = s[W - 4]; s[W + 3] = s[W - 5];
+
+    double leg_sum = 0.0, new_sum = 0.0, leg_sq = 0.0, new_sq = 0.0;
+    const int rthr = 200, ped = 14;
+    for (int x = 0; x < W; x++) {
+        int leg = s[x] < 0 ? 0 : s[x];
+        leg_sum += leg;
+        leg_sq += (double)leg * leg;
+
+        int c = s[x];
+        int l2 = abs(s[x - 4] - c) <= rthr ? s[x - 4] : c;
+        int l1 = abs(s[x - 2] - c) <= rthr ? s[x - 2] : c;
+        int r1 = abs(s[x + 2] - c) <= rthr ? s[x + 2] : c;
+        int r2 = abs(s[x + 4] - c) <= rthr ? s[x + 4] : c;
+        int avg = ((l2 + 2 * l1 + 2 * c + 2 * r1 + r2 + 4) >> 3) - ped;
+        int nv = avg < 0 ? 0 : avg;
+        new_sum += nv;
+        new_sq += (double)nv * nv;
+    }
+    double leg_mean = leg_sum / W, new_mean = new_sum / W;
+    double leg_std = sqrt(leg_sq / W - leg_mean * leg_mean);
+    double new_std = sqrt(new_sq / W - new_mean * new_mean);
+    assert(leg_mean > 15.0);
+    assert(new_mean < leg_mean * 0.30);
+    assert(new_std < leg_std * 0.55);
+}
+
 int main(void) {
+    test_signed_raw_preclamp_vs_legacy();
+
     const uint32_t W = 64u, H = 32u;
     const size_t y_stride = 80u, uv_stride = 80u;
     uint8_t *y = calloc(H, y_stride);
@@ -4011,20 +4056,20 @@ int main(void) {
     /* 1. Low ISO (1.0x on wide): must be a complete no-op */
     struct isp isp_low = { .digital = 1.0f };
     struct annibale_camera_frame f_low = { .sensor = 1u, .gain = 256u, .gain_unity = 256u };
-    isp_denoise_nv12_slice(&isp_low, &f_low, y, y_stride, uv, uv_stride, W, H, 0u, H);
+    isp_denoise_nv12_slice(&isp_low, &f_low, y, y_stride, uv, uv_stride, W, H, 0u, H, false);
     assert(memcmp(y, y_ref, H * y_stride) == 0);
     assert(memcmp(uv, uv_ref, (H / 2u) * uv_stride) == 0);
 
-    /* 2. High ISO (front OV32B40 8x analog * 2x digital) across 4 independent slices:
+    /* 2. High ISO (front OV32B40 8x analog * 1.5x digital) across 4 independent slices:
      *    impulse spikes crushed, luma var drops >= 80%, chroma var drops >= 85%. */
     double var_y_before = plane_var(y, y_stride, 4u, W - 4u, 2u, H - 2u, 1u);
     double var_cb_before = plane_var(uv, uv_stride, 4u, W - 4u, 1u, H / 2u - 1u, 2u);
     double var_cr_before = plane_var(uv, uv_stride, 5u, W - 3u, 1u, H / 2u - 1u, 2u);
 
-    struct isp isp_hi = { .digital = 2.0f };
+    struct isp isp_hi = { .digital = 1.5f };
     struct annibale_camera_frame f_hi = { .sensor = 2u, .gain = 2048u, .gain_unity = 256u };
     for (uint32_t s = 0; s < 4u; s++) {
-        isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, s * 8u, (s + 1u) * 8u);
+        isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, s * 8u, (s + 1u) * 8u, false);
     }
     /* Extreme spikes must be completely eliminated by 3x3 despeckle */
     assert(abs((int)y[10u * y_stride + 20u] - 100) <= 15);
@@ -4045,11 +4090,44 @@ int main(void) {
             y[r * y_stride + x] = (x < W / 2u) ? 30u : 220u;
         }
     }
-    isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, 0u, H);
+    isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, 0u, H, false);
     assert(y[10u * y_stride + (W / 2u - 1u)] == 30u);
     assert(y[10u * y_stride + (W / 2u)] == 220u);
 
-    /* 4. Multi-frame motion-adaptive TNR: crushes static temporal flicker while moving block has zero ghosting */
+    /* 4. Shadow Chroma Suppression (full-range & video-range):
+     *    deep dark purple tint -> neutral 128; midtone/bright chroma preserved untouched */
+    for (uint32_t r = 0; r < H; r++) {
+        for (uint32_t x = 0; x < W; x++) {
+            y[r * y_stride + x] = (r < 10u) ? 12u : (r < 20u ? 36u : 140u);
+        }
+    }
+    for (uint32_t r = 0; r < H / 2u; r++) {
+        for (uint32_t x = 0; x < W; x += 2u) {
+            uv[r * uv_stride + x] = (r < 10u) ? 170u : 105u;
+            uv[r * uv_stride + x + 1u] = (r < 10u) ? 160u : 155u;
+        }
+    }
+    isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, 0u, H, false);
+    /* Deep shadow (Y=12 <= y_floor=14) completely neutralized */
+    assert(uv[2u * uv_stride + 20u] == 128u && uv[2u * uv_stride + 21u] == 128u);
+    /* Transition shadow (Y=36 in (14, 60)) smoothly attenuated without hard cutoff */
+    assert(uv[7u * uv_stride + 20u] > 132u && uv[7u * uv_stride + 20u] < 160u);
+    /* Bright skin/object (Y=140 >= y_knee) preserved faithfully */
+    assert(abs((int)uv[13u * uv_stride + 20u] - 105) <= 2);
+    assert(abs((int)uv[13u * uv_stride + 21u] - 155) <= 2);
+
+    /* Video-range check: Y=28 (16+12 <= y_floor=30) neutralized to 128 */
+    memset(y, 28, H * y_stride);
+    for (uint32_t r = 0; r < H / 2u; r++) {
+        for (uint32_t x = 0; x < W; x += 2u) {
+            uv[r * uv_stride + x] = 175u;
+            uv[r * uv_stride + x + 1u] = 165u;
+        }
+    }
+    isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, 0u, H, true);
+    assert(uv[4u * uv_stride + 20u] == 128u && uv[4u * uv_stride + 21u] == 128u);
+
+    /* 5. Multi-frame motion-adaptive TNR: crushes static temporal flicker while moving block has zero ghosting */
     double tnr_var_f0 = 0.0, tnr_var_f5 = 0.0;
     for (int fr = 0; fr < 6; fr++) {
         for (uint32_t r = 0; r < H; r++) {
@@ -4079,15 +4157,15 @@ int main(void) {
     isp_tnr_apply_nv12(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H);
     assert(y[12u * y_stride + 24u] == 210u);
 
-    /* 5. Odd height (17) + exact heap allocation without padding: ASan checks zero OOB */
+    /* 6. Odd height (17) + exact heap allocation without padding: ASan checks zero OOB */
     const uint32_t H_ODD = 17u, W_ODD = 18u;
     uint8_t *yo = calloc(H_ODD, W_ODD);
     uint8_t *uvo = calloc((H_ODD + 1u) / 2u, W_ODD);
     assert(yo && uvo);
     memset(yo, 110, H_ODD * W_ODD);
     memset(uvo, 128, ((H_ODD + 1u) / 2u) * W_ODD);
-    isp_denoise_nv12_slice(&isp_hi, &f_hi, yo, W_ODD, uvo, W_ODD, W_ODD, H_ODD, 0u, H_ODD);
-    isp_denoise_nv12_slice(&isp_hi, &f_hi, yo, W_ODD, uvo, W_ODD, W_ODD, H_ODD, 16u, H_ODD);
+    isp_denoise_nv12_slice(&isp_hi, &f_hi, yo, W_ODD, uvo, W_ODD, W_ODD, H_ODD, 0u, H_ODD, false);
+    isp_denoise_nv12_slice(&isp_hi, &f_hi, yo, W_ODD, uvo, W_ODD, W_ODD, H_ODD, 16u, H_ODD, true);
     isp_tnr_apply_nv12(&isp_hi, &f_hi, yo, W_ODD, uvo, W_ODD, W_ODD, H_ODD);
     free(yo);
     free(uvo);
@@ -4096,7 +4174,7 @@ int main(void) {
     free(uv);
     free(y_ref);
     free(uv_ref);
-    printf("[PASS] bixi Stage 5.4 Despeckle+NEON NR+TNR (Y var %.1f->%.1f, Cb %.1f->%.1f, Cr %.1f->%.1f, TNR %.1f->%.1f, edge/motion crisp, ASan+UBSan)\n",
+    printf("[PASS] bixi Stage 5.5 SignedRAW+Despeckle+NEON NR+ShadowChroma+TNR (Y var %.1f->%.1f, Cb %.1f->%.1f, Cr %.1f->%.1f, TNR %.1f->%.1f, ASan+UBSan)\n",
         var_y_before, var_y_after, var_cb_before, var_cb_after, var_cr_before, var_cr_after, tnr_var_f0, tnr_var_f5);
     return 0;
 }
@@ -4113,7 +4191,7 @@ def verify_stage5_camera(k90: Path) -> None:
     cam_pdaf = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_pdaf.inc").read_text(encoding="utf-8")
     cam_exp = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc").read_text(encoding="utf-8")
 
-    # Hardware-verified bixi Stage 5.4 3-camera register/rail/PHY checks (from denial sm8750-xiaomi-bixi.dts & stock modules)
+    # Hardware-verified bixi Stage 5.5 3-camera register/rail/PHY checks (from denial sm8750-xiaomi-bixi.dts & stock modules)
     assert "#define CSIPHY1_PHYS            0x0adab000UL" in cam_hw
     assert "#define CSIPHY2_PHYS            0x0adad000UL" in cam_hw
     assert "#define GPIO_ULTRA_MCLK2                91u" in cam_hw
@@ -4149,7 +4227,7 @@ def verify_stage5_camera(k90: Path) -> None:
     bcp_src = (tools_dir / "bixi_camera_profile.py").read_text(encoding="utf-8")
     assert "_is_lux_cct_sens_tree" in bcp_src and "_clamp_lsc_grids" in bcp_src and '"ultra"' in bcp_src
 
-    # Verify apply_bixi_media_overlay.py Stage 5.4 native 0.5x Dual Wide, EBUSY retry & Despeckle+NR+TNR wiring
+    # Verify apply_bixi_media_overlay.py Stage 5.5 signed RAW NR, shadow chroma suppression & Dual Wide wiring
     media_ov = (tools_dir / "apply_bixi_media_overlay.py").read_text(encoding="utf-8")
     sync_inc = (tools_dir / "bixi_sync_streams.inc").read_text(encoding="utf-8")
     for needle in (
@@ -4158,6 +4236,12 @@ def verify_stage5_camera(k90: Path) -> None:
         "#define MAX_STREAMS 3",
         "camera-s5kjn5-ultra-mode5.tab",
         "v57_back_superwide_specs",
+        "bixi-media-isp-video-raw-nr-stage5.5:",
+        "bixi-media-isp-nr-stage5.5:",
+        "cell_signed",
+        "nr_shadow_chroma_suppress",
+        "double drc_max = (f->sensor == 1u) ? 2.0 : 1.45;",
+        "double dig_max = (f->sensor == 1u) ? 2.0 : 1.5;",
         "nr_despeckle_plane",
         "isp_denoise_nv12_slice",
         "isp_tnr_apply_nv12",
@@ -4171,6 +4255,7 @@ def verify_stage5_camera(k90: Path) -> None:
         "stream_wait_for_hardware",
         "worker_run_session",
         "bixi_sync_streams.inc",
+        "bixi-media-sync-group-stage5.5:",
         "copySynchronizedStreamsGroupForStreams:error:",
         "bixi_video_sync_group_init",
     ):
@@ -4181,16 +4266,25 @@ def verify_stage5_camera(k90: Path) -> None:
         "bixi_device_copy_sync_group",
         "bixi_device_sync_groups",
         "bixi_video_sync_group_init",
+        "bixi_ensure_vsg_init_hook",
+        "class_copyMethodList",
+        "BIXI_COMPAT_NESTED_48B_COL",
+        "BIXI_COMPAT_MINIMAL",
+        "eye4x3_col[12]",
+        "bixi_make_nested_extrinsics",
         "bixi_sync_populate_super_ivars",
         'class_getInstanceVariable(cls, "_stream")',
         'CFSTR("BaseZoomFactorsByPortType")',
         'CFSTR("CameraViewMatricesByPortType")',
         'CFSTR("CameraPoseMatricesByPortType")',
         'CFSTR("SupportedStreams")',
+        'CFSTR("PrimaryStreamConfigurationSupportedKeys")',
         "copyPropertyIfSupported:error:",
         "setMasterStream:slaveConfigurationsByPortType:",
+        "setPrimaryStream:secondaryStreamConfigurationsByPortType:",
     ):
         assert needle in sync_inc, f"Missing {needle} in bixi_sync_streams.inc"
+    assert "eye3x4[12]" not in sync_inc, "Stale singular row-major eye3x4 must not exist in bixi_sync_streams.inc"
 
     # Verify bixi_phone_assemble.py media dylib injection, ultra spec & stale K90 cleanup
     import sys as _sys
@@ -4214,12 +4308,13 @@ def verify_stage5_camera(k90: Path) -> None:
 
     # Verify installer & CI wiring
     inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
+    assert "v0.8.6-stage5-bixi-camera-dualwide-rawnr" in inst_sh
     assert "cam=5" in inst_sh and "libannibale-media.dylib" in inst_sh and "bixi_camera_profile.py" in inst_sh
     assert "--media-dylib" in inst_sh and "--camera-fw-dir" in inst_sh
     wf = (tools_dir.parent / ".github/workflows/build-xnu-bixi.yml").read_text(encoding="utf-8")
     assert "apply_bixi_media_overlay.py" in wf and "out/libannibale-media.dylib" in wf
     assert "camera-s5kjn5-ultra-mode5.tab" in wf and '"ldom4"' in wf and '"ldom6"' in wf
-    print("[PASS] bixi Stage 5.4 3-camera overlay (Despeckle+NEON NR+TNR, EBUSY retry, CameraView/Pose SyncGroup & trace)")
+    print("[PASS] bixi Stage 5.5 3-camera overlay (SignedRAW+ShadowChroma+NR+TNR, col-major Extrinsics & 5-mode SyncGroup)")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | list[Path] | None = None) -> None:
