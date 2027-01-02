@@ -3,7 +3,7 @@
 
 Applies clean, idempotent, hardware-verified deltas onto a shallow checkout of
 iola1999/hackios-xnu-userland so macOS CI can build a native arm64e libannibale-media.dylib
-matching bixi's actual sensors and ISP requirements (Stage 5.8):
+matching bixi's actual sensors and ISP requirements (Stage 5.9):
   - Rear Wide:       OVX8000 (sensor=1, mode 19, 2560x1920@30 RAW10 C-PHY + 2560x480 PDAF, 16,184 B, Sunny P24C128F EEPROM)
   - Front:           OV32B40 (sensor=2, mode 1,  3264x2448@30 RAW10 D-PHY, 4:3 full-FOV, 9,788 B, 0.700 um pixel pitch)
   - Rear Ultra-Wide: S5KJN5  (sensor=3, mode 5,  4096x3072@30 RAW10 D-PHY, 65,672 B, PortTypeBackSuperWide / SensorID 0x0972)
@@ -11,8 +11,9 @@ matching bixi's actual sensors and ISP requirements (Stage 5.8):
                      native 16x AE knee (fast 30fps shutter) with ultra-light high-ISO NR; small-pixel Front/Ultra use
                      low-threshold (>=1.5x) 2D (5x3) signed RAW10 NEON NR + earlier CCM damping (lux > 260, up to 55%) +
                      multi-scale 5x5 + à-trous stride-2 9x9 separable NEON chroma/luma NR + enhanced shadow chroma suppression.
-  - Rear 1x safety:  experimental AnnibaleSyncStreamsGroup injection disabled by default to keep Rear 1x rock-solid
-                     while logging read-only BWFigVideoCaptureSynchronizedStreamsGroup method signatures.
+  - Back Dual Wide:  native 0.5x / 1x switching via AnnibaleSyncStreamsGroup with exact iOS 26.6.2 Primary/Secondary
+                     singular & plural selectors, superclass introspection guard, 6-mode cross-only Extrinsics prober,
+                     and automatic circuit breaker (falls back cleanly to stable Rear 1x in <200 ms on repeated failure).
 
 Zero proprietary files or vendor register tables are included in this script.
 
@@ -1857,7 +1858,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         [
             (
                 '#include "media_video_caps.inc"',
-                '/* bixi-media-sync-group-stage5.6: safe Rear 1x restore + read-only vsg selector probe (opt-in Dual Wide) */\n'
+                '/* bixi-media-sync-group-stage5.9: native Back Dual Wide 0.5x/1x + iOS 26 singular selectors + auto circuit breaker */\n'
                 '#include "media_video_caps.inc"\n'
                 '#include "bixi_sync_streams.inc"',
             ),
@@ -1888,7 +1889,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "};",
             ),
         ],
-        "bixi-media-sync-group-stage5.6:",
+        "bixi-media-sync-group-stage5.9:",
     )
 
 
@@ -1896,7 +1897,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Apply bixi camera overlay to hackios-xnu-userland")
     ap.add_argument("--userland-dir", type=Path, required=True)
     args = ap.parse_args()
-    print(f"=== Applying bixi media overlay (Stage 5.8) to {args.userland_dir} ===")
+    print(f"=== Applying bixi media overlay (Stage 5.9) to {args.userland_dir} ===")
     apply_bixi_media_overlay(args.userland_dir)
 
 

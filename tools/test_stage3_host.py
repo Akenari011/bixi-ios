@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.8.9-stage5-bixi-front-mode1-multiscale-nr" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.9"
+    assert "v0.9.0-stage5-bixi-dual-wide-05x" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.9.0"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -4302,7 +4302,7 @@ def verify_stage5_camera(k90: Path) -> None:
         "stream_wait_for_hardware",
         "worker_run_session",
         "bixi_sync_streams.inc",
-        "bixi-media-sync-group-stage5.6:",
+        "bixi-media-sync-group-stage5.9:",
         "copySynchronizedStreamsGroupForStreams:error:",
         "bixi_video_sync_group_init",
     ):
@@ -4311,16 +4311,22 @@ def verify_stage5_camera(k90: Path) -> None:
     for needle in (
         "AnnibaleSyncStreamsGroup",
         "bixi_dual_wide_enabled",
-        "bixi_enable_dual_wide",
+        "BIXI_DUAL_DISABLE_FLAG",
+        "BIXI_DUAL_TRIPPED_FLAG",
+        "bixi_trip_dual_circuit_breaker",
         "bixi_capture_device_init",
         "bixi_device_copy_sync_group",
         "bixi_device_sync_groups",
         "bixi_video_sync_group_init",
         "bixi_ensure_vsg_init_hook",
         "class_copyMethodList",
+        "class_copyIvarList",
+        "bixi_sync_unhandled_ret_zero",
+        "BIXI_COMPAT_CROSS_48B_COL",
         "BIXI_COMPAT_NESTED_48B_COL",
         "BIXI_COMPAT_MINIMAL",
         "eye4x3_col[12]",
+        "bixi_make_cross_extrinsics",
         "bixi_make_nested_extrinsics",
         "bixi_sync_populate_super_ivars",
         'class_getInstanceVariable(cls, "_stream")',
@@ -4329,9 +4335,15 @@ def verify_stage5_camera(k90: Path) -> None:
         'CFSTR("CameraPoseMatricesByPortType")',
         'CFSTR("SupportedStreams")',
         'CFSTR("PrimaryStreamConfigurationSupportedKeys")',
+        'CFSTR("SecondaryStreamConfigurationByPortType")',
         "copyPropertyIfSupported:error:",
+        "setMasterStream:slaveConfigurationByPortType:",
         "setMasterStream:slaveConfigurationsByPortType:",
+        "setPrimaryStream:secondaryStreamConfigurationByPortType:",
         "setPrimaryStream:secondaryStreamConfigurationsByPortType:",
+        "setCameraControlsPrimaryStream:",
+        "defaultSynchronizationMaster",
+        "synchronizationPrimaryStream",
     ):
         assert needle in sync_inc, f"Missing {needle} in bixi_sync_streams.inc"
     assert "eye3x4[12]" not in sync_inc, "Stale singular row-major eye3x4 must not exist in bixi_sync_streams.inc"
@@ -4360,14 +4372,14 @@ def verify_stage5_camera(k90: Path) -> None:
 
     # Verify installer & CI wiring
     inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.8.9-stage5-bixi-front-mode1-multiscale-nr" in inst_sh
+    assert "v0.9.0-stage5-bixi-dual-wide-05x" in inst_sh
     assert "cam=5" in inst_sh and "libannibale-media.dylib" in inst_sh and "bixi_camera_profile.py" in inst_sh
     assert "--media-dylib" in inst_sh and "--camera-fw-dir" in inst_sh
     wf = (tools_dir.parent / ".github/workflows/build-xnu-bixi.yml").read_text(encoding="utf-8")
     assert "apply_bixi_media_overlay.py" in wf and "out/libannibale-media.dylib" in wf
     assert "camera-ov32b40-front-mode1.tab" in wf and "camera-s5kjn5-ultra-mode5.tab" in wf
     assert '"ldom4"' in wf and '"ldom6"' in wf
-    print("[PASS] bixi Stage 5.8 3-camera overlay (Front mode 1 3264x2448 + Multiscale À-Trous 9x9 NR + crisp Rear 1x)")
+    print("[PASS] bixi Stage 5.9 3-camera overlay (Native Back Dual Wide 0.5x/1x + iOS 26 singular selectors + auto circuit breaker)")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | list[Path] | None = None) -> None:
