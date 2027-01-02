@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.8.6-stage5-bixi-camera-dualwide-rawnr" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.6"
+    assert "v0.8.7-stage5-bixi-camera-1x-restore-2dnr" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.7"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -4094,6 +4094,20 @@ int main(void) {
     assert(y[10u * y_stride + (W / 2u - 1u)] == 30u);
     assert(y[10u * y_stride + (W / 2u)] == 220u);
 
+    /* 3b. Medium-frequency 2x2/4px wide grain patches (front OV32B40 high-ISO demosaic texture):
+     *     5x5 separable luma NR must crush variance by >= 80% while preserving crisp edges above. */
+    for (uint32_t r = 0; r < H; r++) {
+        for (uint32_t x = 0; x < W; x++) {
+            uint32_t bx = x / 2u, by = r / 2u;
+            int patch = (((bx + by) & 1u) ? 18 : -18);
+            y[r * y_stride + x] = (uint8_t)(100 + patch);
+        }
+    }
+    double var_patch_before = plane_var(y, y_stride, 4u, W - 4u, 4u, H - 4u, 1u);
+    isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, 0u, H, false);
+    double var_patch_after = plane_var(y, y_stride, 4u, W - 4u, 4u, H - 4u, 1u);
+    assert(var_patch_after < var_patch_before * 0.20);
+
     /* 4. Shadow Chroma Suppression (full-range & video-range):
      *    deep dark purple tint -> neutral 128; midtone/bright chroma preserved untouched */
     for (uint32_t r = 0; r < H; r++) {
@@ -4108,15 +4122,15 @@ int main(void) {
         }
     }
     isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, 0u, H, false);
-    /* Deep shadow (Y=12 <= y_floor=14) completely neutralized */
+    /* Deep shadow (Y=12 <= y_floor=16) completely neutralized */
     assert(uv[2u * uv_stride + 20u] == 128u && uv[2u * uv_stride + 21u] == 128u);
-    /* Transition shadow (Y=36 in (14, 60)) smoothly attenuated without hard cutoff */
+    /* Transition shadow (Y=36 in (16, 72)) smoothly attenuated without hard cutoff */
     assert(uv[7u * uv_stride + 20u] > 132u && uv[7u * uv_stride + 20u] < 160u);
     /* Bright skin/object (Y=140 >= y_knee) preserved faithfully */
     assert(abs((int)uv[13u * uv_stride + 20u] - 105) <= 2);
     assert(abs((int)uv[13u * uv_stride + 21u] - 155) <= 2);
 
-    /* Video-range check: Y=28 (16+12 <= y_floor=30) neutralized to 128 */
+    /* Video-range check: Y=28 (16+12 <= y_floor=32) neutralized to 128 */
     memset(y, 28, H * y_stride);
     for (uint32_t r = 0; r < H / 2u; r++) {
         for (uint32_t x = 0; x < W; x += 2u) {
@@ -4174,8 +4188,8 @@ int main(void) {
     free(uv);
     free(y_ref);
     free(uv_ref);
-    printf("[PASS] bixi Stage 5.5 SignedRAW+Despeckle+NEON NR+ShadowChroma+TNR (Y var %.1f->%.1f, Cb %.1f->%.1f, Cr %.1f->%.1f, TNR %.1f->%.1f, ASan+UBSan)\n",
-        var_y_before, var_y_after, var_cb_before, var_cb_after, var_cr_before, var_cr_after, tnr_var_f0, tnr_var_f5);
+    printf("[PASS] bixi Stage 5.6 2D-RAW+Despeckle+5x5-Luma-NR+ShadowChroma+TNR (Y var %.1f->%.1f, 4px-grain %.1f->%.1f, Cb %.1f->%.1f, Cr %.1f->%.1f, TNR %.1f->%.1f, ASan+UBSan)\n",
+        var_y_before, var_y_after, var_patch_before, var_patch_after, var_cb_before, var_cb_after, var_cr_before, var_cr_after, tnr_var_f0, tnr_var_f5);
     return 0;
 }
 '''
@@ -4191,7 +4205,7 @@ def verify_stage5_camera(k90: Path) -> None:
     cam_pdaf = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_pdaf.inc").read_text(encoding="utf-8")
     cam_exp = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc").read_text(encoding="utf-8")
 
-    # Hardware-verified bixi Stage 5.5 3-camera register/rail/PHY checks (from denial sm8750-xiaomi-bixi.dts & stock modules)
+    # Hardware-verified bixi Stage 5.6 3-camera register/rail/PHY checks (from denial sm8750-xiaomi-bixi.dts & stock modules)
     assert "#define CSIPHY1_PHYS            0x0adab000UL" in cam_hw
     assert "#define CSIPHY2_PHYS            0x0adad000UL" in cam_hw
     assert "#define GPIO_ULTRA_MCLK2                91u" in cam_hw
@@ -4227,7 +4241,7 @@ def verify_stage5_camera(k90: Path) -> None:
     bcp_src = (tools_dir / "bixi_camera_profile.py").read_text(encoding="utf-8")
     assert "_is_lux_cct_sens_tree" in bcp_src and "_clamp_lsc_grids" in bcp_src and '"ultra"' in bcp_src
 
-    # Verify apply_bixi_media_overlay.py Stage 5.5 signed RAW NR, shadow chroma suppression & Dual Wide wiring
+    # Verify apply_bixi_media_overlay.py Stage 5.6 2D signed RAW NR, 5x5 luma NR, 55% CCM damping & safe Rear 1x restore
     media_ov = (tools_dir / "apply_bixi_media_overlay.py").read_text(encoding="utf-8")
     sync_inc = (tools_dir / "bixi_sync_streams.inc").read_text(encoding="utf-8")
     for needle in (
@@ -4236,10 +4250,11 @@ def verify_stage5_camera(k90: Path) -> None:
         "#define MAX_STREAMS 3",
         "camera-s5kjn5-ultra-mode5.tab",
         "v57_back_superwide_specs",
-        "bixi-media-isp-video-raw-nr-stage5.5:",
-        "bixi-media-isp-nr-stage5.5:",
+        "bixi-media-isp-video-raw-nr-stage5.6:",
+        "bixi-media-isp-nr-stage5.6:",
         "cell_signed",
         "nr_shadow_chroma_suppress",
+        "nr_luma_5x5_pass",
         "double drc_max = (f->sensor == 1u) ? 2.0 : 1.45;",
         "double dig_max = (f->sensor == 1u) ? 2.0 : 1.5;",
         "nr_despeckle_plane",
@@ -4249,19 +4264,21 @@ def verify_stage5_camera(k90: Path) -> None:
         "nr_luma_pass",
         "errno != EBUSY",
         "gain_knee = (f->sensor == 1u) ? 12.0 : 6.0;",
-        "bixi-media-isp-ccm-damp-stage5.3:",
+        "bixi-media-isp-ccm-damp-stage5.6:",
         "bixi-media-backing-log-stage5.3:",
         "annibale_camera_set_dual_master",
         "stream_wait_for_hardware",
         "worker_run_session",
         "bixi_sync_streams.inc",
-        "bixi-media-sync-group-stage5.5:",
+        "bixi-media-sync-group-stage5.6:",
         "copySynchronizedStreamsGroupForStreams:error:",
         "bixi_video_sync_group_init",
     ):
         assert needle in media_ov, f"Missing {needle} in apply_bixi_media_overlay.py"
     for needle in (
         "AnnibaleSyncStreamsGroup",
+        "bixi_dual_wide_enabled",
+        "bixi_enable_dual_wide",
         "bixi_capture_device_init",
         "bixi_device_copy_sync_group",
         "bixi_device_sync_groups",
@@ -4308,13 +4325,13 @@ def verify_stage5_camera(k90: Path) -> None:
 
     # Verify installer & CI wiring
     inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.8.6-stage5-bixi-camera-dualwide-rawnr" in inst_sh
+    assert "v0.8.7-stage5-bixi-camera-1x-restore-2dnr" in inst_sh
     assert "cam=5" in inst_sh and "libannibale-media.dylib" in inst_sh and "bixi_camera_profile.py" in inst_sh
     assert "--media-dylib" in inst_sh and "--camera-fw-dir" in inst_sh
     wf = (tools_dir.parent / ".github/workflows/build-xnu-bixi.yml").read_text(encoding="utf-8")
     assert "apply_bixi_media_overlay.py" in wf and "out/libannibale-media.dylib" in wf
     assert "camera-s5kjn5-ultra-mode5.tab" in wf and '"ldom4"' in wf and '"ldom6"' in wf
-    print("[PASS] bixi Stage 5.5 3-camera overlay (SignedRAW+ShadowChroma+NR+TNR, col-major Extrinsics & 5-mode SyncGroup)")
+    print("[PASS] bixi Stage 5.6 3-camera overlay (2D-RAW+5x5-Luma-NR+55%-CCM+ShadowChroma+TNR & safe Rear 1x restore)")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | list[Path] | None = None) -> None:

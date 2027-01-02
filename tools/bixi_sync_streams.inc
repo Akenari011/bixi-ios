@@ -1226,8 +1226,14 @@ bixi_video_sync_group_init(id self, SEL selector, id sync_group, id active_strea
 	return res;
 }
 
+static bool
+bixi_dual_wide_enabled(void)
+{
+	return access("/private/var/tmp/bixi_enable_dual_wide", F_OK) == 0;
+}
+
 static void
-bixi_ensure_vsg_init_hook(void)
+bixi_ensure_vsg_init_hook(bool install_hook)
 {
 	static bool checked;
 	if (checked) {
@@ -1237,10 +1243,6 @@ bixi_ensure_vsg_init_hook(void)
 	Class cls = objc_getClass("BWFigVideoCaptureSynchronizedStreamsGroup");
 	if (cls == NULL) {
 		say("annibale: syncgroup: BWFigVideoCaptureSynchronizedStreamsGroup class missing\n");
-		return;
-	}
-	if (original_bixi_video_sync_group_init != NULL) {
-		say("annibale: syncgroup: vsg_init static hook active\n");
 		return;
 	}
 	unsigned int count = 0;
@@ -1255,7 +1257,7 @@ bixi_ensure_vsg_init_hook(void)
 			if (*p == ':') colons++;
 		}
 		say("annibale: syncgroup: discovered vsg selector '%s' (args=%u)\n", sname, colons);
-		if (colons == 6u && original_bixi_video_sync_group_init == NULL) {
+		if (install_hook && colons == 6u && original_bixi_video_sync_group_init == NULL) {
 			original_bixi_video_sync_group_init = method_setImplementation(mlist[i], (IMP)bixi_video_sync_group_init);
 			say("annibale: syncgroup: dynamically hooked '%s'\n", sname);
 		}
@@ -1272,7 +1274,23 @@ bixi_capture_device_init(id self, SEL selector, void *fig_device, id device_id)
 		return nil;
 	}
 	bixi_sync_init_syms();
-	bixi_ensure_vsg_init_hook();
+	bool want_dual = bixi_dual_wide_enabled();
+	bixi_ensure_vsg_init_hook(want_dual);
+	if (!want_dual) {
+		static bool logged_ro;
+		if (!logged_ro) {
+			logged_ro = true;
+			char s_mc[48], s_mck[48], s_mk0[48], s_mk1[48];
+			bixi_cfstr_cstr(bixi_syms.prop_master_config, s_mc, sizeof(s_mc));
+			bixi_cfstr_cstr(bixi_syms.prop_master_config_keys, s_mck, sizeof(s_mck));
+			bixi_cfstr_cstr(bixi_syms.mk_master, s_mk0, sizeof(s_mk0));
+			bixi_cfstr_cstr(bixi_syms.mk_slaves_by_port, s_mk1, sizeof(s_mk1));
+			say("annibale: media: Back Dual Wide SyncGroup gated off (stable 1x Back Camera active; dlsym=%u/%u mc='%s' mck='%s' mk='%s','%s')\n",
+			    bixi_syms.dlsym_hits, bixi_syms.dlsym_hits + bixi_syms.fallback_hits,
+			    s_mc, s_mck, s_mk0, s_mk1);
+		}
+		return obj;
+	}
 	CFArrayRef streams = ((CFArrayRef (*)(id, SEL))objc_msgSend)(obj, sel_registerName("streams"));
 	if (streams == NULL) {
 		return obj;
