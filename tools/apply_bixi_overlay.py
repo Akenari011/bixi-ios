@@ -6824,7 +6824,7 @@ svc_tzsc_start(void)
                 "#define CAMCC_PHY3_TIMER_CMD     0x10064u\n"
                 "#define CAMCC_PHY3_TIMER_CBCR    0x1007cu\n"
                 "#define CAMCC_PHY3_RX_CBCR       0x10080u",
-                "/* bixi-stage5.1-camera-clock: Wide=CSIPHY1 (0x10024/3c/40), Ultra=CSIPHY2 (0x10044/5c/60), Front=CSIPHY4 */\n"
+                "/* bixi-stage5.10-camera-clock: Wide=CSIPHY1 (0x10024/3c/40), Ultra=CSIPHY2 (0x10044/5c/60, 400MHz), Front=CSIPHY4 */\n"
                 "#define CAMCC_PHY1_TIMER_CMD     0x10024u\n"
                 "#define CAMCC_PHY1_TIMER_CBCR    0x1003cu\n"
                 "#define CAMCC_PHY1_RX_CBCR       0x10040u\n"
@@ -6836,14 +6836,94 @@ svc_tzsc_start(void)
                 "#define CAMCC_PHY3_RX_CBCR       0x10080u",
             ),
             (
+                "static uint32_t\n"
+                "cam_native_rx_level(void)\n"
+                "{\n"
+                "\tuint64_t previous = 0;\n"
+                "\tfor (uint32_t level = 1; level <= 3; level++) {\n"
+                "\t\tuint32_t offset = CAM_CRM_C + CAM_CRM_RX_VCD * CAM_CRM_VCD_STRIDE +\n"
+                "\t\t    level * CAM_CRM_LEVEL_STRIDE;\n"
+                "\t\tuint32_t config = reg_rd(cam_crm_base, offset + 0x150u);\n"
+                "\t\tuint32_t packed = reg_rd(cam_crm_base, offset + 0x154u);\n"
+                "\t\tuint32_t source = (config >> 8) & 7u;\n"
+                "\t\tif (config == UINT32_MAX || packed == UINT32_MAX || source != 1u ||\n"
+                "\t\t    (config & (3u << 12)) != 0) {\n"
+                "\t\t\treturn 0;\n"
+                "\t\t}\n"
+                "\t\tuint32_t l = packed & 0xffu, alpha = packed >> 16;\n"
+                "\t\tuint64_t parent = l != 0 ? 19200000ULL * l +\n"
+                "\t\t    (19200000ULL * alpha >> 16) : 1200000000ULL;\n"
+                "\t\tuint64_t rate = parent * 2u / ((config & 0x1fu) + 1u);\n"
+                "\t\tif (rate <= previous) {\n"
+                "\t\t\treturn 0;\n"
+                "\t\t}\n"
+                "\t\tif (rate >= 266666666ULL) {\n"
+                "\t\t\treturn level;\n"
+                "\t\t}\n"
+                "\t\tprevious = rate;\n"
+                "\t}\n"
+                "\treturn 0;\n"
+                "}",
+                "static uint32_t\n"
+                "cam_native_rx_level(void)\n"
+                "{\n"
+                "\tbool ultra = (cam_profile != NULL && cam_profile->sensor == 3u);\n"
+                "\t/* S5KJN5 4-lane D-PHY runs at 2496 Mbps/lane (312 MHz byte_clk) -> needs 400 MHz cphy_rx. */\n"
+                "\tuint64_t target = ultra ? 399000000ULL : 266666666ULL;\n"
+                "\tuint64_t previous = 0;\n"
+                "\tuint32_t best_level = 0;\n"
+                "\tfor (uint32_t level = 1; level <= 3; level++) {\n"
+                "\t\tuint32_t offset = CAM_CRM_C + CAM_CRM_RX_VCD * CAM_CRM_VCD_STRIDE +\n"
+                "\t\t    level * CAM_CRM_LEVEL_STRIDE;\n"
+                "\t\tuint32_t config = reg_rd(cam_crm_base, offset + 0x150u);\n"
+                "\t\tuint32_t packed = reg_rd(cam_crm_base, offset + 0x154u);\n"
+                "\t\tuint32_t source = (config >> 8) & 7u;\n"
+                "\t\tif (config == UINT32_MAX || packed == UINT32_MAX || source != 1u ||\n"
+                "\t\t    (config & (3u << 12)) != 0) {\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t\tuint32_t l = packed & 0xffu, alpha = packed >> 16;\n"
+                "\t\tuint64_t parent = l != 0 ? 19200000ULL * l +\n"
+                "\t\t    (19200000ULL * alpha >> 16) : 1200000000ULL;\n"
+                "\t\tuint64_t rate = parent * 2u / ((config & 0x1fu) + 1u);\n"
+                "\t\tif (rate <= previous) {\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t\tbest_level = level;\n"
+                "\t\tif (rate >= target) {\n"
+                "\t\t\tif (ultra) {\n"
+                "\t\t\t\tsay(\"ultra cphy_rx CRM level=%u rate=%llu Hz\\n\",\n"
+                "\t\t\t\t    level, (unsigned long long)rate);\n"
+                "\t\t\t}\n"
+                "\t\t\treturn level;\n"
+                "\t\t}\n"
+                "\t\tprevious = rate;\n"
+                "\t}\n"
+                "\tif (ultra && best_level != 0) {\n"
+                "\t\tsay(\"ultra cphy_rx CRM fallback level=%u rate=%llu Hz\\n\",\n"
+                "\t\t    best_level, (unsigned long long)previous);\n"
+                "\t}\n"
+                "\treturn best_level;\n"
+                "}",
+            ),
+            (
                 "\tbool back = cam_profile->sensor == 1u;\n"
                 "\tcam_native_rcgs[4].command = back ? CAMCC_PHY3_TIMER_CMD : CAMCC_PHY4_TIMER_CMD;\n"
                 "\tcam_native_branches[3] = back ? CAMCC_PHY3_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR;\n"
                 "\tcam_native_branches[4] = back ? CAMCC_PHY3_RX_CBCR : CAMCC_PHY4_RX_CBCR;",
                 "\tuint32_t s = cam_profile->sensor;\n"
+                "\tuint32_t ife_div = (s == 3u) ? 5u : 8u; /* 400 MHz for S5KJN5 2496 Mbps/lane, 266.67 MHz for wide/front */\n"
+                "\tcam_native_rcgs[2].config = (1u << 20) | (1u << 8) | ife_div;\n"
+                "\tcam_native_rcgs[3].config = (1u << 20) | (1u << 8) | ife_div;\n"
                 "\tcam_native_rcgs[4].command = s == 1u ? CAMCC_PHY1_TIMER_CMD : (s == 3u ? CAMCC_PHY2_TIMER_CMD : CAMCC_PHY4_TIMER_CMD);\n"
                 "\tcam_native_branches[3] = s == 1u ? CAMCC_PHY1_TIMER_CBCR : (s == 3u ? CAMCC_PHY2_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR);\n"
                 "\tcam_native_branches[4] = s == 1u ? CAMCC_PHY1_RX_CBCR : (s == 3u ? CAMCC_PHY2_RX_CBCR : CAMCC_PHY4_RX_CBCR);",
+            ),
+            (
+                "\t/* camcc-sun's first CAMNOC RT rate is 200 MHz; BCM payload uses MHz and both valid/commit bits. */\n"
+                "\tuint32_t rt_mhz = MIN(MAX(boot_cam_rt_mhz, 100u), 600u);",
+                "\t/* camcc-sun's first CAMNOC RT rate is 200 MHz; bump ultra S5KJN5 (15 MiB @ 30fps) floor to 300 MHz. */\n"
+                "\tuint32_t rt_mhz = MIN(MAX(boot_cam_rt_mhz, s == 3u ? 300u : 100u), 600u);",
             ),
             (
                 'static bool\n'
@@ -7246,7 +7326,7 @@ svc_tzsc_start(void)
                 "\t\t}",
             ),
         ],
-        "bixi-stage5.1-camera-clock",
+        "bixi-stage5.10-camera-clock",
     )
 
     patch_file(
@@ -7257,12 +7337,51 @@ svc_tzsc_start(void)
                 "static vm_offset_t cam_phy2_base, cam_phy3_base, cam_phy4_base;",
             ),
             (
+                "static void\n"
+                "cam_native_phy_registers(vm_offset_t base, const struct cam_phy_register *table, size_t count)\n"
+                "{\n"
+                "\tfor (size_t i = 0; i < count; i++) {\n"
+                "\t\tconst struct cam_phy_register *entry = &table[i];\n"
+                "\t\tuint32_t value = entry->parameter == 4u ? cam_profile->settle_count & 0xffu :\n"
+                "\t\t    (entry->parameter == 8u ? cam_profile->settle_count >> 8 :\n"
+                "\t\t    (entry->parameter == 64u ? 0 : entry->value));\n"
+                "\t\treg_wr(base, entry->offset, value);\n"
+                "\t\tdelay_for_interval(entry->delay_us, NSEC_PER_USEC);\n"
+                "\t}\n"
+                "}",
+                "static void\n"
+                "cam_native_phy_registers(vm_offset_t base, const struct cam_phy_register *table, size_t count)\n"
+                "{\n"
+                "\t/* S5KJN5 ultra-wide (sensor=3) runs 4-lane D-PHY at 2496 Mbps/lane:\n"
+                "\t * match verified SM8750 2.5Gbps lane_regs_x1e80100 (keep 0x0094..0x0c94=0x07 by skipping\n"
+                "\t * parameter==64 SKEW_CAL clobber, and use 0x8e on data lane CTRL0 0x0000/0x0400/0x0800/0x0c00).\n"
+                "\t */\n"
+                "\tbool ultra_2p5g = (cam_profile != NULL && cam_profile->sensor == 3u);\n"
+                "\tfor (size_t i = 0; i < count; i++) {\n"
+                "\t\tconst struct cam_phy_register *entry = &table[i];\n"
+                "\t\tif (ultra_2p5g && entry->parameter == 64u) {\n"
+                "\t\t\tcontinue;\n"
+                "\t\t}\n"
+                "\t\tuint32_t value = entry->parameter == 4u ? cam_profile->settle_count & 0xffu :\n"
+                "\t\t    (entry->parameter == 8u ? cam_profile->settle_count >> 8 :\n"
+                "\t\t    (entry->parameter == 64u ? 0 : entry->value));\n"
+                "\t\tif (ultra_2p5g && entry->value == 0x8cu &&\n"
+                "\t\t    (entry->offset == 0x0000u || entry->offset == 0x0400u ||\n"
+                "\t\t     entry->offset == 0x0800u || entry->offset == 0x0c00u)) {\n"
+                "\t\t\tvalue = 0x8eu;\n"
+                "\t\t}\n"
+                "\t\treg_wr(base, entry->offset, value);\n"
+                "\t\tdelay_for_interval(entry->delay_us, NSEC_PER_USEC);\n"
+                "\t}\n"
+                "}",
+            ),
+            (
                 "\tvm_offset_t *mapping = cphy ? &cam_phy3_base : &cam_phy4_base;\n"
                 "\tif (*mapping == 0) {\n"
                 "\t\t*mapping = ml_io_map(cphy ? CSIPHY3_PHYS : CSIPHY4_PHYS,\n"
                 "\t\t    cphy ? CSIPHY3_SIZE : CSIPHY4_SIZE);\n"
                 "\t}",
-                "\t/* bixi-stage5.1-camera-phy: Wide=CSIPHY1 (C-PHY, ldof1+ldog3), Ultra=CSIPHY2 (D-PHY, ldoi3+ldog3), Front=CSIPHY4 (D-PHY, ldoi3+ldog3) */\n"
+                "\t/* bixi-stage5.10-camera-phy: Wide=CSIPHY1 (C-PHY, ldof1+ldog3), Ultra=CSIPHY2 (2.5G D-PHY, ldoi3+ldog3), Front=CSIPHY4 (D-PHY, ldoi3+ldog3) */\n"
                 "\tbool ultra = cam_profile->sensor == 3u;\n"
                 "\tvm_offset_t *mapping = cphy ? &cam_phy3_base : (ultra ? &cam_phy2_base : &cam_phy4_base);\n"
                 "\tif (*mapping == 0) {\n"
@@ -7278,7 +7397,7 @@ svc_tzsc_start(void)
                 "\tvm_offset_t base = cphy ? cam_phy3_base : (ultra ? cam_phy2_base : cam_phy4_base);",
             ),
         ],
-        "bixi-stage5.1-camera-phy",
+        "bixi-stage5.10-camera-phy",
     )
 
     patch_file(

@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.9.0-stage5-bixi-dual-wide-05x" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.9.0"
+    assert "v0.9.1-stage5-bixi-ultra-2p5g-phy-clk" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.9.1"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -4370,16 +4370,30 @@ def verify_stage5_camera(k90: Path) -> None:
         assert not (stg / "fw/camera-ovx8000-wide-mode24.tab").exists()
         assert not (stg / "fw/camera-ov20b40.isp").exists()
 
+    # Verify Stage 5.10 ultra-wide S5KJN5 400 MHz RX/IFE_LITE/CSID clocks & 2.5 Gbps D-PHY (0x8e + skip-64)
+    overlay_src = (tools_dir / "apply_bixi_overlay.py").read_text(encoding="utf-8")
+    for needle in (
+        "bixi-stage5.10-camera-clock",
+        "bixi-stage5.10-camera-phy",
+        "399000000ULL",
+        "uint32_t ife_div = (s == 3u) ? 5u : 8u;",
+        "ultra cphy_rx CRM level=%u rate=%llu Hz",
+        "bool ultra_2p5g = (cam_profile != NULL && cam_profile->sensor == 3u);",
+        "if (ultra_2p5g && entry->parameter == 64u)",
+        "value = 0x8eu;",
+    ):
+        assert needle in overlay_src, f"Missing Stage 5.10 ultra PHY/clock fix {needle!r} in apply_bixi_overlay.py"
+
     # Verify installer & CI wiring
     inst_sh = (tools_dir / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.9.0-stage5-bixi-dual-wide-05x" in inst_sh
+    assert "v0.9.1-stage5-bixi-ultra-2p5g-phy-clk" in inst_sh
     assert "cam=5" in inst_sh and "libannibale-media.dylib" in inst_sh and "bixi_camera_profile.py" in inst_sh
     assert "--media-dylib" in inst_sh and "--camera-fw-dir" in inst_sh
     wf = (tools_dir.parent / ".github/workflows/build-xnu-bixi.yml").read_text(encoding="utf-8")
     assert "apply_bixi_media_overlay.py" in wf and "out/libannibale-media.dylib" in wf
     assert "camera-ov32b40-front-mode1.tab" in wf and "camera-s5kjn5-ultra-mode5.tab" in wf
     assert '"ldom4"' in wf and '"ldom6"' in wf
-    print("[PASS] bixi Stage 5.9 3-camera overlay (Native Back Dual Wide 0.5x/1x + iOS 26 singular selectors + auto circuit breaker)")
+    print("[PASS] bixi Stage 5.10 3-camera overlay (Ultra S5KJN5 2.5G D-PHY 0x8e/skip-64 + 400MHz RX/CSID/IFE_LITE + Back Dual Wide 0.5x/1x)")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | list[Path] | None = None) -> None:
