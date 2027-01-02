@@ -3,15 +3,15 @@
 
 Applies clean, idempotent, hardware-verified deltas onto a shallow checkout of
 iola1999/hackios-xnu-userland so macOS CI can build a native arm64e libannibale-media.dylib
-matching bixi's actual sensors and ISP requirements (Stage 5.6):
+matching bixi's actual sensors and ISP requirements (Stage 5.7):
   - Rear Wide:       OVX8000 (sensor=1, mode 19, 2560x1920@30 RAW10 C-PHY + 2560x480 PDAF, 16,184 B, Sunny P24C128F EEPROM)
   - Front:           OV32B40 (sensor=2, mode 3,  3264x1836@30 RAW10 D-PHY, 9,788 B, 0.700 um pixel pitch)
   - Rear Ultra-Wide: S5KJN5  (sensor=3, mode 5,  4096x3072@30 RAW10 D-PHY, 65,672 B, PortTypeBackSuperWide / SensorID 0x0972)
-  - Software ISP NR: true 2D (5x3 = 15 same-color sites) signed RAW10 pre-clamp NEON denoising (eliminates dark
-                     half-wave rectification purple bias and vertical demosaic grain), 55% high-ISO CCM damping,
-                     reduced-preview signed multi-cell box averaging, AE digital/DRC caps for small-pixel sensors,
-                     NEON 3x3 despeckle + 5x5 chroma + 5x5 separable luma NR, shadow chroma suppression, and TNR.
-  - Rear 1x safety:  experimental AnnibaleSyncStreamsGroup injection disabled by default to restore rock-solid Rear 1x
+  - Software ISP NR: zero-ghosting single-frame spatial pipeline (unaligned IIR TNR removed to eliminate motion trails
+                     and 4.5 MB buffer / power spike); Rear Wide keeps native 16x AE knee (fast 30fps shutter) with
+                     ultra-light high-ISO NR; small-pixel Front/Ultra use 2D (5x3) signed RAW10 NEON NR + 55% CCM
+                     damping + single-pass 5x5 separable luma/chroma NR + shadow chroma suppression.
+  - Rear 1x safety:  experimental AnnibaleSyncStreamsGroup injection disabled by default to keep Rear 1x rock-solid
                      while logging read-only BWFigVideoCaptureSynchronizedStreamsGroup method signatures.
 
 Zero proprietary files or vendor register tables are included in this script.
@@ -504,30 +504,16 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         [
             (
                 "#include <sys/sysctl.h>",
-                "#include <sys/sysctl.h>\n#include <sys/time.h>\n\n"
-                "extern void isp_tnr_apply_nv12(const struct isp *isp, const struct annibale_camera_frame *f,\n"
-                "    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height);",
+                "#include <sys/sysctl.h>\n#include <sys/time.h>",
             ),
             (
                 "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : 0x0914;",
-                "\t/* bixi-media-stream-overlay-stage5.4: V57 SensorIDs (Wide=0x0904, UltraWide=0x0972, Front=0x0914) */\n"
+                "\t/* bixi-media-stream-overlay-stage5.7: V57 SensorIDs (Wide=0x0904, UltraWide=0x0972, Front=0x0914), zero-ghosting TNR off */\n"
                 "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);",
             ),
             (
                 '\t\tput(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : 0x0914));',
                 '\t\tput(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914)));',
-            ),
-            (
-                "\tapplied = mach_absolute_time();\n"
-                "\tif (job.still) {",
-                "\tapplied = mach_absolute_time();\n"
-                "\tif (!still && pf != PF_BGRA) {\n"
-                "\t\tisp_tnr_apply_nv12(isp, f,\n"
-                "\t\t    CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),\n"
-                "\t\t    CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),\n"
-                "\t\t    width, height);\n"
-                "\t}\n"
-                "\tif (job.still) {",
             ),
             (
                 '#include "camera_device_worker.inc"\n'
@@ -673,7 +659,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t}",
             ),
         ],
-        "bixi-media-stream-overlay-stage5.4:",
+        "bixi-media-stream-overlay-stage5.7:",
     )
 
     # 7. camera_formats_ios26.inc: V57/AVCaptureSession.plist AVCaptureDevices[1] ("Back Ultra Wide Camera", PortTypeBackSuperWide)
@@ -776,7 +762,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tuint16x8_t value = vqsubq_u16(sample, black);\n"
                 "\treturn vqrdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16(value, 5)), gain);\n"
                 "}",
-                "/* bixi-media-isp-video-raw-nr-stage5.6: preserve signed readout noise across 2D (5x3) RAW NR before clamp */\n"
+                "/* bixi-media-isp-video-raw-nr-stage5.7: preserve signed readout noise across 2D (5x3) RAW NR before clamp */\n"
                 "static inline int16x8_t\n"
                 "video_raw8(uint8x8_t hi, uint8x8_t lo, uint16x8_t black, int16x8_t gain)\n"
                 "{\n"
@@ -800,8 +786,8 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tfloat dg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
                 "\tfloat eff_gain = ag * dg;\n"
                 "\tbool small_pixel = (f->sensor != 1u);\n"
-                "\tif ((small_pixel || eff_gain >= 2.0f) && w >= 6u && w <= 8184u) {\n"
-                "\t\tstatic __thread int16_t raw_tmp[8200];\n"
+                "\tif ((small_pixel || eff_gain >= 4.0f) && w >= 6u && w <= 4096u) {\n"
+                "\t\tstatic __thread int16_t raw_tmp[4112];\n"
                 "\t\tint16_t *src_row = raw_tmp + 4;\n"
                 "\t\tmemcpy(src_row, out, (size_t)w * sizeof(int16_t));\n"
                 "\t\tsrc_row[-4] = out[4];\n"
@@ -884,8 +870,8 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tfloat vdg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
                 "\tfloat veff = vag * vdg;\n"
                 "\tbool vsmall = (f->sensor != 1u);\n"
-                "\tif (vsmall && veff >= 4.0f && f->width >= 6u && f->width <= 8184u) {\n"
-                "\t\tstatic __thread int16_t raw_vbuf[6][8208];\n"
+                "\tif (vsmall && veff >= 4.0f && f->width >= 6u && f->width <= 4096u) {\n"
+                "\t\tstatic __thread int16_t raw_vbuf[6][4112];\n"
                 "\t\tint16_t *before_v = raw_vbuf[0] + 4;\n"
                 "\t\tint16_t *above_v  = raw_vbuf[1] + 4;\n"
                 "\t\tint16_t *mid_v    = raw_vbuf[2] + 4;\n"
@@ -958,7 +944,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t}",
             ),
         ],
-        "bixi-media-isp-video-raw-nr-stage5.6:",
+        "bixi-media-isp-video-raw-nr-stage5.7:",
     )
 
     patch_file(
@@ -1002,8 +988,8 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tlines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;\n"
                 "\t\tlines = steady_lines(flash, f->exposure_lines, lines, want / 16);\n"
                 "\t}",
-                "\t/* bixi-media-isp-nr-stage5.6: extend exposure earlier (6x gain knee) & cap small-pixel DRC/digital gain */\n"
-                "\tdouble gain_knee = (f->sensor == 1u) ? 12.0 : 6.0;\n"
+                "\t/* bixi-media-isp-nr-stage5.7: native 16x knee on Rear Wide (fast 30fps shutter), 8x knee on small-pixel */\n"
+                "\tdouble gain_knee = (f->sensor == 1u) ? 16.0 : 8.0;\n"
                 "\tif (want <= (double)fast * gain_knee) {\n"
                 "\t\tlines = steady_lines(flash, f->exposure_lines, want < 4 ? 4 : want < fast ? (uint32_t)want : fast, want);\n"
                 "\t} else {\n"
@@ -1480,167 +1466,65 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tfloat dg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
                 "\tfloat eff_gain = ag * dg;\n"
                 "\tbool small_pixel = (f->sensor != 1u);\n"
-                "\t/* Small-pixel front OV32B40 (0.70um) & ultra S5KJN5 (0.64um) engage full despeckle + NR earlier */\n"
-                "\tif (small_pixel) {\n"
-                "\t\teff_gain *= 1.50f;\n"
-                "\t}\n"
-                "\tif (!small_pixel && eff_gain < 1.5f) {\n"
+                "\t/* Rear Wide OVX8000 (sensor=1) is a large 1/1.55\" sensor: keep pipeline ultra-light for low power */\n"
+                "\tif (!small_pixel && eff_gain < 3.0f) {\n"
                 "\t\treturn;\n"
                 "\t}\n"
-                "\tif (small_pixel && eff_gain < 1.2f) {\n"
-                "\t\teff_gain = 1.2f;\n"
+                "\tif (small_pixel) {\n"
+                "\t\teff_gain *= 1.50f;\n"
+                "\t\tif (eff_gain < 1.2f) eff_gain = 1.2f;\n"
                 "\t}\n"
                 "\tuint32_t ur0 = r0 / 2u;\n"
                 "\tuint32_t ur1 = (r1 + 1u) / 2u;\n"
                 "\tuint32_t uv_bytes = (width + 1u) & ~1u;\n"
                 "\tif (uv != NULL && ur0 < ur1 && uv_bytes >= 10u && uv_bytes <= 8192u) {\n"
-                "\t\tif (small_pixel || eff_gain >= 2.0f) {\n"
+                "\t\tif (small_pixel) {\n"
                 "\t\t\tnr_despeckle_plane(uv, uv_stride, uv_bytes, ur0, ur1, 2u, nr_buf[0], nr_buf[1]);\n"
                 "\t\t}\n"
                 "\t\tint thr_c = (int)(22.0f + fminf(eff_gain, 32.0f) * 2.5f);\n"
                 "\t\tif (thr_c > 96) thr_c = 96;\n"
                 "\t\tnr_chroma_pass(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
                 "\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
-                "\t\tif (small_pixel || eff_gain >= 4.0f) {\n"
+                "\t\tif (small_pixel && eff_gain >= 8.0f) {\n"
                 "\t\t\tnr_chroma_pass(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
                 "\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
                 "\t\t}\n"
                 "\t}\n"
-                "\tif (y != NULL && (small_pixel || eff_gain >= 1.8f) && r1 - r0 >= 2u) {\n"
-                "\t\tif (small_pixel || eff_gain >= 2.0f) {\n"
+                "\tif (y != NULL && (small_pixel || eff_gain >= 4.0f) && r1 - r0 >= 2u) {\n"
+                "\t\tif (small_pixel) {\n"
                 "\t\t\tnr_despeckle_plane(y, y_stride, width, r0, r1, 1u, nr_buf[0], nr_buf[1]);\n"
                 "\t\t}\n"
                 "\t\tint thr_y = (int)(12.0f + fminf(eff_gain, 32.0f) * 1.5f);\n"
                 "\t\tif (thr_y > 56) thr_y = 56;\n"
-                "\t\tbool strong = (small_pixel || eff_gain >= 3.5f);\n"
-                "\t\tif ((small_pixel && eff_gain >= 3.0f) || eff_gain >= 6.0f) {\n"
+                "\t\tif (small_pixel && eff_gain >= 3.0f) {\n"
+                "\t\t\t/* Single-pass 5x5 separable luma NR cuts 3-5px grain with half the CPU/power draw */\n"
                 "\t\t\tnr_luma_5x5_pass(y, y_stride, width, r0, r1, thr_y,\n"
                 "\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
-                "\t\t\tnr_luma_pass(y, y_stride, width, r0, r1, (thr_y * 3) >> 2, strong, nr_buf[0], nr_buf[1]);\n"
                 "\t\t} else {\n"
-                "\t\t\tnr_luma_pass(y, y_stride, width, r0, r1, thr_y, strong, nr_buf[0], nr_buf[1]);\n"
-                "\t\t\tif (eff_gain >= 4.5f) {\n"
-                "\t\t\t\tnr_luma_pass(y, y_stride, width, r0, r1, (thr_y * 3) >> 2, strong, nr_buf[0], nr_buf[1]);\n"
-                "\t\t\t}\n"
+                "\t\t\t/* Rear Wide: single lightweight 3x3 sigma pass (zero blur, minimal power) */\n"
+                "\t\t\tnr_luma_pass(y, y_stride, width, r0, r1, small_pixel ? thr_y : (thr_y > 28 ? 28 : thr_y),\n"
+                "\t\t\t    small_pixel, nr_buf[0], nr_buf[1]);\n"
                 "\t\t}\n"
                 "\t}\n"
-                "\tif (y != NULL && uv != NULL && (small_pixel || eff_gain >= 3.0f)) {\n"
+                "\tif (y != NULL && uv != NULL && (small_pixel || eff_gain >= 6.0f)) {\n"
                 "\t\tint y_base = video_range ? 16 : 0;\n"
                 "\t\tint y_floor = y_base + (small_pixel ? 16 : 10);\n"
                 "\t\tint y_knee = y_base + (small_pixel ? (int)fminf(38.0f + eff_gain * 2.0f, 72.0f) :\n"
-                "\t\t    (int)fminf(24.0f + eff_gain * 1.0f, 40.0f));\n"
+                "\t\t    (int)fminf(24.0f + eff_gain * 1.0f, 38.0f));\n"
                 "\t\tnr_shadow_chroma_suppress(y, y_stride, uv, uv_stride, width, r0, r1, y_floor, y_knee);\n"
                 "\t}\n"
                 "}\n"
                 "\n"
                 "/*\n"
-                " * NEON motion-adaptive Temporal Noise Reduction (TNR) for live preview/video NV12 frames.\n"
-                " * Keeps one compact <=4.5 MB previous-frame buffer; static regions integrate with 3:1 IIR\n"
-                " * (equivalent to multi-frame stacking, crushing animated dark-room grain with zero blur),\n"
-                " * while moving regions exceeding threshold pass through instantaneously with zero ghosting.\n"
+                " * Stage 5.7: Unaligned pixel-wise IIR TNR disabled (zero-ghosting no-op).\n"
+                " * Without optical-flow / gyro motion compensation, 3:1 recursive blending produced severe\n"
+                " * handheld motion trails (~1s persistence at 16.7fps) and added 4.5 MB + full-frame bandwidth.\n"
                 " */\n"
-                "static void\n"
-                "tnr_blend_plane(uint8_t *cur, size_t cur_stride, uint8_t *prev, uint32_t row_bytes, uint32_t rows, int thr)\n"
-                "{\n"
-                "\tint thr_half = thr >> 1;\n"
-                "\tfor (uint32_t r = 0u; r < rows; r++) {\n"
-                "\t\tuint8_t *c_row = cur + (size_t)r * cur_stride;\n"
-                "\t\tuint8_t *p_row = prev + (size_t)r * row_bytes;\n"
-                "\t\tuint32_t x = 0u;\n"
-                "#if defined(__aarch64__)\n"
-                "\t\tuint8x16_t vt1 = vdupq_n_u8((uint8_t)thr_half);\n"
-                "\t\tuint8x16_t vt2 = vdupq_n_u8((uint8_t)thr);\n"
-                "\t\tfor (; x + 16u <= row_bytes; x += 16u) {\n"
-                "\t\t\tuint8x16_t c = vld1q_u8(c_row + x);\n"
-                "\t\t\tuint8x16_t p = vld1q_u8(p_row + x);\n"
-                "\t\t\tuint8x16_t d = vabdq_u8(c, p);\n"
-                "\t\t\tuint8x16_t m50 = vrhaddq_u8(p, c);\n"
-                "\t\t\tuint8x16_t m75 = vrhaddq_u8(p, m50);\n"
-                "\t\t\tuint8x16_t o = vbslq_u8(vcleq_u8(d, vt2), m50, c);\n"
-                "\t\t\to = vbslq_u8(vcleq_u8(d, vt1), m75, o);\n"
-                "\t\t\tvst1q_u8(c_row + x, o);\n"
-                "\t\t\tvst1q_u8(p_row + x, o);\n"
-                "\t\t}\n"
-                "#endif\n"
-                "\t\tfor (; x < row_bytes; x++) {\n"
-                "\t\t\tint c = c_row[x], p = p_row[x];\n"
-                "\t\t\tint d = c >= p ? c - p : p - c;\n"
-                "\t\t\tuint8_t o = (d <= thr_half) ? (uint8_t)((3 * p + c + 2) >> 2) :\n"
-                "\t\t\t    (d <= thr ? (uint8_t)((p + c + 1) >> 1) : (uint8_t)c);\n"
-                "\t\t\tc_row[x] = o;\n"
-                "\t\t\tp_row[x] = o;\n"
-                "\t\t}\n"
-                "\t}\n"
-                "}\n"
-                "\n"
                 "void\n"
                 "isp_tnr_apply_nv12(const struct isp *isp, const struct annibale_camera_frame *f,\n"
                 "    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height)\n"
                 "{\n"
-                "\tstatic pthread_mutex_t tnr_lock = PTHREAD_MUTEX_INITIALIZER;\n"
-                "\tstatic uint8_t *tnr_y = NULL, *tnr_uv = NULL;\n"
-                "\tstatic size_t tnr_cap_y = 0, tnr_cap_uv = 0;\n"
-                "\tstatic uint32_t tnr_sensor = 0, tnr_w = 0, tnr_h = 0;\n"
-                "\tstatic bool tnr_valid = false;\n"
-                "\n"
-                "\tif (isp == NULL || f == NULL || y == NULL || uv == NULL || width < 16u || height < 16u) {\n"
-                "\t\treturn;\n"
-                "\t}\n"
-                "\tsize_t pixels = (size_t)width * (size_t)height;\n"
-                "\tif (pixels > 3500000u) {\n"
-                "\t\treturn;\n"
-                "\t}\n"
-                "\tfloat ag = (f->gain_unity > 0u && f->gain > 0u) ? (float)f->gain / (float)f->gain_unity : 1.0f;\n"
-                "\tfloat dg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
-                "\tfloat eff_gain = ag * dg;\n"
-                "\tbool small_pixel = (f->sensor != 1u);\n"
-                "\tif (!small_pixel && eff_gain < 2.5f) {\n"
-                "\t\tpthread_mutex_lock(&tnr_lock);\n"
-                "\t\ttnr_valid = false;\n"
-                "\t\tpthread_mutex_unlock(&tnr_lock);\n"
-                "\t\treturn;\n"
-                "\t}\n"
-                "\tuint32_t uv_bytes = (width + 1u) & ~1u;\n"
-                "\tuint32_t uv_rows = (height + 1u) / 2u;\n"
-                "\tsize_t need_y = pixels;\n"
-                "\tsize_t need_uv = (size_t)uv_bytes * (size_t)uv_rows;\n"
-                "\n"
-                "\tpthread_mutex_lock(&tnr_lock);\n"
-                "\tif (need_y > tnr_cap_y || need_uv > tnr_cap_uv) {\n"
-                "\t\tuint8_t *ny = realloc(tnr_y, need_y);\n"
-                "\t\tuint8_t *nuv = realloc(tnr_uv, need_uv);\n"
-                "\t\tif (ny != NULL) tnr_y = ny;\n"
-                "\t\tif (nuv != NULL) tnr_uv = nuv;\n"
-                "\t\tif (ny == NULL || nuv == NULL) {\n"
-                "\t\t\ttnr_valid = false;\n"
-                "\t\t\tpthread_mutex_unlock(&tnr_lock);\n"
-                "\t\t\treturn;\n"
-                "\t\t}\n"
-                "\t\ttnr_cap_y = need_y;\n"
-                "\t\ttnr_cap_uv = need_uv;\n"
-                "\t\ttnr_valid = false;\n"
-                "\t}\n"
-                "\tif (!tnr_valid || tnr_sensor != f->sensor || tnr_w != width || tnr_h != height) {\n"
-                "\t\tfor (uint32_t r = 0u; r < height; r++) {\n"
-                "\t\t\tmemcpy(tnr_y + (size_t)r * width, y + (size_t)r * y_stride, width);\n"
-                "\t\t}\n"
-                "\t\tfor (uint32_t r = 0u; r < uv_rows; r++) {\n"
-                "\t\t\tmemcpy(tnr_uv + (size_t)r * uv_bytes, uv + (size_t)r * uv_stride, uv_bytes);\n"
-                "\t\t}\n"
-                "\t\ttnr_sensor = f->sensor;\n"
-                "\t\ttnr_w = width;\n"
-                "\t\ttnr_h = height;\n"
-                "\t\ttnr_valid = true;\n"
-                "\t\tpthread_mutex_unlock(&tnr_lock);\n"
-                "\t\treturn;\n"
-                "\t}\n"
-                "\tint thr_y = (int)(14.0f + fminf(eff_gain, 24.0f) * 1.1f);\n"
-                "\tif (thr_y > 36) thr_y = 36;\n"
-                "\tint thr_c = (int)(20.0f + fminf(eff_gain, 24.0f) * 1.4f);\n"
-                "\tif (thr_c > 48) thr_c = 48;\n"
-                "\ttnr_blend_plane(y, y_stride, tnr_y, width, height, thr_y);\n"
-                "\ttnr_blend_plane(uv, uv_stride, tnr_uv, uv_bytes, uv_rows, thr_c);\n"
-                "\tpthread_mutex_unlock(&tnr_lock);\n"
+                "\t(void)isp; (void)f; (void)y; (void)y_stride; (void)uv; (void)uv_stride; (void)width; (void)height;\n"
                 "}\n"
                 "\n"
                 "void\n"
@@ -1733,13 +1617,13 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "}",
             ),
         ],
-        "bixi-media-isp-nr-stage5.6:",
+        "bixi-media-isp-nr-stage5.7:",
     )
 
-    # 9. media_video_caps.inc + inject_media.c + bixi_sync_streams.inc (Stage 5.6):
+    # 9. media_video_caps.inc + inject_media.c + bixi_sync_streams.inc (Stage 5.7):
     #    - Log every initialized FigCaptureSourceBacking (name, uniqueID, formats, syncIDs) cleanly.
     #    - Default-off experimental AnnibaleSyncStreamsGroup injection (opt-in via /private/var/tmp/bixi_enable_dual_wide)
-    #      to immediately restore rock-solid Rear 1x while logging read-only BWFigVideoCaptureSynchronizedStreamsGroup selectors.
+    #      to keep Rear 1x rock-solid while logging read-only BWFigVideoCaptureSynchronizedStreamsGroup selectors.
     inject_dir = userland_dir / "userland" / "src" / "inject"
     patch_file(
         inject_dir / "media_video_caps.inc",
@@ -1819,7 +1703,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Apply bixi camera overlay to hackios-xnu-userland")
     ap.add_argument("--userland-dir", type=Path, required=True)
     args = ap.parse_args()
-    print(f"=== Applying bixi media overlay (Stage 5.6) to {args.userland_dir} ===")
+    print(f"=== Applying bixi media overlay (Stage 5.7) to {args.userland_dir} ===")
     apply_bixi_media_overlay(args.userland_dir)
 
 
