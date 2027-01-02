@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.8.1-stage5-bixi-camera-nr-ultrawide" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.1"
+    assert "v0.8.2-stage5-bixi-camera-native-05x" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.2"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -4098,8 +4098,9 @@ def verify_stage5_camera(k90: Path) -> None:
     bcp_src = (tools_dir / "bixi_camera_profile.py").read_text(encoding="utf-8")
     assert "_is_lux_cct_sens_tree" in bcp_src and "_clamp_lsc_grids" in bcp_src and '"ultra"' in bcp_src
 
-    # Verify apply_bixi_media_overlay.py Stage 5.1 ultra-wide & NR wiring
+    # Verify apply_bixi_media_overlay.py Stage 5.2 native 0.5x Dual Wide & NR wiring
     media_ov = (tools_dir / "apply_bixi_media_overlay.py").read_text(encoding="utf-8")
+    sync_inc = (tools_dir / "bixi_sync_streams.inc").read_text(encoding="utf-8")
     for needle in (
         "kFigCapturePortType_BackFacingSuperWideCamera",
         "0x0972",
@@ -4107,8 +4108,20 @@ def verify_stage5_camera(k90: Path) -> None:
         "camera-s5kjn5-ultra-mode5.tab",
         "v57_back_superwide_specs",
         "isp_denoise_nv12_slice",
+        "annibale_camera_set_dual_master",
+        "stream_wait_for_hardware",
+        "worker_run_session",
+        "bixi_sync_streams.inc",
     ):
         assert needle in media_ov, f"Missing {needle} in apply_bixi_media_overlay.py"
+    for needle in (
+        "AnnibaleSyncStreamsGroup",
+        "bixi_capture_device_init",
+        "kFigCaptureSynchronizedStreamsGroupProperty_BaseZoomFactorsByPortType",
+        "kFigCaptureSynchronizedStreamsGroupProperty_Extrinsics",
+        "setMasterStream:slaveConfigurationsByPortType:",
+    ):
+        assert needle in sync_inc, f"Missing {needle} in bixi_sync_streams.inc"
 
     # Verify bixi_phone_assemble.py media dylib injection, ultra spec & stale K90 cleanup
     import sys as _sys

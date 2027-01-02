@@ -258,21 +258,133 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         "bixi-media-native-overlay-stage5.1",
     )
 
-    # 3. camera_device_worker.inc: tuning filenames for ovx8000 / ov32b40 / s5kjn5 and PDAF alloc for wide mode 19
+    # 3. camera_device_worker.inc: tuning filenames for ovx8000 / ov32b40 / s5kjn5, PDAF alloc for wide mode 19,
+    #    and Stage 5.2 cooperative hardware yield/reacquire loop for native Back Dual Wide (0.5x / 1x) switching.
     patch_file(
         svc / "camera_device_worker.inc",
         [
             (
                 '\tstatic const char *const names[] = { NULL, "ovx8000", "ov20b40" };',
-                '\t/* bixi-media-worker-overlay-stage5.1 */\n'
+                '\t/* bixi-media-worker-overlay-stage5.2 */\n'
                 '\tstatic const char *const names[] = { NULL, "ovx8000", "ov32b40", "s5kjn5" };',
             ),
             (
-                "\tsize_t pd_alloc = (profile.sensor == 1u && profile.mode == 24u) ? PDAF_MAX_BYTES : 0u;",
-                "\tsize_t pd_alloc = (profile.sensor == 1u && profile.mode == 19u) ? PDAF_MAX_BYTES : 0u;",
+                "static void *\n"
+                "worker(void *context)\n"
+                "{\n"
+                "\tCMBaseObjectRef o = context;\n"
+                "\tstruct stream *s = stream_of(o);\n"
+                "\tstruct annibale_camera_profile profile;\n"
+                "\tstruct annibale_camera_capture capture;\n"
+                "\tstruct isp isp;\n"
+                "\tstruct flash_meter flash = {0};\n"
+                "\tstruct isp_stats st;\n"
+                "\tuint8_t *buffer = NULL;\n"
+                "\tsize_t bytes = 0;\n"
+                "\tuint32_t tuned_for = ~0u;\n"
+                "\tfloat lux = -1, cct = -1;\n"
+                "\tstruct af af = { 0 };\n"
+                "\tstruct focus_cmdid_echo cmd_echo = { 0 };\n"
+                "\tint device = camera_native_open(s->camera->sensor, &profile);\n"
+                "\n"
+                '\tpthread_setname_np("annibale-camera");\n'
+                "\tif (device < 0) {\n"
+                '\t\tsay("no %s (%s): no frames", ANNIBALE_CAMERA_DEVICE, strerror(errno));\n'
+                "\t\ts->state = CAM_STREAM_FAULTED;\n"
+                "\t\treturn NULL;\n"
+                "\t}\n"
+                "\tsize_t main_bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;\n"
+                "\tsize_t pd_alloc = (profile.sensor == 1u && profile.mode == 24u) ? PDAF_MAX_BYTES : 0u;\n"
+                "\tbytes = main_bytes + pd_alloc;\n"
+                "\tbuffer = malloc(bytes);\n"
+                "\tif (buffer == NULL) {\n"
+                "\t\tclose(device);\n"
+                "\t\ts->state = CAM_STREAM_FAULTED;\n"
+                "\t\treturn NULL;\n"
+                "\t}",
+                "static bool\n"
+                "worker_run_session(CMBaseObjectRef o)\n"
+                "{\n"
+                "\tstruct stream *s = stream_of(o);\n"
+                "\tstruct annibale_camera_profile profile;\n"
+                "\tstruct annibale_camera_capture capture;\n"
+                "\tstruct isp isp;\n"
+                "\tstruct flash_meter flash = {0};\n"
+                "\tstruct isp_stats st;\n"
+                "\tuint8_t *buffer = NULL;\n"
+                "\tsize_t bytes = 0;\n"
+                "\tuint32_t tuned_for = ~0u;\n"
+                "\tfloat lux = -1, cct = -1;\n"
+                "\tstruct af af = { 0 };\n"
+                "\tstruct focus_cmdid_echo cmd_echo = { 0 };\n"
+                "\tbool yielded = false;\n"
+                "\tint device = camera_native_open(s->camera->sensor, &profile);\n"
+                "\n"
+                "\tif (device < 0) {\n"
+                "\t\tif (s->state == CAM_STREAM_ACTIVE && !stream_owns_hardware(s->camera->sensor)) {\n"
+                "\t\t\treturn true;\n"
+                "\t\t}\n"
+                '\t\tsay("no %s (%s): no frames", ANNIBALE_CAMERA_DEVICE, strerror(errno));\n'
+                "\t\ts->state = CAM_STREAM_FAULTED;\n"
+                "\t\treturn false;\n"
+                "\t}\n"
+                "\tsize_t main_bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;\n"
+                "\tsize_t pd_alloc = (profile.sensor == 1u && profile.mode == 19u) ? PDAF_MAX_BYTES : 0u;\n"
+                "\tbytes = main_bytes + pd_alloc;\n"
+                "\tbuffer = malloc(bytes);\n"
+                "\tif (buffer == NULL) {\n"
+                "\t\tclose(device);\n"
+                "\t\ts->state = CAM_STREAM_FAULTED;\n"
+                "\t\treturn false;\n"
+                "\t}",
+            ),
+            (
+                "\twhile (s->state == CAM_STREAM_ACTIVE) {\n"
+                "\t\tuint64_t asked = mach_absolute_time();",
+                "\twhile (s->state == CAM_STREAM_ACTIVE) {\n"
+                "\t\tif (!stream_owns_hardware(s->camera->sensor)) {\n"
+                "\t\t\tyielded = true;\n"
+                '\t\t\tsay("dual-wide: %s yielding /dev/annibale-camera to sensor %u",\n'
+                "\t\t\t    s->camera->name, annibale_camera_get_dual_master());\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t\tuint64_t asked = mach_absolute_time();",
+            ),
+            (
+                "\tif (s->state == CAM_STREAM_ACTIVE) {\n"
+                "\t\ts->state = CAM_STREAM_FAULTED;\n"
+                "\t}",
+                "\tif (s->state == CAM_STREAM_ACTIVE && !yielded) {\n"
+                "\t\ts->state = CAM_STREAM_FAULTED;\n"
+                "\t}",
+            ),
+            (
+                '\tsay("the frames stopped (%llu)", s->frames);\n'
+                "\treturn NULL;\n"
+                "}",
+                '\tsay("the frames stopped (%llu%s)", s->frames, yielded ? ", yielded" : "");\n'
+                "\treturn yielded;\n"
+                "}\n"
+                "\n"
+                "static void *\n"
+                "worker(void *context)\n"
+                "{\n"
+                "\tCMBaseObjectRef o = context;\n"
+                "\tstruct stream *s = stream_of(o);\n"
+                '\tpthread_setname_np("annibale-camera");\n'
+                "\twhile (s->state == CAM_STREAM_ACTIVE) {\n"
+                "\t\tif (!stream_wait_for_hardware(s)) {\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t\tif (!worker_run_session(o)) {\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\treturn NULL;\n"
+                "}",
             ),
         ],
-        "bixi-media-worker-overlay-stage5.1",
+        "bixi-media-worker-overlay-stage5.2",
     )
 
     # 4. camera_pdaf.inc: support Sunny P24C128F EEPROM (vendor 0x01, V-GainMap/DCC at 0x139a/0x1554/0x1714) as well as AAC (0x10)
@@ -359,13 +471,18 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         "bixi-media-device-overlay-stage5.1",
     )
 
-    # 6. camera_device_stream.inc: MAX_STREAMS=3 and SensorID=0x0972 for PortTypeBackSuperWide (V57/CameraSetup.plist)
+    # 6. camera_device_stream.inc: MAX_STREAMS=3, SensorID=0x0972 for PortTypeBackSuperWide,
+    #    and Stage 5.2 cooperative Dual-Wide single-hardware arbiter (wide=1 / ultra=3).
     patch_file(
         svc / "camera_device_stream.inc",
         [
             (
+                "#include <sys/sysctl.h>",
+                "#include <sys/sysctl.h>\n#include <sys/time.h>",
+            ),
+            (
                 "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : 0x0914;",
-                "\t/* bixi-media-stream-overlay-stage5.1: V57 SensorIDs (Wide=0x0904, UltraWide=0x0972, Front=0x0914) */\n"
+                "\t/* bixi-media-stream-overlay-stage5.2: V57 SensorIDs (Wide=0x0904, UltraWide=0x0972, Front=0x0914) */\n"
                 "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);",
             ),
             (
@@ -373,11 +490,150 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 '\t\tput(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914)));',
             ),
             (
+                '#include "camera_device_worker.inc"\n'
+                "\n"
+                "/* Frames are read from the kernel from the graph's Start of a stream until its Stop. */\n"
                 "#define MAX_STREAMS 2",
+                "/*\n"
+                " * Single-hardware (/dev/annibale-camera) arbiter for native Back Dual Wide Camera (0.5x / 1x).\n"
+                " * Both Back (sensor=1) and BackSuperWide (sensor=3) may be active simultaneously in CMCapture;\n"
+                " * only the current master opens /dev/annibale-camera while the standby stream sleeps cleanly.\n"
+                " */\n"
+                "static pthread_mutex_t dual_hw_lock = PTHREAD_MUTEX_INITIALIZER;\n"
+                "static pthread_cond_t dual_hw_cond = PTHREAD_COND_INITIALIZER;\n"
+                "static uint32_t dual_master_sensor = 0u;\n"
+                "\n"
+                "void annibale_camera_set_dual_master(uint32_t sensor);\n"
+                "uint32_t annibale_camera_get_dual_master(void);\n"
+                "\n"
+                "void\n"
+                "annibale_camera_set_dual_master(uint32_t sensor)\n"
+                "{\n"
+                "\tpthread_mutex_lock(&dual_hw_lock);\n"
+                "\tif (dual_master_sensor != sensor) {\n"
+                '\t\tsay("dual-wide: active hardware sensor %u -> %u", dual_master_sensor, sensor);\n'
+                "\t\tdual_master_sensor = sensor;\n"
+                "\t\tpthread_cond_broadcast(&dual_hw_cond);\n"
+                "\t}\n"
+                "\tpthread_mutex_unlock(&dual_hw_lock);\n"
+                "}\n"
+                "\n"
+                "uint32_t\n"
+                "annibale_camera_get_dual_master(void)\n"
+                "{\n"
+                "\tpthread_mutex_lock(&dual_hw_lock);\n"
+                "\tuint32_t m = dual_master_sensor;\n"
+                "\tpthread_mutex_unlock(&dual_hw_lock);\n"
+                "\treturn m;\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "stream_owns_hardware(uint32_t sensor)\n"
+                "{\n"
+                "\tif (sensor == 2u) {\n"
+                "\t\treturn true;\n"
+                "\t}\n"
+                "\tuint32_t m = annibale_camera_get_dual_master();\n"
+                "\treturn (m == 0u || m == sensor);\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "stream_wait_for_hardware(struct stream *s)\n"
+                "{\n"
+                "\tif (s->camera->sensor == 2u) {\n"
+                "\t\treturn s->state == CAM_STREAM_ACTIVE;\n"
+                "\t}\n"
+                "\tpthread_mutex_lock(&dual_hw_lock);\n"
+                "\twhile (s->state == CAM_STREAM_ACTIVE && dual_master_sensor != 0u &&\n"
+                "\t    dual_master_sensor != s->camera->sensor) {\n"
+                "\t\tstruct timeval tv;\n"
+                "\t\tstruct timespec ts;\n"
+                "\t\tgettimeofday(&tv, NULL);\n"
+                "\t\tuint64_t ns = (uint64_t)tv.tv_usec * 1000ull + 50000000ull;\n"
+                "\t\tts.tv_sec = tv.tv_sec + (time_t)(ns / 1000000000ull);\n"
+                "\t\tts.tv_nsec = (long)(ns % 1000000000ull);\n"
+                "\t\t(void)pthread_cond_timedwait(&dual_hw_cond, &dual_hw_lock, &ts);\n"
+                "\t}\n"
+                "\tbool active = (s->state == CAM_STREAM_ACTIVE);\n"
+                "\tpthread_mutex_unlock(&dual_hw_lock);\n"
+                "\treturn active;\n"
+                "}\n"
+                "\n"
+                '#include "camera_device_worker.inc"\n'
+                "\n"
+                "/* Frames are read from the kernel from the graph's Start of a stream until its Stop. */\n"
                 "#define MAX_STREAMS 3",
             ),
+            (
+                "\t/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */\n"
+                "\tfor (int i = 0; i < MAX_STREAMS; i++) {\n"
+                "\t\tif (all_streams[i] != NULL && all_streams[i] != o &&\n"
+                "\t\t    stream_of(all_streams[i])->state != CAM_STREAM_STOPPED) {\n"
+                '\t\t\tsay("stream: the %s\'s frames stop for the %s\'s", stream_of(all_streams[i])->camera->name, s->camera->name);\n'
+                "\t\t\t(void)stream_stop(all_streams[i]);\n"
+                "\t\t}\n"
+                "\t}",
+                "\t/* Rear wide (1) and ultra-wide (3) may coexist for Dual Wide 0.5x/1x; front (2) is always exclusive. */\n"
+                "\tbool other_rear_active = false;\n"
+                "\tfor (int i = 0; i < MAX_STREAMS; i++) {\n"
+                "\t\tif (all_streams[i] != NULL && all_streams[i] != o &&\n"
+                "\t\t    stream_of(all_streams[i])->state != CAM_STREAM_STOPPED) {\n"
+                "\t\t\tstruct stream *other = stream_of(all_streams[i]);\n"
+                "\t\t\tbool both_rear = (s->camera->sensor != 2u && other->camera->sensor != 2u);\n"
+                "\t\t\tif (both_rear) {\n"
+                "\t\t\t\tother_rear_active = true;\n"
+                "\t\t\t\tcontinue;\n"
+                "\t\t\t}\n"
+                '\t\t\tsay("stream: the %s\'s frames stop for the %s\'s", other->camera->name, s->camera->name);\n'
+                "\t\t\t(void)stream_stop(all_streams[i]);\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\tif (s->camera->sensor == 2u) {\n"
+                "\t\tannibale_camera_set_dual_master(0u);\n"
+                "\t} else if (!other_rear_active) {\n"
+                "\t\tpthread_mutex_lock(&dual_hw_lock);\n"
+                "\t\tif (dual_master_sensor == 0u) {\n"
+                "\t\t\tdual_master_sensor = s->camera->sensor;\n"
+                "\t\t}\n"
+                "\t\tpthread_cond_broadcast(&dual_hw_cond);\n"
+                "\t\tpthread_mutex_unlock(&dual_hw_lock);\n"
+                "\t}",
+            ),
+            (
+                "\tpthread_mutex_unlock(&s->lock);\n"
+                "\tif (s->worker_started) {\n"
+                "\t\tpthread_join(s->worker, NULL);\n"
+                "\t\ts->worker_started = false;\n"
+                "\t}",
+                "\tpthread_mutex_unlock(&s->lock);\n"
+                "\tpthread_mutex_lock(&dual_hw_lock);\n"
+                "\tpthread_cond_broadcast(&dual_hw_cond);\n"
+                "\tpthread_mutex_unlock(&dual_hw_lock);\n"
+                "\tif (s->worker_started) {\n"
+                "\t\tpthread_join(s->worker, NULL);\n"
+                "\t\ts->worker_started = false;\n"
+                "\t}\n"
+                "\tif (s->camera->sensor != 2u) {\n"
+                "\t\tuint32_t survivor = 0u;\n"
+                "\t\tfor (int i = 0; i < MAX_STREAMS; i++) {\n"
+                "\t\t\tif (all_streams[i] != NULL && all_streams[i] != o) {\n"
+                "\t\t\t\tstruct stream *other = stream_of(all_streams[i]);\n"
+                "\t\t\t\tif (other->camera->sensor != 2u && other->state == CAM_STREAM_ACTIVE) {\n"
+                "\t\t\t\t\tsurvivor = other->camera->sensor;\n"
+                "\t\t\t\t\tbreak;\n"
+                "\t\t\t\t}\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t\tpthread_mutex_lock(&dual_hw_lock);\n"
+                "\t\tif (dual_master_sensor == s->camera->sensor) {\n"
+                "\t\t\tdual_master_sensor = survivor;\n"
+                "\t\t\tpthread_cond_broadcast(&dual_hw_cond);\n"
+                "\t\t}\n"
+                "\t\tpthread_mutex_unlock(&dual_hw_lock);\n"
+                "\t}",
+            ),
         ],
-        "bixi-media-stream-overlay-stage5.1:",
+        "bixi-media-stream-overlay-stage5.2:",
     )
 
     # 7. camera_formats_ios26.inc: V57/AVCaptureSession.plist AVCaptureDevices[1] ("Back Ultra Wide Camera", PortTypeBackSuperWide)
@@ -645,12 +901,43 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         "bixi-media-isp-nr-stage5.1:",
     )
 
+    # 9. inject_media.c + bixi_sync_streams.inc: expose AnnibaleSyncStreamsGroup on BWFigCaptureDevice
+    #    so Apple's stock Camera.app natively offers Back Dual Wide Camera (0.5x / 1x lens switcher).
+    inject_dir = userland_dir / "userland" / "src" / "inject"
+    src_sync_inc = Path(__file__).resolve().parent / "bixi_sync_streams.inc"
+    dst_sync_inc = inject_dir / "bixi_sync_streams.inc"
+    dst_sync_inc.write_text(src_sync_inc.read_text(encoding="utf-8"), encoding="utf-8")
+    print(f"  [OK]   installed {dst_sync_inc.name}")
+
+    patch_file(
+        inject_dir / "inject_media.c",
+        [
+            (
+                '#include "media_video_caps.inc"',
+                '/* bixi-media-sync-group-stage5.2: native Back Dual Wide (0.5x / 1x) in stock Camera.app */\n'
+                '#include "media_video_caps.inc"\n'
+                '#include "bixi_sync_streams.inc"',
+            ),
+            (
+                '\t{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:",\n'
+                "\t  0UL, (IMP)preview_sink_render_sample, &original_preview_sink_render, true, false },\n"
+                "};",
+                '\t{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:",\n'
+                "\t  0UL, (IMP)preview_sink_render_sample, &original_preview_sink_render, true, false },\n"
+                '\t{ "BWFigCaptureDevice", "initWithFigCaptureDevice:deviceID:",\n'
+                "\t  0UL, (IMP)bixi_capture_device_init, &original_bixi_capture_device_init, true, false },\n"
+                "};",
+            ),
+        ],
+        "bixi-media-sync-group-stage5.2:",
+    )
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Apply bixi camera overlay to hackios-xnu-userland")
     ap.add_argument("--userland-dir", type=Path, required=True)
     args = ap.parse_args()
-    print(f"=== Applying bixi media overlay (Stage 5.1) to {args.userland_dir} ===")
+    print(f"=== Applying bixi media overlay (Stage 5.2) to {args.userland_dir} ===")
     apply_bixi_media_overlay(args.userland_dir)
 
 
