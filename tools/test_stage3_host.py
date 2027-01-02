@@ -3854,7 +3854,7 @@ int main(void) {
     cam_native_exposure_defaults(fp);
     assert(cam_native_frame_lines == 5324u && cam_native_exposure_lines == 5292u && cam_native_gain == 512u);
     assert(cam_native_exposure_set(fp, 1200u, 5000u, 6000u));
-    assert(cam_native_frame_lines == 6000u && cam_native_exposure_lines == 1200u && cam_native_gain == 3968u);
+    assert(cam_native_frame_lines == 6000u && cam_native_exposure_lines == 1200u && cam_native_gain == 3072u);
     assert(!cam_native_focus_set(fp, 300u)); /* front is fixed focus */
 
     /* 3. Valid bixi rear ultra-wide S5KJN5 mode 5 (65672 B, 4096x3072, 16-bit I2C data writes) */
@@ -3925,12 +3925,12 @@ def build_stage51_isp_nr_test_source(tools_dir: Path) -> str:
     nr_func = None
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and "isp_denoise_nv12_slice(" in node.value:
-            idx = node.value.find("static void\nisp_denoise_nv12_slice(")
+            idx = node.value.find("static inline uint8_t\nnr_clamp_nb(")
             end = node.value.find("\nvoid\nisp_render_nv12_color(")
             if idx >= 0 and end > idx:
                 nr_func = node.value[idx:end]
                 break
-    assert nr_func is not None, "Failed to extract isp_denoise_nv12_slice() from apply_bixi_media_overlay.py"
+    assert nr_func is not None, "Failed to extract Stage 5.3 NR helpers & isp_denoise_nv12_slice() from apply_bixi_media_overlay.py"
     return (
         r'''
 #include <assert.h>
@@ -3940,11 +3940,15 @@ def build_stage51_isp_nr_test_source(tools_dir: Path) -> str:
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 struct isp {
     float digital;
 };
 struct annibale_camera_frame {
+    uint32_t sensor;
     uint32_t gain;
     uint32_t gain_unity;
 };
@@ -3976,21 +3980,21 @@ int main(void) {
     uint8_t *uv_ref = calloc(H / 2u, uv_stride);
     assert(y && uv && y_ref && uv_ref);
 
-    /* Fill flat grey (Y=100, Cb=128, Cr=128) + deterministic high-ISO salt/chroma noise */
+    /* Fill flat grey (Y=100, Cb=128, Cr=128) + deterministic high-ISO luma + strong chroma blotch noise */
     uint32_t rng = 0x12345678u;
     for (uint32_t r = 0; r < H; r++) {
         for (uint32_t x = 0; x < W; x++) {
             rng = rng * 1664525u + 1013904223u;
-            int ny = (int)((rng >> 24) % 19u) - 9; /* [-9, +9] luma grain */
+            int ny = (int)((rng >> 24) % 25u) - 12; /* [-12, +12] luma grain */
             y[r * y_stride + x] = (uint8_t)(100 + ny);
         }
     }
     for (uint32_t r = 0; r < H / 2u; r++) {
         for (uint32_t x = 0; x < W; x += 2u) {
             rng = rng * 1664525u + 1013904223u;
-            int ncb = (int)((rng >> 24) % 25u) - 12;
+            int ncb = (int)((rng >> 24) % 41u) - 20; /* [-20, +20] heavy chroma blotch */
             rng = rng * 1664525u + 1013904223u;
-            int ncr = (int)((rng >> 24) % 25u) - 12;
+            int ncr = (int)((rng >> 24) % 41u) - 20;
             uv[r * uv_stride + x] = (uint8_t)(128 + ncb);
             uv[r * uv_stride + x + 1u] = (uint8_t)(128 + ncr);
         }
@@ -3998,29 +4002,30 @@ int main(void) {
     memcpy(y_ref, y, H * y_stride);
     memcpy(uv_ref, uv, (H / 2u) * uv_stride);
 
-    /* 1. Low ISO (1.0x): must be a complete no-op */
+    /* 1. Low ISO (1.0x on wide): must be a complete no-op */
     struct isp isp_low = { .digital = 1.0f };
-    struct annibale_camera_frame f_low = { .gain = 256u, .gain_unity = 256u };
+    struct annibale_camera_frame f_low = { .sensor = 1u, .gain = 256u, .gain_unity = 256u };
     isp_denoise_nv12_slice(&isp_low, &f_low, y, y_stride, uv, uv_stride, W, H, 0u, H);
     assert(memcmp(y, y_ref, H * y_stride) == 0);
     assert(memcmp(uv, uv_ref, (H / 2u) * uv_stride) == 0);
 
-    /* 2. High ISO (16.0x) across 4 independent horizontal slices: variance drops >= 65% */
-    double var_y_before = plane_var(y, y_stride, 2u, W - 2u, 2u, H - 2u, 1u);
-    double var_cb_before = plane_var(uv, uv_stride, 2u, W - 2u, 1u, H / 2u - 1u, 2u);
-    double var_cr_before = plane_var(uv, uv_stride, 3u, W - 1u, 1u, H / 2u - 1u, 2u);
+    /* 2. High ISO (front OV32B40 8x analog * 2x digital) across 4 independent horizontal slices:
+     *    luma variance drops >= 75%, chroma variance drops >= 80% with zero divides. */
+    double var_y_before = plane_var(y, y_stride, 4u, W - 4u, 2u, H - 2u, 1u);
+    double var_cb_before = plane_var(uv, uv_stride, 4u, W - 4u, 1u, H / 2u - 1u, 2u);
+    double var_cr_before = plane_var(uv, uv_stride, 5u, W - 3u, 1u, H / 2u - 1u, 2u);
 
     struct isp isp_hi = { .digital = 2.0f };
-    struct annibale_camera_frame f_hi = { .gain = 2048u, .gain_unity = 256u }; /* eff_gain = 16.0x */
+    struct annibale_camera_frame f_hi = { .sensor = 2u, .gain = 2048u, .gain_unity = 256u };
     for (uint32_t s = 0; s < 4u; s++) {
         isp_denoise_nv12_slice(&isp_hi, &f_hi, y, y_stride, uv, uv_stride, W, H, s * 8u, (s + 1u) * 8u);
     }
-    double var_y_after = plane_var(y, y_stride, 2u, W - 2u, 2u, H - 2u, 1u);
-    double var_cb_after = plane_var(uv, uv_stride, 2u, W - 2u, 1u, H / 2u - 1u, 2u);
-    double var_cr_after = plane_var(uv, uv_stride, 3u, W - 1u, 1u, H / 2u - 1u, 2u);
-    assert(var_y_after < var_y_before * 0.35);
-    assert(var_cb_after < var_cb_before * 0.35);
-    assert(var_cr_after < var_cr_before * 0.35);
+    double var_y_after = plane_var(y, y_stride, 4u, W - 4u, 2u, H - 2u, 1u);
+    double var_cb_after = plane_var(uv, uv_stride, 4u, W - 4u, 1u, H / 2u - 1u, 2u);
+    double var_cr_after = plane_var(uv, uv_stride, 5u, W - 3u, 1u, H / 2u - 1u, 2u);
+    assert(var_y_after < var_y_before * 0.25);
+    assert(var_cb_after < var_cb_before * 0.20);
+    assert(var_cr_after < var_cr_before * 0.20);
 
     /* 3. Sharp step edge (30 vs 220) must remain crisp (no edge smearing) */
     for (uint32_t r = 0; r < H; r++) {
@@ -4048,7 +4053,7 @@ int main(void) {
     free(uv);
     free(y_ref);
     free(uv_ref);
-    printf("[PASS] bixi Stage 5.1 ISP NV12 high-ISO NR (Y var %.1f->%.1f, Cb %.1f->%.1f, Cr %.1f->%.1f, edge crisp, ASan+UBSan)\n",
+    printf("[PASS] bixi Stage 5.3 zero-div NEON ISP NR (Y var %.1f->%.1f, Cb %.1f->%.1f, Cr %.1f->%.1f, edge crisp, ASan+UBSan)\n",
         var_y_before, var_y_after, var_cb_before, var_cb_after, var_cr_before, var_cr_after);
     return 0;
 }
@@ -4063,8 +4068,9 @@ def verify_stage5_camera(k90: Path) -> None:
     cam_phy = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_phy.inc").read_text(encoding="utf-8")
     cam_nat = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_native.inc").read_text(encoding="utf-8")
     cam_pdaf = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_pdaf.inc").read_text(encoding="utf-8")
+    cam_exp = (k90 / "xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc").read_text(encoding="utf-8")
 
-    # Hardware-verified bixi Stage 5.1 3-camera register/rail/PHY checks (from denial sm8750-xiaomi-bixi.dts & stock modules)
+    # Hardware-verified bixi Stage 5.3 3-camera register/rail/PHY checks (from denial sm8750-xiaomi-bixi.dts & stock modules)
     assert "#define CSIPHY1_PHYS            0x0adab000UL" in cam_hw
     assert "#define CSIPHY2_PHYS            0x0adad000UL" in cam_hw
     assert "#define GPIO_ULTRA_MCLK2                91u" in cam_hw
@@ -4086,8 +4092,10 @@ def verify_stage5_camera(k90: Path) -> None:
     assert 'annibale_rpmh_regulator("ldom4", 2800u' in cam_clk
     assert '"ldob8"' not in cam_clk
     assert "uint32_t raw_exp = lines;" in cam_clk and "(lines << 4u)" not in cam_clk
+    assert "qgain &= ~15u;" in cam_clk and "{ 0x3208u, 0xa0u }," in cam_clk
     assert "{ 0x07u, 0x03u,  100u }" in cam_clk
     assert "od_i2c_write_reg16_val16(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL" in cam_clk
+    assert "#define OV20B_M4_GAIN_MAX       3072u" in cam_exp
 
     assert "ml_io_map(cphy ? CSIPHY1_PHYS : (ultra ? CSIPHY2_PHYS : CSIPHY4_PHYS)" in cam_phy
     assert "uint32_t phy_sel = back ? 2u : (cam_profile->sensor == 3u ? 3u : 5u);" in cam_nat
@@ -4098,7 +4106,7 @@ def verify_stage5_camera(k90: Path) -> None:
     bcp_src = (tools_dir / "bixi_camera_profile.py").read_text(encoding="utf-8")
     assert "_is_lux_cct_sens_tree" in bcp_src and "_clamp_lsc_grids" in bcp_src and '"ultra"' in bcp_src
 
-    # Verify apply_bixi_media_overlay.py Stage 5.2 native 0.5x Dual Wide & NR wiring
+    # Verify apply_bixi_media_overlay.py Stage 5.3 native 0.5x Dual Wide & NEON NR wiring
     media_ov = (tools_dir / "apply_bixi_media_overlay.py").read_text(encoding="utf-8")
     sync_inc = (tools_dir / "bixi_sync_streams.inc").read_text(encoding="utf-8")
     for needle in (
@@ -4108,18 +4116,28 @@ def verify_stage5_camera(k90: Path) -> None:
         "camera-s5kjn5-ultra-mode5.tab",
         "v57_back_superwide_specs",
         "isp_denoise_nv12_slice",
+        "nr_chroma_pass",
+        "nr_luma_pass",
+        "gain_knee = (f->sensor == 1u) ? 12.0 : 6.0;",
+        "bixi-media-isp-ccm-damp-stage5.3:",
+        "bixi-media-backing-log-stage5.3:",
         "annibale_camera_set_dual_master",
         "stream_wait_for_hardware",
         "worker_run_session",
         "bixi_sync_streams.inc",
+        "copySynchronizedStreamsGroupForStreams:error:",
     ):
         assert needle in media_ov, f"Missing {needle} in apply_bixi_media_overlay.py"
     for needle in (
         "AnnibaleSyncStreamsGroup",
         "bixi_capture_device_init",
+        "bixi_device_copy_sync_group",
+        "bixi_device_sync_groups",
+        "bixi_sync_populate_super_ivars",
         'class_getInstanceVariable(cls, "_stream")',
-        "kFigCaptureSynchronizedStreamsGroupProperty_BaseZoomFactorsByPortType",
-        "kFigCaptureSynchronizedStreamsGroupProperty_Extrinsics",
+        'CFSTR("BaseZoomFactorsByPortType")',
+        'CFSTR("SupportedStreams")',
+        "copyPropertyIfSupported:error:",
         "setMasterStream:slaveConfigurationsByPortType:",
     ):
         assert needle in sync_inc, f"Missing {needle} in bixi_sync_streams.inc"
@@ -4151,7 +4169,7 @@ def verify_stage5_camera(k90: Path) -> None:
     wf = (tools_dir.parent / ".github/workflows/build-xnu-bixi.yml").read_text(encoding="utf-8")
     assert "apply_bixi_media_overlay.py" in wf and "out/libannibale-media.dylib" in wf
     assert "camera-s5kjn5-ultra-mode5.tab" in wf and '"ldom4"' in wf and '"ldom6"' in wf
-    print("[PASS] bixi Stage 5.1 3-camera hardware overlay (CSIPHY1/2/4, OVX8000/OV32B40/S5KJN5, CCM/LSC NR), assembler & CI checks")
+    print("[PASS] bixi Stage 5.3 3-camera overlay (OV32B40 gain quant/GH, NEON NR, CCM damp, full Dual-Wide SyncGroup hooks)")
 
 
 def compile_and_run(src_code: str, inc_dir: Path, label: str, td: Path, extra_inc: Path | list[Path] | None = None) -> None:

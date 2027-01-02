@@ -7,6 +7,21 @@
  * AVCaptureDeviceTypeBuiltInDualWideCamera ("Back Dual Wide Camera") with native 0.5x / 1x switching
  * in Apple's stock Camera.app, without touching any undocumented arm64e C-vtable PAC discriminators.
  *
+ * Stage 5.3 fixes over Stage 5.2:
+ *   1. Every kFigCapture* CFString symbol has a verified CFSTR() literal fallback so non-exported
+ *      private CMCapture constants never collapse supportedProperties / BaseZoomFactorsByPortType
+ *      into empty dictionaries or -12783 errors.
+ *   2. Hooks -[BWFigCaptureDevice copySynchronizedStreamsGroupForStreams:error:],
+ *      -[BWFigCaptureDevice synchronizedStreamsGroups], -[BWFigCaptureDevice resetSynchronizedStreamsGroups],
+ *      and -[BWFigCaptureDevice copyProperty:error:] / getProperty:error: (plus *IfSupported variants)
+ *      so FigCaptureSourceBackingsProvider and BWMultiStreamCameraSourceNode always resolve the
+ *      Back + BackSuperWide group regardless of which entry point iOS 26 queries.
+ *   3. Populates inherited BWFigCaptureSynchronizedStreamsGroup ivars (_streams, _activeStreams,
+ *      _synchronizationMaster, _defaultSynchronizationMaster, _supportedProperties,
+ *      _synchronizationMasterIsConfigurable) and implements *IfSupported property accessors.
+ *   4. Right-sizes SensorRawOutputBufferPoolRequirements (2 buffers @ 1920x1440) to keep
+ *      cameracaptured well under its 152 MB jetsam high watermark.
+ *
  * Zero proprietary files, zero private symbols hardcoded by address.
  * License: MIT / APSL-2.0
  */
@@ -16,11 +31,21 @@
 extern void annibale_camera_set_dual_master(uint32_t sensor);
 
 static IMP original_bixi_capture_device_init;
+static IMP original_bixi_device_copy_sync_group;
+static IMP original_bixi_device_sync_groups;
+static IMP original_bixi_device_reset_sync_groups;
+static IMP original_bixi_device_copy_prop;
+static IMP original_bixi_device_get_prop;
+static IMP original_bixi_device_copy_prop_if;
+static IMP original_bixi_device_get_prop_if;
 
 struct bixi_sync_syms {
 	bool        ready;
+	unsigned    dlsym_hits;
+	unsigned    fallback_hits;
 	CFStringRef port_back;
 	CFStringRef port_back_superwide;
+	CFStringRef dev_prop_supported_sync_groups;
 	CFStringRef prop_active_streams;
 	CFStringRef prop_base_zoom_factors;
 	CFStringRef prop_base_zoom_by_port;
@@ -35,6 +60,7 @@ struct bixi_sync_syms {
 	CFStringRef prop_raw_pool_reqs;
 	CFStringRef prop_supported_streams;
 	CFStringRef prop_sync_master;
+	CFStringRef prop_zoom_by_port_output;
 	CFStringRef mk_master;
 	CFStringRef mk_slaves_by_port;
 	CFStringRef mk_ae_master;
@@ -45,10 +71,15 @@ struct bixi_sync_syms {
 static struct bixi_sync_syms bixi_syms;
 
 static CFStringRef
-bixi_sym_cfstr(const char *name)
+bixi_sym_cfstr_or(const char *name, CFStringRef fallback)
 {
 	CFStringRef *p = (CFStringRef *)dlsym(RTLD_DEFAULT, name);
-	return (p != NULL && *p != NULL) ? *p : NULL;
+	if (p != NULL && *p != NULL) {
+		bixi_syms.dlsym_hits++;
+		return *p;
+	}
+	bixi_syms.fallback_hits++;
+	return fallback;
 }
 
 static void
@@ -60,28 +91,78 @@ bixi_sync_init_syms(void)
 	bixi_syms.ready = true;
 	(void)dlopen("/System/Library/PrivateFrameworks/CMCaptureCore.framework/CMCaptureCore", RTLD_LAZY | RTLD_GLOBAL);
 	(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+	(void)dlopen("/System/Library/PrivateFrameworks/CMImaging.framework/CMImaging", RTLD_LAZY | RTLD_GLOBAL);
 
-	bixi_syms.port_back = bixi_sym_cfstr("kFigCapturePortType_BackFacingCamera");
-	bixi_syms.port_back_superwide = bixi_sym_cfstr("kFigCapturePortType_BackFacingSuperWideCamera");
-	bixi_syms.prop_active_streams = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_ActiveStreams");
-	bixi_syms.prop_base_zoom_factors = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_BaseZoomFactors");
-	bixi_syms.prop_base_zoom_by_port = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_BaseZoomFactorsByPortType");
-	bixi_syms.prop_extrinsics = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_Extrinsics");
-	bixi_syms.prop_master_config = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_MasterConfiguration");
-	bixi_syms.prop_master_config_keys = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_MasterConfigurationSupportedKeys");
-	bixi_syms.prop_max_slave_tm = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_MaximumNumberOfEnabledSlaveTimeMachines");
-	bixi_syms.prop_max_slave_fp = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_MaximumNumberOfSlaveStreamsWithFrameProcessingEnabled");
-	bixi_syms.prop_max_slave_noskip = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_MaximumNumberOfSlaveStreamsWithoutFrameSkipping");
-	bixi_syms.prop_midframe_sync = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_MidFrameSynchronizationEnabled");
-	bixi_syms.prop_min_master_slave_ratio = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_MinimumMasterToSlaveFrameRateRatio");
-	bixi_syms.prop_raw_pool_reqs = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_SensorRawOutputBufferPoolRequirements");
-	bixi_syms.prop_supported_streams = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_SupportedStreams");
-	bixi_syms.prop_sync_master = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupProperty_SynchronizationMaster");
-	bixi_syms.mk_master = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_Master");
-	bixi_syms.mk_slaves_by_port = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_SlaveConfigurationByPortType");
-	bixi_syms.mk_ae_master = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_AutoExposureControlMaster");
-	bixi_syms.mk_af_master = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_AutoFocusControlMaster");
-	bixi_syms.mk_awb_master = bixi_sym_cfstr("kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_AutoWhiteBalanceControlMaster");
+	bixi_syms.port_back = bixi_sym_cfstr_or("kFigCapturePortType_BackFacingCamera",
+	    CFSTR("PortTypeBack"));
+	bixi_syms.port_back_superwide = bixi_sym_cfstr_or("kFigCapturePortType_BackFacingSuperWideCamera",
+	    CFSTR("PortTypeBackSuperWide"));
+	bixi_syms.dev_prop_supported_sync_groups = bixi_sym_cfstr_or(
+	    "kFigCaptureDeviceProperty_SupportedSynchronizedStreamsGroups",
+	    CFSTR("SupportedSynchronizedStreamsGroups"));
+	bixi_syms.prop_active_streams = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_ActiveStreams",
+	    CFSTR("ActiveStreams"));
+	bixi_syms.prop_base_zoom_factors = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_BaseZoomFactors",
+	    CFSTR("BaseZoomFactors"));
+	bixi_syms.prop_base_zoom_by_port = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_BaseZoomFactorsByPortType",
+	    CFSTR("BaseZoomFactorsByPortType"));
+	bixi_syms.prop_extrinsics = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_Extrinsics",
+	    CFSTR("Extrinsics"));
+	bixi_syms.prop_master_config = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_MasterConfiguration",
+	    CFSTR("MasterConfiguration"));
+	bixi_syms.prop_master_config_keys = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_MasterConfigurationSupportedKeys",
+	    CFSTR("MasterConfigurationSupportedKeys"));
+	bixi_syms.prop_max_slave_tm = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_MaximumNumberOfEnabledSlaveTimeMachines",
+	    CFSTR("MaximumNumberOfEnabledSlaveTimeMachines"));
+	bixi_syms.prop_max_slave_fp = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_MaximumNumberOfSlaveStreamsWithFrameProcessingEnabled",
+	    CFSTR("MaximumNumberOfSlaveStreamsWithFrameProcessingEnabled"));
+	bixi_syms.prop_max_slave_noskip = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_MaximumNumberOfSlaveStreamsWithoutFrameSkipping",
+	    CFSTR("MaximumNumberOfSlaveStreamsWithoutFrameSkipping"));
+	bixi_syms.prop_midframe_sync = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_MidFrameSynchronizationEnabled",
+	    CFSTR("MidFrameSynchronizationEnabled"));
+	bixi_syms.prop_min_master_slave_ratio = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_MinimumMasterToSlaveFrameRateRatio",
+	    CFSTR("MinimumMasterToSlaveFrameRateRatio"));
+	bixi_syms.prop_raw_pool_reqs = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_SensorRawOutputBufferPoolRequirements",
+	    CFSTR("SensorRawOutputBufferPoolRequirements"));
+	bixi_syms.prop_supported_streams = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_SupportedStreams",
+	    CFSTR("SupportedStreams"));
+	bixi_syms.prop_sync_master = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_SynchronizationMaster",
+	    CFSTR("SynchronizationMaster"));
+	bixi_syms.prop_zoom_by_port_output = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupProperty_ZoomFactorByPortTypeAndOutput",
+	    CFSTR("ZoomFactorByPortTypeAndOutput"));
+	bixi_syms.mk_master = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_Master",
+	    CFSTR("Master"));
+	bixi_syms.mk_slaves_by_port = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_SlaveConfigurationByPortType",
+	    CFSTR("SlaveConfigurationByPortType"));
+	bixi_syms.mk_ae_master = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_AutoExposureControlMaster",
+	    CFSTR("AutoExposureControlMaster"));
+	bixi_syms.mk_af_master = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_AutoFocusControlMaster",
+	    CFSTR("AutoFocusControlMaster"));
+	bixi_syms.mk_awb_master = bixi_sym_cfstr_or(
+	    "kFigCaptureSynchronizedStreamsGroupMasterConfigurationKey_AutoWhiteBalanceControlMaster",
+	    CFSTR("AutoWhiteBalanceControlMaster"));
+
+	say("annibale: syncgroup: symbols ready (dlsym=%u fallback=%u)\n",
+	    bixi_syms.dlsym_hits, bixi_syms.fallback_hits);
 }
 
 struct bixi_sync_state {
@@ -92,7 +173,7 @@ struct bixi_sync_state {
 	id              sync_master;             /* non-owning BWFigCaptureStream */
 	CFArrayRef      streams;                 /* @[wide_stream, ultra_stream] */
 	CFArrayRef      active_streams;          /* current active BWFigCaptureStream array */
-	CFArrayRef      supported_fig_streams;   /* @[wide.figCaptureStream, ultra.figCaptureStream] */
+	CFArrayRef      supported_fig_streams;   /* @[wide._stream, ultra._stream] */
 	CFArrayRef      active_fig_streams;      /* current active figCaptureStream array */
 	CFDictionaryRef supported_props;         /* SupportedPropertiesDictionary */
 	CFDictionaryRef base_zoom_by_port;       /* { BackSuperWide: 1.0, Back: 2.0 } */
@@ -103,10 +184,78 @@ struct bixi_sync_state {
 	CFNumberRef     num_zero;
 	CFNumberRef     num_one;
 	uint32_t        last_master_sensor;
+	unsigned        unknown_logged;
 };
 
 static Class bixi_sync_group_cls;
 static ptrdiff_t bixi_sync_state_offset = -1;
+static pthread_mutex_t bixi_dev_map_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct bixi_dev_sync_entry {
+	id         device;
+	id         group;       /* owned (+1 retain) */
+	CFArrayRef group_array; /* owned (+1 retain): @[group] */
+};
+static struct bixi_dev_sync_entry bixi_dev_sync_map[4];
+
+static void
+bixi_dev_map_store(id device, id group, CFArrayRef arr)
+{
+	pthread_mutex_lock(&bixi_dev_map_lock);
+	int slot = -1;
+	for (int i = 0; i < 4; i++) {
+		if (bixi_dev_sync_map[i].device == device) {
+			slot = i;
+			break;
+		}
+		if (slot < 0 && bixi_dev_sync_map[i].device == nil) {
+			slot = i;
+		}
+	}
+	if (slot < 0) {
+		slot = 0;
+	}
+	if (bixi_dev_sync_map[slot].group_array != NULL) {
+		CFRelease(bixi_dev_sync_map[slot].group_array);
+	}
+	if (bixi_dev_sync_map[slot].group != nil) {
+		CFRelease((CFTypeRef)bixi_dev_sync_map[slot].group);
+	}
+	bixi_dev_sync_map[slot].device = device;
+	bixi_dev_sync_map[slot].group = (id)CFRetain((CFTypeRef)group);
+	bixi_dev_sync_map[slot].group_array = (CFArrayRef)CFRetain(arr);
+	pthread_mutex_unlock(&bixi_dev_map_lock);
+}
+
+static id
+bixi_dev_map_lookup_group(id device)
+{
+	id res = nil;
+	pthread_mutex_lock(&bixi_dev_map_lock);
+	for (int i = 0; i < 4; i++) {
+		if (bixi_dev_sync_map[i].device == device) {
+			res = bixi_dev_sync_map[i].group;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&bixi_dev_map_lock);
+	return res;
+}
+
+static CFArrayRef
+bixi_dev_map_lookup_array(id device)
+{
+	CFArrayRef res = NULL;
+	pthread_mutex_lock(&bixi_dev_map_lock);
+	for (int i = 0; i < 4; i++) {
+		if (bixi_dev_sync_map[i].device == device) {
+			res = bixi_dev_sync_map[i].group_array;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&bixi_dev_map_lock);
+	return res;
+}
 
 static inline struct bixi_sync_state *
 bixi_sync_get_state(id self)
@@ -122,6 +271,26 @@ bixi_sync_set_state(id self, struct bixi_sync_state *st)
 {
 	if (self != nil && bixi_sync_state_offset >= 0) {
 		*(struct bixi_sync_state **)((char *)self + bixi_sync_state_offset) = st;
+	}
+}
+
+static void
+bixi_set_super_ivar_ptr(id obj, const char *name, void *val)
+{
+	if (obj == nil) return;
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+	if (iv != NULL) {
+		*(void **)((char *)obj + ivar_getOffset(iv)) = val;
+	}
+}
+
+static void
+bixi_set_super_ivar_bool(id obj, const char *name, bool val)
+{
+	if (obj == nil) return;
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+	if (iv != NULL) {
+		*(bool *)((char *)obj + ivar_getOffset(iv)) = val;
 	}
 }
 
@@ -154,6 +323,12 @@ bixi_bw_stream_port(id bw_stream)
 	return ((CFStringRef (*)(id, SEL))objc_msgSend)(bw_stream, sel_registerName("portType"));
 }
 
+static bool
+bixi_str_eq(CFStringRef a, CFStringRef b)
+{
+	return a != NULL && b != NULL && CFEqual(a, b);
+}
+
 static uint32_t
 bixi_sensor_for_bw_stream(id bw_stream)
 {
@@ -161,10 +336,10 @@ bixi_sensor_for_bw_stream(id bw_stream)
 	if (pt == NULL) {
 		return 0u;
 	}
-	if (bixi_syms.port_back != NULL && CFEqual(pt, bixi_syms.port_back)) {
+	if (bixi_str_eq(pt, bixi_syms.port_back) || CFEqual(pt, CFSTR("PortTypeBack"))) {
 		return 1u;
 	}
-	if (bixi_syms.port_back_superwide != NULL && CFEqual(pt, bixi_syms.port_back_superwide)) {
+	if (bixi_str_eq(pt, bixi_syms.port_back_superwide) || CFEqual(pt, CFSTR("PortTypeBackSuperWide"))) {
 		return 3u;
 	}
 	return 0u;
@@ -280,12 +455,8 @@ bixi_sync_state_create(id wide_stream, id ultra_stream)
 	float z_ultra = 1.0f, z_wide = 2.0f;
 	CFNumberRef n_ultra = CFNumberCreate(NULL, kCFNumberFloat32Type, &z_ultra);
 	CFNumberRef n_wide = CFNumberCreate(NULL, kCFNumberFloat32Type, &z_wide);
-	if (bixi_syms.port_back_superwide != NULL) {
-		CFDictionarySetValue(bz, bixi_syms.port_back_superwide, n_ultra);
-	}
-	if (bixi_syms.port_back != NULL) {
-		CFDictionarySetValue(bz, bixi_syms.port_back, n_wide);
-	}
+	CFDictionarySetValue(bz, bixi_syms.port_back_superwide, n_ultra);
+	CFDictionarySetValue(bz, bixi_syms.port_back, n_wide);
 	CFRelease(n_ultra);
 	CFRelease(n_wide);
 	st->base_zoom_by_port = bz;
@@ -299,38 +470,36 @@ bixi_sync_state_create(id wide_stream, id ultra_stream)
 	CFDataRef eye_data = CFDataCreate(NULL, (const UInt8 *)eye3x4, sizeof(eye3x4));
 	CFMutableDictionaryRef ext = CFDictionaryCreateMutable(NULL, 2,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	if (bixi_syms.port_back != NULL && bixi_syms.port_back_superwide != NULL) {
-		CFMutableDictionaryRef sub_w = CFDictionaryCreateMutable(NULL, 1,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		CFMutableDictionaryRef sub_u = CFDictionaryCreateMutable(NULL, 1,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		CFDictionarySetValue(sub_w, bixi_syms.port_back_superwide, eye_data);
-		CFDictionarySetValue(sub_u, bixi_syms.port_back, eye_data);
-		CFDictionarySetValue(ext, bixi_syms.port_back, sub_w);
-		CFDictionarySetValue(ext, bixi_syms.port_back_superwide, sub_u);
-		CFRelease(sub_w);
-		CFRelease(sub_u);
-	}
+	CFMutableDictionaryRef sub_w = CFDictionaryCreateMutable(NULL, 1,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef sub_u = CFDictionaryCreateMutable(NULL, 1,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(sub_w, bixi_syms.port_back_superwide, eye_data);
+	CFDictionarySetValue(sub_u, bixi_syms.port_back, eye_data);
+	CFDictionarySetValue(ext, bixi_syms.port_back, sub_w);
+	CFDictionarySetValue(ext, bixi_syms.port_back_superwide, sub_u);
+	CFRelease(sub_w);
+	CFRelease(sub_u);
 	CFRelease(eye_data);
 	st->extrinsics = ext;
 
 	/* MasterConfigurationSupportedKeys */
-	const void *mkeys[5];
-	CFIndex mkn = 0;
-	if (bixi_syms.mk_master != NULL) mkeys[mkn++] = bixi_syms.mk_master;
-	if (bixi_syms.mk_slaves_by_port != NULL) mkeys[mkn++] = bixi_syms.mk_slaves_by_port;
-	if (bixi_syms.mk_ae_master != NULL) mkeys[mkn++] = bixi_syms.mk_ae_master;
-	if (bixi_syms.mk_af_master != NULL) mkeys[mkn++] = bixi_syms.mk_af_master;
-	if (bixi_syms.mk_awb_master != NULL) mkeys[mkn++] = bixi_syms.mk_awb_master;
-	st->master_config_keys = CFArrayCreate(NULL, mkeys, mkn, &kCFTypeArrayCallBacks);
+	const void *mkeys[5] = {
+		bixi_syms.mk_master,
+		bixi_syms.mk_slaves_by_port,
+		bixi_syms.mk_ae_master,
+		bixi_syms.mk_af_master,
+		bixi_syms.mk_awb_master,
+	};
+	st->master_config_keys = CFArrayCreate(NULL, mkeys, 5, &kCFTypeArrayCallBacks);
 
 	st->master_config = CFDictionaryCreate(NULL, NULL, NULL, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
-	/* SensorRawOutputBufferPoolRequirements */
+	/* Right-sized SensorRawOutputBufferPoolRequirements (keep cameracaptured well under 152 MB jetsam) */
 	CFMutableDictionaryRef rp = CFDictionaryCreateMutable(NULL, 6,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	int32_t v_cnt = 4, v_w = 4096, v_h = 3072, v_al = 64, v_pf = 0x42475241;
+	int32_t v_cnt = 2, v_w = 1920, v_h = 1440, v_al = 64, v_pf = 0x42475241;
 	CFNumberRef nc = CFNumberCreate(NULL, kCFNumberSInt32Type, &v_cnt);
 	CFNumberRef nw = CFNumberCreate(NULL, kCFNumberSInt32Type, &v_w);
 	CFNumberRef nh = CFNumberCreate(NULL, kCFNumberSInt32Type, &v_h);
@@ -356,8 +525,27 @@ bixi_sync_state_create(id wide_stream, id ultra_stream)
 }
 
 static void
+bixi_sync_populate_super_ivars(id grp, struct bixi_sync_state *st)
+{
+	/* Mirror into inherited BWFigCaptureSynchronizedStreamsGroup ivars (non-retaining; cleared in dealloc) */
+	bixi_set_super_ivar_ptr(grp, "_streams", (void *)st->streams);
+	bixi_set_super_ivar_ptr(grp, "_activeStreams", (void *)st->active_streams);
+	bixi_set_super_ivar_ptr(grp, "_synchronizationMaster", (void *)st->sync_master);
+	bixi_set_super_ivar_ptr(grp, "_defaultSynchronizationMaster", (void *)st->wide_stream);
+	bixi_set_super_ivar_ptr(grp, "_supportedProperties", (void *)st->supported_props);
+	bixi_set_super_ivar_bool(grp, "_synchronizationMasterIsConfigurable", true);
+	bixi_set_super_ivar_bool(grp, "_stopSupported", false);
+}
+
+static void
 bixi_sync_dealloc(id self, SEL sel)
 {
+	/* Clear mirrored superclass ivars before calling super dealloc so superclass does not over-release */
+	bixi_set_super_ivar_ptr(self, "_streams", NULL);
+	bixi_set_super_ivar_ptr(self, "_activeStreams", NULL);
+	bixi_set_super_ivar_ptr(self, "_synchronizationMaster", NULL);
+	bixi_set_super_ivar_ptr(self, "_defaultSynchronizationMaster", NULL);
+	bixi_set_super_ivar_ptr(self, "_supportedProperties", NULL);
 	struct bixi_sync_state *st = bixi_sync_get_state(self);
 	if (st != NULL) {
 		bixi_sync_set_state(self, NULL);
@@ -412,6 +600,7 @@ bixi_sync_set_master_prop(id self, __unused SEL sel, id master)
 	if (st == NULL || master == nil) return;
 	pthread_mutex_lock(&st->lock);
 	st->sync_master = master;
+	bixi_set_super_ivar_ptr(self, "_synchronizationMaster", (void *)master);
 	uint32_t s = bixi_sensor_for_bw_stream(master);
 	pthread_mutex_unlock(&st->lock);
 	if (s != 0u) {
@@ -472,41 +661,58 @@ bixi_sync_lookup_prop(struct bixi_sync_state *st, CFStringRef key, int *err)
 	if (CFEqual(key, CFSTR("SupportedPropertiesDictionary"))) {
 		return st->supported_props;
 	}
-	if (bixi_syms.prop_active_streams != NULL && CFEqual(key, bixi_syms.prop_active_streams)) {
+	if (bixi_str_eq(key, bixi_syms.prop_active_streams) || CFEqual(key, CFSTR("ActiveStreams"))) {
 		return st->active_fig_streams;
 	}
-	if (bixi_syms.prop_supported_streams != NULL && CFEqual(key, bixi_syms.prop_supported_streams)) {
+	if (bixi_str_eq(key, bixi_syms.prop_supported_streams) || CFEqual(key, CFSTR("SupportedStreams"))) {
 		return st->supported_fig_streams;
 	}
-	if (bixi_syms.prop_sync_master != NULL && CFEqual(key, bixi_syms.prop_sync_master)) {
+	if (bixi_str_eq(key, bixi_syms.prop_sync_master) || CFEqual(key, CFSTR("SynchronizationMaster"))) {
 		return bixi_bw_stream_fig(st->sync_master);
 	}
-	if ((bixi_syms.prop_base_zoom_by_port != NULL && CFEqual(key, bixi_syms.prop_base_zoom_by_port)) ||
-	    (bixi_syms.prop_base_zoom_factors != NULL && CFEqual(key, bixi_syms.prop_base_zoom_factors))) {
+	if (bixi_str_eq(key, bixi_syms.prop_base_zoom_by_port) ||
+	    bixi_str_eq(key, bixi_syms.prop_base_zoom_factors) ||
+	    CFEqual(key, CFSTR("BaseZoomFactorsByPortType")) ||
+	    CFEqual(key, CFSTR("BaseZoomFactors"))) {
 		return st->base_zoom_by_port;
 	}
-	if (bixi_syms.prop_extrinsics != NULL && CFEqual(key, bixi_syms.prop_extrinsics)) {
+	if (bixi_str_eq(key, bixi_syms.prop_extrinsics) || CFEqual(key, CFSTR("Extrinsics"))) {
 		return st->extrinsics;
 	}
-	if (bixi_syms.prop_master_config_keys != NULL && CFEqual(key, bixi_syms.prop_master_config_keys)) {
+	if (bixi_str_eq(key, bixi_syms.prop_master_config_keys) ||
+	    CFEqual(key, CFSTR("MasterConfigurationSupportedKeys"))) {
 		return st->master_config_keys;
 	}
-	if (bixi_syms.prop_master_config != NULL && CFEqual(key, bixi_syms.prop_master_config)) {
+	if (bixi_str_eq(key, bixi_syms.prop_master_config) ||
+	    CFEqual(key, CFSTR("MasterConfiguration"))) {
 		return st->master_config;
 	}
-	if (bixi_syms.prop_min_master_slave_ratio != NULL && CFEqual(key, bixi_syms.prop_min_master_slave_ratio)) {
+	if (bixi_str_eq(key, bixi_syms.prop_min_master_slave_ratio) ||
+	    CFEqual(key, CFSTR("MinimumMasterToSlaveFrameRateRatio"))) {
 		return st->num_one;
 	}
-	if ((bixi_syms.prop_max_slave_tm != NULL && CFEqual(key, bixi_syms.prop_max_slave_tm)) ||
-	    (bixi_syms.prop_max_slave_fp != NULL && CFEqual(key, bixi_syms.prop_max_slave_fp)) ||
-	    (bixi_syms.prop_max_slave_noskip != NULL && CFEqual(key, bixi_syms.prop_max_slave_noskip))) {
+	if (bixi_str_eq(key, bixi_syms.prop_max_slave_tm) ||
+	    bixi_str_eq(key, bixi_syms.prop_max_slave_fp) ||
+	    bixi_str_eq(key, bixi_syms.prop_max_slave_noskip) ||
+	    CFEqual(key, CFSTR("MaximumNumberOfEnabledSlaveTimeMachines")) ||
+	    CFEqual(key, CFSTR("MaximumNumberOfSlaveStreamsWithFrameProcessingEnabled")) ||
+	    CFEqual(key, CFSTR("MaximumNumberOfSlaveStreamsWithoutFrameSkipping"))) {
 		return st->num_zero;
 	}
-	if (bixi_syms.prop_midframe_sync != NULL && CFEqual(key, bixi_syms.prop_midframe_sync)) {
+	if (bixi_str_eq(key, bixi_syms.prop_midframe_sync) ||
+	    CFEqual(key, CFSTR("MidFrameSynchronizationEnabled"))) {
 		return kCFBooleanFalse;
 	}
-	if (bixi_syms.prop_raw_pool_reqs != NULL && CFEqual(key, bixi_syms.prop_raw_pool_reqs)) {
+	if (bixi_str_eq(key, bixi_syms.prop_raw_pool_reqs) ||
+	    CFEqual(key, CFSTR("SensorRawOutputBufferPoolRequirements"))) {
 		return st->raw_pool_reqs;
+	}
+	if (st->unknown_logged < 16u) {
+		char kbuf[96];
+		st->unknown_logged++;
+		if (CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8)) {
+			say("annibale: syncgroup: unhandled prop '%s'\n", kbuf);
+		}
 	}
 	if (err != NULL) *err = -12783;
 	return NULL;
@@ -530,6 +736,17 @@ bixi_sync_copy_property(id self, __unused SEL sel, CFStringRef key, int *err)
 }
 
 static id
+bixi_sync_copy_property_if(id self, SEL sel, CFStringRef key, int *err)
+{
+	int local_err = 0;
+	id res = bixi_sync_copy_property(self, sel, key, &local_err);
+	if (err != NULL) {
+		*err = (local_err == -12783) ? 0 : local_err;
+	}
+	return res;
+}
+
+static id
 bixi_sync_get_property(id self, __unused SEL sel, CFStringRef key, int *err)
 {
 	struct bixi_sync_state *st = bixi_sync_get_state(self);
@@ -543,6 +760,17 @@ bixi_sync_get_property(id self, __unused SEL sel, CFStringRef key, int *err)
 	return (id)v;
 }
 
+static id
+bixi_sync_get_property_if(id self, SEL sel, CFStringRef key, int *err)
+{
+	int local_err = 0;
+	id res = bixi_sync_get_property(self, sel, key, &local_err);
+	if (err != NULL) {
+		*err = (local_err == -12783) ? 0 : local_err;
+	}
+	return res;
+}
+
 static int
 bixi_sync_set_property(id self, __unused SEL sel, CFStringRef key, id val)
 {
@@ -552,15 +780,16 @@ bixi_sync_set_property(id self, __unused SEL sel, CFStringRef key, id val)
 	}
 	uint32_t new_sensor = 0u;
 	pthread_mutex_lock(&st->lock);
-	if (bixi_syms.prop_master_config != NULL && CFEqual(key, bixi_syms.prop_master_config) &&
+	if ((bixi_str_eq(key, bixi_syms.prop_master_config) || CFEqual(key, CFSTR("MasterConfiguration"))) &&
 	    val != nil && CFGetTypeID((CFTypeRef)val) == CFDictionaryGetTypeID()) {
 		if (st->master_config != NULL) CFRelease(st->master_config);
 		st->master_config = CFDictionaryCreateCopy(NULL, (CFDictionaryRef)val);
-		if (bixi_syms.mk_master != NULL) {
-			CFTypeRef mfig = CFDictionaryGetValue((CFDictionaryRef)val, bixi_syms.mk_master);
-			new_sensor = bixi_sensor_for_fig_stream(st, mfig);
+		CFTypeRef mfig = CFDictionaryGetValue((CFDictionaryRef)val, bixi_syms.mk_master);
+		if (mfig == NULL) {
+			mfig = CFDictionaryGetValue((CFDictionaryRef)val, CFSTR("Master"));
 		}
-	} else if (bixi_syms.prop_active_streams != NULL && CFEqual(key, bixi_syms.prop_active_streams) &&
+		new_sensor = bixi_sensor_for_fig_stream(st, mfig);
+	} else if ((bixi_str_eq(key, bixi_syms.prop_active_streams) || CFEqual(key, CFSTR("ActiveStreams"))) &&
 	    val != nil && CFGetTypeID((CFTypeRef)val) == CFArrayGetTypeID()) {
 		if (st->active_fig_streams != NULL) CFRelease(st->active_fig_streams);
 		st->active_fig_streams = CFArrayCreateCopy(NULL, (CFArrayRef)val);
@@ -587,6 +816,7 @@ bixi_sync_set_active_streams(id self, __unused SEL sel, id streams_arr)
 	if (streams_arr != nil && CFGetTypeID((CFTypeRef)streams_arr) == CFArrayGetTypeID()) {
 		if (st->active_streams != NULL) CFRelease(st->active_streams);
 		st->active_streams = CFArrayCreateCopy(NULL, (CFArrayRef)streams_arr);
+		bixi_set_super_ivar_ptr(self, "_activeStreams", (void *)st->active_streams);
 		if (st->active_fig_streams != NULL) CFRelease(st->active_fig_streams);
 		st->active_fig_streams = bixi_make_fig_stream_array(st->active_streams);
 		if (CFArrayGetCount(st->active_streams) == 1) {
@@ -653,8 +883,11 @@ bixi_sync_ensure_class(void)
 		{ "figCaptureSynchronizedStreamsGroup", "^v@:", (IMP)bixi_sync_fig_obj },
 		{ "supportedProperties", "@@:", (IMP)bixi_sync_supported_props },
 		{ "copyProperty:error:", "@@:@^i", (IMP)bixi_sync_copy_property },
+		{ "copyPropertyIfSupported:error:", "@@:@^i", (IMP)bixi_sync_copy_property_if },
 		{ "getProperty:error:", "@@:@^i", (IMP)bixi_sync_get_property },
+		{ "getPropertyIfSupported:error:", "@@:@^i", (IMP)bixi_sync_get_property_if },
 		{ "setProperty:value:", "i@:@@", (IMP)bixi_sync_set_property },
+		{ "setPropertyIfSupported:value:", "i@:@@", (IMP)bixi_sync_set_property },
 		{ "setActiveStreams:", "i@:@", (IMP)bixi_sync_set_active_streams },
 		{ "setMasterStream:slaveConfigurationsByPortType:", "i@:@@", (IMP)bixi_sync_set_master_stream },
 		{ "setCameraControlsMasterStream:", "i@:@", (IMP)bixi_sync_set_controls_master },
@@ -671,6 +904,26 @@ bixi_sync_ensure_class(void)
 	return cls;
 }
 
+static bool
+bixi_streams_request_is_dual_wide(id streams_arr)
+{
+	if (streams_arr == nil || CFGetTypeID((CFTypeRef)streams_arr) != CFArrayGetTypeID()) {
+		return false;
+	}
+	CFIndex n = CFArrayGetCount((CFArrayRef)streams_arr);
+	if (n < 2) {
+		return false;
+	}
+	bool has_wide = false, has_ultra = false;
+	for (CFIndex i = 0; i < n; i++) {
+		id s = (id)CFArrayGetValueAtIndex((CFArrayRef)streams_arr, i);
+		uint32_t sens = bixi_sensor_for_bw_stream(s);
+		if (sens == 1u) has_wide = true;
+		else if (sens == 3u) has_ultra = true;
+	}
+	return has_wide && has_ultra;
+}
+
 /* -[BWFigCaptureDevice initWithFigCaptureDevice:deviceID:] hook */
 static id
 bixi_capture_device_init(id self, SEL selector, void *fig_device, id device_id)
@@ -680,9 +933,6 @@ bixi_capture_device_init(id self, SEL selector, void *fig_device, id device_id)
 		return nil;
 	}
 	bixi_sync_init_syms();
-	if (bixi_syms.port_back == NULL || bixi_syms.port_back_superwide == NULL) {
-		return obj;
-	}
 	CFArrayRef streams = ((CFArrayRef (*)(id, SEL))objc_msgSend)(obj, sel_registerName("streams"));
 	if (streams == NULL) {
 		return obj;
@@ -691,24 +941,14 @@ bixi_capture_device_init(id self, SEL selector, void *fig_device, id device_id)
 	CFIndex n = CFArrayGetCount(streams);
 	for (CFIndex i = 0; i < n; i++) {
 		id s = (id)CFArrayGetValueAtIndex(streams, i);
-		CFStringRef pt = bixi_bw_stream_port(s);
-		if (pt == NULL) continue;
-		if (CFEqual(pt, bixi_syms.port_back)) {
+		uint32_t sens = bixi_sensor_for_bw_stream(s);
+		if (sens == 1u) {
 			wide_stream = s;
-		} else if (CFEqual(pt, bixi_syms.port_back_superwide)) {
+		} else if (sens == 3u) {
 			ultra_stream = s;
 		}
 	}
 	if (wide_stream == nil || ultra_stream == nil) {
-		return obj;
-	}
-	Ivar iv = class_getInstanceVariable(object_getClass(obj), "_synchronizedStreamsGroups");
-	if (iv == NULL) {
-		say("annibale: media: BWFigCaptureDevice has no _synchronizedStreamsGroups ivar; skipping Dual Wide\n");
-		return obj;
-	}
-	CFArrayRef cur = (CFArrayRef)object_getIvar(obj, iv);
-	if (cur != NULL && CFArrayGetCount(cur) > 0) {
 		return obj;
 	}
 	Class grp_cls = bixi_sync_ensure_class();
@@ -725,13 +965,121 @@ bixi_capture_device_init(id self, SEL selector, void *fig_device, id device_id)
 		return obj;
 	}
 	bixi_sync_set_state(grp, st);
+	bixi_sync_populate_super_ivars(grp, st);
+
 	const void *one_grp[1] = { grp };
 	CFArrayRef arr = CFArrayCreate(NULL, one_grp, 1, &kCFTypeArrayCallBacks);
-	CFRelease((CFTypeRef)grp); /* owned by arr */
-	if (cur != NULL) {
-		CFRelease(cur);
+	bixi_dev_map_store(obj, grp, arr);
+
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), "_synchronizedStreamsGroups");
+	if (iv != NULL) {
+		CFArrayRef cur = (CFArrayRef)object_getIvar(obj, iv);
+		if (cur == NULL || CFArrayGetCount(cur) == 0) {
+			/* Transfer one +1 ref of arr to BWFigCaptureDevice's ivar; do NOT CFRelease Apple's empty singleton. */
+			object_setIvar(obj, iv, (id)CFRetain(arr));
+		}
 	}
-	object_setIvar(obj, iv, (id)arr);
+	CFRelease(arr);
+	CFRelease((CFTypeRef)grp);
 	say("annibale: media: attached AnnibaleSyncStreamsGroup (Back + BackSuperWide) for native 0.5x/1x Dual Wide Camera\n");
 	return obj;
+}
+
+/* -[BWFigCaptureDevice synchronizedStreamsGroups] hook */
+static id
+bixi_device_sync_groups(id self, SEL selector)
+{
+	CFArrayRef arr = bixi_dev_map_lookup_array(self);
+	if (arr != NULL) {
+		return (id)arr;
+	}
+	return ((id (*)(id, SEL))original_bixi_device_sync_groups)(self, selector);
+}
+
+/* -[BWFigCaptureDevice copySynchronizedStreamsGroupForStreams:error:] hook */
+static id
+bixi_device_copy_sync_group(id self, SEL selector, id streams_arr, int *err)
+{
+	id grp = bixi_dev_map_lookup_group(self);
+	if (grp != nil && bixi_streams_request_is_dual_wide(streams_arr)) {
+		if (err != NULL) *err = 0;
+		say("annibale: syncgroup: copySynchronizedStreamsGroupForStreams -> AnnibaleSyncStreamsGroup\n");
+		return (id)CFRetain((CFTypeRef)grp);
+	}
+	return ((id (*)(id, SEL, id, int *))original_bixi_device_copy_sync_group)(self, selector, streams_arr, err);
+}
+
+/* -[BWFigCaptureDevice resetSynchronizedStreamsGroups] hook */
+static void
+bixi_device_reset_sync_groups(id self, SEL selector)
+{
+	id grp = bixi_dev_map_lookup_group(self);
+	if (grp != nil) {
+		struct bixi_sync_state *st = bixi_sync_get_state(grp);
+		if (st != NULL) {
+			bixi_sync_switch_master_sensor(st, 1u, "resetSynchronizedStreamsGroups");
+		}
+		return;
+	}
+	((void (*)(id, SEL))original_bixi_device_reset_sync_groups)(self, selector);
+}
+
+static bool
+bixi_key_is_supported_sync_groups(CFStringRef key)
+{
+	if (key == NULL) return false;
+	return bixi_str_eq(key, bixi_syms.dev_prop_supported_sync_groups) ||
+	    CFEqual(key, CFSTR("SupportedSynchronizedStreamsGroups"));
+}
+
+static id
+bixi_device_copy_prop(id self, SEL selector, CFStringRef key, int *err)
+{
+	if (bixi_key_is_supported_sync_groups(key)) {
+		static bool logged;
+		if (!logged) {
+			logged = true;
+			say("annibale: syncgroup: observed BWFigCaptureDevice copyProperty:SupportedSynchronizedStreamsGroups\n");
+		}
+	}
+	return ((id (*)(id, SEL, CFStringRef, int *))original_bixi_device_copy_prop)(self, selector, key, err);
+}
+
+static id
+bixi_device_copy_prop_if(id self, SEL selector, CFStringRef key, int *err)
+{
+	if (bixi_key_is_supported_sync_groups(key)) {
+		static bool logged;
+		if (!logged) {
+			logged = true;
+			say("annibale: syncgroup: observed BWFigCaptureDevice copyPropertyIfSupported:SupportedSynchronizedStreamsGroups\n");
+		}
+	}
+	return ((id (*)(id, SEL, CFStringRef, int *))original_bixi_device_copy_prop_if)(self, selector, key, err);
+}
+
+static id
+bixi_device_get_prop(id self, SEL selector, CFStringRef key, int *err)
+{
+	if (bixi_key_is_supported_sync_groups(key)) {
+		static bool logged;
+		if (!logged) {
+			logged = true;
+			say("annibale: syncgroup: observed BWFigCaptureDevice getProperty:SupportedSynchronizedStreamsGroups\n");
+		}
+	}
+	return ((id (*)(id, SEL, CFStringRef, int *))original_bixi_device_get_prop)(self, selector, key, err);
+}
+
+static id
+bixi_device_get_prop_if(id self, SEL selector, CFStringRef key, int *err)
+{
+	if (bixi_key_is_supported_sync_groups(key)) {
+		static bool logged;
+		if (!logged) {
+			logged = true;
+			say("annibale: syncgroup: observed BWFigCaptureDevice getPropertyIfSupported:SupportedSynchronizedStreamsGroups\n");
+		}
+	}
+	return ((id (*)(id, SEL, CFStringRef, int *))original_bixi_device_get_prop_if)(self, selector, key, err);
 }
