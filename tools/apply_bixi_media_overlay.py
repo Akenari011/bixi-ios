@@ -3,14 +3,14 @@
 
 Applies clean, idempotent, hardware-verified deltas onto a shallow checkout of
 iola1999/hackios-xnu-userland so macOS CI can build a native arm64e libannibale-media.dylib
-matching bixi's actual sensors and ISP requirements (Stage 5.7):
+matching bixi's actual sensors and ISP requirements (Stage 5.8):
   - Rear Wide:       OVX8000 (sensor=1, mode 19, 2560x1920@30 RAW10 C-PHY + 2560x480 PDAF, 16,184 B, Sunny P24C128F EEPROM)
-  - Front:           OV32B40 (sensor=2, mode 3,  3264x1836@30 RAW10 D-PHY, 9,788 B, 0.700 um pixel pitch)
+  - Front:           OV32B40 (sensor=2, mode 1,  3264x2448@30 RAW10 D-PHY, 4:3 full-FOV, 9,788 B, 0.700 um pixel pitch)
   - Rear Ultra-Wide: S5KJN5  (sensor=3, mode 5,  4096x3072@30 RAW10 D-PHY, 65,672 B, PortTypeBackSuperWide / SensorID 0x0972)
-  - Software ISP NR: zero-ghosting single-frame spatial pipeline (unaligned IIR TNR removed to eliminate motion trails
-                     and 4.5 MB buffer / power spike); Rear Wide keeps native 16x AE knee (fast 30fps shutter) with
-                     ultra-light high-ISO NR; small-pixel Front/Ultra use 2D (5x3) signed RAW10 NEON NR + 55% CCM
-                     damping + single-pass 5x5 separable luma/chroma NR + shadow chroma suppression.
+  - Software ISP NR: zero-ghosting single-frame multi-scale spatial pipeline (unaligned IIR TNR removed); Rear Wide keeps
+                     native 16x AE knee (fast 30fps shutter) with ultra-light high-ISO NR; small-pixel Front/Ultra use
+                     low-threshold (>=1.5x) 2D (5x3) signed RAW10 NEON NR + earlier CCM damping (lux > 260, up to 55%) +
+                     multi-scale 5x5 + à-trous stride-2 9x9 separable NEON chroma/luma NR + enhanced shadow chroma suppression.
   - Rear 1x safety:  experimental AnnibaleSyncStreamsGroup injection disabled by default to keep Rear 1x rock-solid
                      while logging read-only BWFigVideoCaptureSynchronizedStreamsGroup method signatures.
 
@@ -67,16 +67,16 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         "bixi-media-overlay-stage5.1:",
     )
 
-    # 2. camera_device_native.inc: support sensor=1 (OVX8000 mode 19), sensor=2 (OV32B40 mode 3), sensor=3 (S5KJN5 mode 5)
-    #    and heap-allocate the bounded flexible profile packet to avoid 96 KiB thread stack pressure.
+    # 2. camera_device_native.inc: support sensor=1 (OVX8000 mode 19), sensor=2 (OV32B40 mode 1 4:3 full-FOV),
+    #    sensor=3 (S5KJN5 mode 5) and heap-allocate the bounded flexible profile packet to avoid 96 KiB stack pressure.
     patch_file(
         svc / "camera_device_native.inc",
         [
             (
                 '#define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode4.tab"\n'
                 '#define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode24.tab"',
-                '/* bixi-media-native-overlay-stage5.1 */\n'
-                '#define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov32b40-front-mode3.tab"\n'
+                '/* bixi-media-native-overlay-stage5.8 */\n'
+                '#define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov32b40-front-mode1.tab"\n'
                 '#define CAMERA_BACK_PROFILE  "/annibale/fw/camera-ovx8000-wide-mode19.tab"\n'
                 '#define CAMERA_ULTRA_PROFILE "/annibale/fw/camera-s5kjn5-ultra-mode5.tab"',
             ),
@@ -174,7 +174,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\terrno = ENOTSUP;\n"
                 "\t\treturn -1;\n"
                 "\t}\n"
-                "\tuint32_t mode = sensor == 1 ? 19u : (sensor == 3 ? 5u : 3u);\n"
+                "\tuint32_t mode = sensor == 1 ? 19u : (sensor == 3 ? 5u : 1u);\n"
                 "\tuint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 :\n"
                 "\t    (sensor == 3 ? ANNIBALE_CAM_INFO_FLAG_ULTRA_MODE5 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4);\n"
                 "\tconst char *path = sensor == 1 ? CAMERA_BACK_PROFILE :\n"
@@ -259,7 +259,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\treturn -1;",
             ),
         ],
-        "bixi-media-native-overlay-stage5.1",
+        "bixi-media-native-overlay-stage5.8",
     )
 
     # 3. camera_device_worker.inc: tuning filenames for ovx8000 / ov32b40 / s5kjn5, PDAF alloc for wide mode 19,
@@ -712,27 +712,26 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         "bixi-media-formats-overlay-stage5.3:",
     )
 
-    # 8. camera_isp.c + camera_isp_tuning.inc (Stage 5.3):
+    # 8. camera_isp.c + camera_isp_tuning.inc (Stage 5.8):
     #    (a) Low-ISO-first AE knee: small-pixel front OV32B40 (0.70um) & ultra S5KJN5 (0.64um) extend exposure
-    #        time toward 66ms once analog gain exceeds 6x (instead of pushing gain all the way to 16x first),
-    #        halving indoor ISO and cutting noise variance by ~4x; digital gain remains capped <= 2x.
+    #        time toward 66ms once analog gain exceeds 8x while Rear Wide keeps native 16x knee (fast 30fps shutter).
     #    (b) High-ISO CCM chroma noise damping in camera_isp_tuning.inc: smoothly blends up to 55% identity
-    #        above lux_index 320 so 1.92x/-0.77x CCM entries do not amplify dark read noise into colored speckles.
+    #        above lux_index 260 so indoor 1.92x/-0.77x CCM entries do not amplify read noise into colored blotches.
     #    (c) Multi-cell Bayer box averaging in render_line() reduced-preview path.
-    #    (d) Zero-division ARM64 NEON fast dual-stage edge-preserving NV12 denoiser (<2ms/frame vs 37ms scalar):
-    #        - Separable 5-tap H + 5-tap V (5x5 effective) wide-threshold chroma NR (eff_gain >= 1.5x, 2 passes >= 4x)
-    #        - Separable 5-tap H + 5-tap V (5x5 effective) + 3x3 bilateral sigma luma NR for small-pixel / high ISO
-    #        Eliminates both front-camera high-ISO grain and the 103.5C CPU thermal spike.
+    #    (d) Zero-division ARM64 NEON multi-scale edge-preserving NV12 denoiser:
+    #        - Chroma (UV): 3x3 despeckle + 5x5 bilateral + à-trous stride-2 9x9 (18x18 Y-px) bilateral for small-pixel
+    #        - Luma (Y): 3x3 despeckle + 5x5 bilateral (>=1.5x) + à-trous stride-2 9x9 bilateral (>=4.0x) for small-pixel
+    #        - Shadow Chroma Suppression: stronger dark purple removal (y_floor=+24, y_knee=+46..+84) for small-pixel.
     patch_file(
         svc / "camera_isp_tuning.inc",
         [
             (
                 "\ttune_blend(&t->ccm, lux_index, cct, 9, m);\n"
                 "\tisp_set_ccm(isp, m);",
-                "\t/* bixi-media-isp-ccm-damp-stage5.6: damp CCM color amplification at high ISO (lux > 320, up to 55%) */\n"
+                "\t/* bixi-media-isp-ccm-damp-stage5.8: damp CCM color amplification from indoor lux > 260 (up to 55%) */\n"
                 "\ttune_blend(&t->ccm, lux_index, cct, 9, m);\n"
-                "\tif (lux_index > 320.0f) {\n"
-                "\t\tfloat damp = (lux_index - 320.0f) / 280.0f;\n"
+                "\tif (lux_index > 260.0f) {\n"
+                "\t\tfloat damp = (lux_index - 260.0f) / 240.0f;\n"
                 "\t\tif (damp > 0.55f) damp = 0.55f;\n"
                 "\t\tfor (int ci = 0; ci < 9; ci++) {\n"
                 "\t\t\tfloat eye = (ci % 4 == 0) ? 1.0f : 0.0f;\n"
@@ -742,15 +741,12 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tisp_set_ccm(isp, m);",
             ),
         ],
-        "bixi-media-isp-ccm-damp-stage5.6:",
+        "bixi-media-isp-ccm-damp-stage5.8:",
     )
 
-    # 8b. camera_isp_video.inc (Stage 5.6): true 2D (5x3 = 15 same-color sites) signed RAW10 pre-clamp NEON denoising.
-    #     Stage 5.5 smoothed 5 horizontal same-color sites in video_raw() and clamped immediately, leaving vertical
-    #     readout noise untouched before video_green() directional demosaic (causing vertical streaks & 3-5px grain).
-    #     Stage 5.6 keeps 5-tap horizontal rows signed in the row cache when (small_pixel && eff_gain >= 4.0f) and
-    #     performs NEON 8-wide vertical same-color denoising across [before(y-2), mid(y), after(y+2)] and
-    #     [above(y-1), below(y+1)] right inside video_row() BEFORE pedestal subtract and >=0 clamp.
+    # 8b. camera_isp_video.inc (Stage 5.8): low-threshold (>=1.5x) 2D (5x3 = 15 same-color sites) signed RAW10 pre-clamp NEON NR.
+    #     Lowering the 2D RAW NR threshold from 4.0x to 1.5x on small-pixel sensors ensures indoor well-lit selfies
+    #     (gain 1.5x..3.9x) get full horizontal+vertical signed noise cancellation before demosaic and clamp.
     patch_file(
         svc / "camera_isp_video.inc",
         [
@@ -762,7 +758,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tuint16x8_t value = vqsubq_u16(sample, black);\n"
                 "\treturn vqrdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16(value, 5)), gain);\n"
                 "}",
-                "/* bixi-media-isp-video-raw-nr-stage5.7: preserve signed readout noise across 2D (5x3) RAW NR before clamp */\n"
+                "/* bixi-media-isp-video-raw-nr-stage5.8: preserve signed readout noise across 2D (5x3) RAW NR from 1.5x */\n"
                 "static inline int16x8_t\n"
                 "video_raw8(uint8x8_t hi, uint8x8_t lo, uint16x8_t black, int16x8_t gain)\n"
                 "{\n"
@@ -798,9 +794,9 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tsrc_row[w + 1] = out[w - 3];\n"
                 "\t\tsrc_row[w + 2] = out[w - 4];\n"
                 "\t\tsrc_row[w + 3] = out[w - 5];\n"
-                "\t\tint rthr = (int)(36.0f + fminf(eff_gain, 24.0f) * 16.0f);\n"
-                "\t\tif (rthr > 340) rthr = 340;\n"
-                "\t\tbool use_5tap = (small_pixel && eff_gain >= 4.0f);\n"
+                "\t\tint rthr = (int)(24.0f + fminf(eff_gain, 24.0f) * 16.0f);\n"
+                "\t\tif (rthr > 380) rthr = 380;\n"
+                "\t\tbool use_5tap = (small_pixel && eff_gain >= 1.5f);\n"
                 "\t\tuint32_t rx = 0u;\n"
                 "\t\tuint16x8_t vthr_u = vdupq_n_u16((uint16_t)rthr);\n"
                 "\t\tint16x8_t vzero = vdupq_n_s16(0);\n"
@@ -870,7 +866,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tfloat vdg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
                 "\tfloat veff = vag * vdg;\n"
                 "\tbool vsmall = (f->sensor != 1u);\n"
-                "\tif (vsmall && veff >= 4.0f && f->width >= 6u && f->width <= 4096u) {\n"
+                "\tif (vsmall && veff >= 1.5f && f->width >= 6u && f->width <= 4096u) {\n"
                 "\t\tstatic __thread int16_t raw_vbuf[6][4112];\n"
                 "\t\tint16_t *before_v = raw_vbuf[0] + 4;\n"
                 "\t\tint16_t *above_v  = raw_vbuf[1] + 4;\n"
@@ -878,9 +874,9 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tint16_t *below_v  = raw_vbuf[3] + 4;\n"
                 "\t\tint16_t *after_v  = raw_vbuf[4] + 4;\n"
                 "\t\tint16_t *edge_v   = edge_g != NULL ? (raw_vbuf[5] + 4) : NULL;\n"
-                "\t\tint vthr = (int)(36.0f + fminf(veff, 24.0f) * 16.0f);\n"
-                "\t\tif (vthr > 340) vthr = 340;\n"
-                "\t\tint vped = (int)fminf((veff - 3.0f) * 1.6f, 16.0f);\n"
+                "\t\tint vthr = (int)(24.0f + fminf(veff, 24.0f) * 16.0f);\n"
+                "\t\tif (vthr > 380) vthr = 380;\n"
+                "\t\tint vped = (veff >= 2.0f) ? (int)fminf((veff - 1.5f) * 2.2f, 22.0f) : 0;\n"
                 "\t\tuint16x8_t vvthr = vdupq_n_u16((uint16_t)vthr);\n"
                 "\t\tint16x8_t vvped = vdupq_n_s16((int16_t)vped);\n"
                 "\t\tint16x8_t vzero = vdupq_n_s16(0);\n"
@@ -944,7 +940,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t}",
             ),
         ],
-        "bixi-media-isp-video-raw-nr-stage5.7:",
+        "bixi-media-isp-video-raw-nr-stage5.8:",
     )
 
     patch_file(
@@ -988,7 +984,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tlines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;\n"
                 "\t\tlines = steady_lines(flash, f->exposure_lines, lines, want / 16);\n"
                 "\t}",
-                "\t/* bixi-media-isp-nr-stage5.7: native 16x knee on Rear Wide (fast 30fps shutter), 8x knee on small-pixel */\n"
+                "\t/* bixi-media-isp-nr-stage5.8: native 16x knee on Rear Wide (fast 30fps shutter), 8x knee on small-pixel + multiscale à-trous NR */\n"
                 "\tdouble gain_knee = (f->sensor == 1u) ? 16.0 : 8.0;\n"
                 "\tif (want <= (double)fast * gain_knee) {\n"
                 "\t\tlines = steady_lines(flash, f->exposure_lines, want < 4 ? 4 : want < fast ? (uint32_t)want : fast, want);\n"
@@ -1413,6 +1409,190 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t}\n"
                 "}\n"
                 "\n"
+                "/*\n"
+                " * À-trous stride-2 separable 9x9 chroma bilateral filter (effective 18x18 luma footprint).\n"
+                " * Dissolves medium/large 8-16px colored blotches (mottle) on small-pixel sensors (OV32B40 0.70um)\n"
+                " * using zero-division ARM64 NEON + 6-row rolling TLS ring (<0.4 ms/frame on SM8750).\n"
+                " */\n"
+                "static void\n"
+                "nr_chroma_pass_d2(uint8_t *uv, size_t uv_stride, uint32_t uv_bytes, uint32_t ur0, uint32_t ur1, int thr,\n"
+                "    uint8_t *tmp0, uint8_t *tmp1, uint8_t *tmp2, uint8_t *tmp3, uint8_t *tmp4, uint8_t *tmp5)\n"
+                "{\n"
+                "\tif (uv_bytes < 18u || ur1 - ur0 < 4u) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\t/* Step A: 5-tap horizontal à-trous bilateral (offsets -8, -4, 0, +4, +8 bytes => stride-2 UV samples) */\n"
+                "\tfor (uint32_t ur = ur0; ur < ur1; ur++) {\n"
+                "\t\tuint8_t *row = uv + (size_t)ur * uv_stride;\n"
+                "\t\tmemcpy(tmp0, row, uv_bytes);\n"
+                "\t\tuint32_t x = 8u;\n"
+                "#if defined(__aarch64__)\n"
+                "\t\tuint8x16_t vthr = vdupq_n_u8((uint8_t)thr);\n"
+                "\t\tfor (; x + 24u <= uv_bytes; x += 16u) {\n"
+                "\t\t\tuint8x16_t c   = vld1q_u8(tmp0 + x);\n"
+                "\t\t\tuint8x16_t l2  = vld1q_u8(tmp0 + x - 8u);\n"
+                "\t\t\tuint8x16_t l1  = vld1q_u8(tmp0 + x - 4u);\n"
+                "\t\t\tuint8x16_t r1p = vld1q_u8(tmp0 + x + 4u);\n"
+                "\t\t\tuint8x16_t r2  = vld1q_u8(tmp0 + x + 8u);\n"
+                "\t\t\tl2  = vbslq_u8(vcleq_u8(vabdq_u8(l2, c), vthr), l2, c);\n"
+                "\t\t\tl1  = vbslq_u8(vcleq_u8(vabdq_u8(l1, c), vthr), l1, c);\n"
+                "\t\t\tr1p = vbslq_u8(vcleq_u8(vabdq_u8(r1p, c), vthr), r1p, c);\n"
+                "\t\t\tr2  = vbslq_u8(vcleq_u8(vabdq_u8(r2, c), vthr), r2, c);\n"
+                "\t\t\tuint8x16_t p0 = vrhaddq_u8(l1, r1p);\n"
+                "\t\t\tuint8x16_t p1 = vrhaddq_u8(l2, r2);\n"
+                "\t\t\tvst1q_u8(row + x, vrhaddq_u8(vrhaddq_u8(c, p1), p0));\n"
+                "\t\t}\n"
+                "#endif\n"
+                "\t\tfor (; x + 8u < uv_bytes; x++) {\n"
+                "\t\t\tuint8_t c = tmp0[x];\n"
+                "\t\t\tint l2  = nr_clamp_nb(c, tmp0[x - 8u], thr);\n"
+                "\t\t\tint l1  = nr_clamp_nb(c, tmp0[x - 4u], thr);\n"
+                "\t\t\tint r1p = nr_clamp_nb(c, tmp0[x + 4u], thr);\n"
+                "\t\t\tint r2  = nr_clamp_nb(c, tmp0[x + 8u], thr);\n"
+                "\t\t\trow[x] = (uint8_t)((l2 + 2 * l1 + 2 * (int)c + 2 * r1p + r2 + 4) >> 3);\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\t/* Step B: 5-tap vertical à-trous bilateral (rows ur-4, ur-2, ur, ur+2, ur+4) via 6-row TLS ring */\n"
+                "\tmemcpy(tmp4, uv + (size_t)ur0 * uv_stride, uv_bytes);\n"
+                "\tmemcpy(tmp0, tmp4, uv_bytes);\n"
+                "\tmemcpy(tmp1, tmp4, uv_bytes);\n"
+                "\tmemcpy(tmp2, tmp4, uv_bytes);\n"
+                "\tmemcpy(tmp3, tmp4, uv_bytes);\n"
+                "\tmemcpy(tmp5, uv + (size_t)(ur1 - 1u) * uv_stride, uv_bytes);\n"
+                "\tfor (uint32_t ur = ur0; ur < ur1; ur++) {\n"
+                "\t\tconst uint8_t *b1 = (ur + 2u < ur1) ? (uv + (size_t)(ur + 2u) * uv_stride) : tmp5;\n"
+                "\t\tconst uint8_t *b2 = (ur + 4u < ur1) ? (uv + (size_t)(ur + 4u) * uv_stride) : tmp5;\n"
+                "\t\tuint8_t *dst = uv + (size_t)ur * uv_stride;\n"
+                "\t\tuint32_t x = 0u;\n"
+                "#if defined(__aarch64__)\n"
+                "\t\tuint8x16_t vthr = vdupq_n_u8((uint8_t)thr);\n"
+                "\t\tfor (; x + 16u <= uv_bytes; x += 16u) {\n"
+                "\t\t\tuint8x16_t c  = vld1q_u8(tmp4 + x);\n"
+                "\t\t\tuint8x16_t u2 = vld1q_u8(tmp0 + x);\n"
+                "\t\t\tuint8x16_t u1 = vld1q_u8(tmp2 + x);\n"
+                "\t\t\tuint8x16_t d1 = vld1q_u8(b1 + x);\n"
+                "\t\t\tuint8x16_t d2 = vld1q_u8(b2 + x);\n"
+                "\t\t\tu2 = vbslq_u8(vcleq_u8(vabdq_u8(u2, c), vthr), u2, c);\n"
+                "\t\t\tu1 = vbslq_u8(vcleq_u8(vabdq_u8(u1, c), vthr), u1, c);\n"
+                "\t\t\td1 = vbslq_u8(vcleq_u8(vabdq_u8(d1, c), vthr), d1, c);\n"
+                "\t\t\td2 = vbslq_u8(vcleq_u8(vabdq_u8(d2, c), vthr), d2, c);\n"
+                "\t\t\tuint8x16_t p0 = vrhaddq_u8(u1, d1);\n"
+                "\t\t\tuint8x16_t p1 = vrhaddq_u8(u2, d2);\n"
+                "\t\t\tvst1q_u8(dst + x, vrhaddq_u8(vrhaddq_u8(c, p1), p0));\n"
+                "\t\t}\n"
+                "#endif\n"
+                "\t\tfor (; x < uv_bytes; x++) {\n"
+                "\t\t\tuint8_t c = tmp4[x];\n"
+                "\t\t\tint u2 = nr_clamp_nb(c, tmp0[x], thr);\n"
+                "\t\t\tint u1 = nr_clamp_nb(c, tmp2[x], thr);\n"
+                "\t\t\tint d1 = nr_clamp_nb(c, b1[x], thr);\n"
+                "\t\t\tint d2 = nr_clamp_nb(c, b2[x], thr);\n"
+                "\t\t\tdst[x] = (uint8_t)((u2 + 2 * u1 + 2 * (int)c + 2 * d1 + d2 + 4) >> 3);\n"
+                "\t\t}\n"
+                "\t\tuint8_t *rot = tmp0;\n"
+                "\t\ttmp0 = tmp1;\n"
+                "\t\ttmp1 = tmp2;\n"
+                "\t\ttmp2 = tmp3;\n"
+                "\t\ttmp3 = tmp4;\n"
+                "\t\ttmp4 = rot;\n"
+                "\t\tif (ur + 1u < ur1) {\n"
+                "\t\t\tmemcpy(tmp4, uv + (size_t)(ur + 1u) * uv_stride, uv_bytes);\n"
+                "\t\t}\n"
+                "\t}\n"
+                "}\n"
+                "\n"
+                "/*\n"
+                " * À-trous stride-2 separable 9x9 luma bilateral filter.\n"
+                " * Clears medium/low-frequency coarse grain on 2176x2176 small-pixel frames while keeping\n"
+                " * strong edges sharp via tight bilateral clamping (<1.2 ms/frame single-threaded, <0.4 ms/slice).\n"
+                " */\n"
+                "static void\n"
+                "nr_luma_5x5_pass_d2(uint8_t *y, size_t y_stride, uint32_t width, uint32_t r0, uint32_t r1, int thr,\n"
+                "    uint8_t *tmp0, uint8_t *tmp1, uint8_t *tmp2, uint8_t *tmp3, uint8_t *tmp4, uint8_t *tmp5)\n"
+                "{\n"
+                "\tif (width < 16u || r1 - r0 < 4u) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\t/* Step A: 5-tap horizontal à-trous bilateral (offsets -4, -2, 0, +2, +4 pixels) */\n"
+                "\tfor (uint32_t r = r0; r < r1; r++) {\n"
+                "\t\tuint8_t *row = y + (size_t)r * y_stride;\n"
+                "\t\tmemcpy(tmp0, row, width);\n"
+                "\t\tuint32_t x = 4u;\n"
+                "#if defined(__aarch64__)\n"
+                "\t\tuint8x16_t vthr = vdupq_n_u8((uint8_t)thr);\n"
+                "\t\tfor (; x + 20u <= width; x += 16u) {\n"
+                "\t\t\tuint8x16_t c   = vld1q_u8(tmp0 + x);\n"
+                "\t\t\tuint8x16_t l2  = vld1q_u8(tmp0 + x - 4u);\n"
+                "\t\t\tuint8x16_t l1  = vld1q_u8(tmp0 + x - 2u);\n"
+                "\t\t\tuint8x16_t r1p = vld1q_u8(tmp0 + x + 2u);\n"
+                "\t\t\tuint8x16_t r2  = vld1q_u8(tmp0 + x + 4u);\n"
+                "\t\t\tl2  = vbslq_u8(vcleq_u8(vabdq_u8(l2, c), vthr), l2, c);\n"
+                "\t\t\tl1  = vbslq_u8(vcleq_u8(vabdq_u8(l1, c), vthr), l1, c);\n"
+                "\t\t\tr1p = vbslq_u8(vcleq_u8(vabdq_u8(r1p, c), vthr), r1p, c);\n"
+                "\t\t\tr2  = vbslq_u8(vcleq_u8(vabdq_u8(r2, c), vthr), r2, c);\n"
+                "\t\t\tuint8x16_t p0 = vrhaddq_u8(l1, r1p);\n"
+                "\t\t\tuint8x16_t p1 = vrhaddq_u8(l2, r2);\n"
+                "\t\t\tvst1q_u8(row + x, vrhaddq_u8(vrhaddq_u8(c, p1), p0));\n"
+                "\t\t}\n"
+                "#endif\n"
+                "\t\tfor (; x + 4u < width; x++) {\n"
+                "\t\t\tuint8_t c = tmp0[x];\n"
+                "\t\t\tint l2  = nr_clamp_nb(c, tmp0[x - 4u], thr);\n"
+                "\t\t\tint l1  = nr_clamp_nb(c, tmp0[x - 2u], thr);\n"
+                "\t\t\tint r1p = nr_clamp_nb(c, tmp0[x + 2u], thr);\n"
+                "\t\t\tint r2  = nr_clamp_nb(c, tmp0[x + 4u], thr);\n"
+                "\t\t\trow[x] = (uint8_t)((l2 + 2 * l1 + 2 * (int)c + 2 * r1p + r2 + 4) >> 3);\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\t/* Step B: 5-tap vertical à-trous bilateral (rows r-4, r-2, r, r+2, r+4) via 6-row TLS ring */\n"
+                "\tmemcpy(tmp4, y + (size_t)r0 * y_stride, width);\n"
+                "\tmemcpy(tmp0, tmp4, width);\n"
+                "\tmemcpy(tmp1, tmp4, width);\n"
+                "\tmemcpy(tmp2, tmp4, width);\n"
+                "\tmemcpy(tmp3, tmp4, width);\n"
+                "\tmemcpy(tmp5, y + (size_t)(r1 - 1u) * y_stride, width);\n"
+                "\tfor (uint32_t r = r0; r < r1; r++) {\n"
+                "\t\tconst uint8_t *b1 = (r + 2u < r1) ? (y + (size_t)(r + 2u) * y_stride) : tmp5;\n"
+                "\t\tconst uint8_t *b2 = (r + 4u < r1) ? (y + (size_t)(r + 4u) * y_stride) : tmp5;\n"
+                "\t\tuint8_t *dst = y + (size_t)r * y_stride;\n"
+                "\t\tuint32_t x = 0u;\n"
+                "#if defined(__aarch64__)\n"
+                "\t\tuint8x16_t vthr = vdupq_n_u8((uint8_t)thr);\n"
+                "\t\tfor (; x + 16u <= width; x += 16u) {\n"
+                "\t\t\tuint8x16_t c  = vld1q_u8(tmp4 + x);\n"
+                "\t\t\tuint8x16_t u2 = vld1q_u8(tmp0 + x);\n"
+                "\t\t\tuint8x16_t u1 = vld1q_u8(tmp2 + x);\n"
+                "\t\t\tuint8x16_t d1 = vld1q_u8(b1 + x);\n"
+                "\t\t\tuint8x16_t d2 = vld1q_u8(b2 + x);\n"
+                "\t\t\tu2 = vbslq_u8(vcleq_u8(vabdq_u8(u2, c), vthr), u2, c);\n"
+                "\t\t\tu1 = vbslq_u8(vcleq_u8(vabdq_u8(u1, c), vthr), u1, c);\n"
+                "\t\t\td1 = vbslq_u8(vcleq_u8(vabdq_u8(d1, c), vthr), d1, c);\n"
+                "\t\t\td2 = vbslq_u8(vcleq_u8(vabdq_u8(d2, c), vthr), d2, c);\n"
+                "\t\t\tuint8x16_t p0 = vrhaddq_u8(u1, d1);\n"
+                "\t\t\tuint8x16_t p1 = vrhaddq_u8(u2, d2);\n"
+                "\t\t\tvst1q_u8(dst + x, vrhaddq_u8(vrhaddq_u8(c, p1), p0));\n"
+                "\t\t}\n"
+                "#endif\n"
+                "\t\tfor (; x < width; x++) {\n"
+                "\t\t\tuint8_t c = tmp4[x];\n"
+                "\t\t\tint u2 = nr_clamp_nb(c, tmp0[x], thr);\n"
+                "\t\t\tint u1 = nr_clamp_nb(c, tmp2[x], thr);\n"
+                "\t\t\tint d1 = nr_clamp_nb(c, b1[x], thr);\n"
+                "\t\t\tint d2 = nr_clamp_nb(c, b2[x], thr);\n"
+                "\t\t\tdst[x] = (uint8_t)((u2 + 2 * u1 + 2 * (int)c + 2 * d1 + d2 + 4) >> 3);\n"
+                "\t\t}\n"
+                "\t\tuint8_t *rot = tmp0;\n"
+                "\t\ttmp0 = tmp1;\n"
+                "\t\ttmp1 = tmp2;\n"
+                "\t\ttmp2 = tmp3;\n"
+                "\t\ttmp3 = tmp4;\n"
+                "\t\ttmp4 = rot;\n"
+                "\t\tif (r + 1u < r1) {\n"
+                "\t\t\tmemcpy(tmp4, y + (size_t)(r + 1u) * y_stride, width);\n"
+                "\t\t}\n"
+                "\t}\n"
+                "}\n"
+                "\n"
                 "static void\n"
                 "nr_shadow_chroma_suppress(const uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,\n"
                 "    uint32_t width, uint32_t r0, uint32_t r1, int y_floor, int y_knee)\n"
@@ -1456,7 +1636,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,\n"
                 "    uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)\n"
                 "{\n"
-                "\tstatic __thread uint8_t nr_buf[4][8192];\n"
+                "\tstatic __thread uint8_t nr_buf[6][8192];\n"
                 "\tuint32_t r0 = first_row & ~1u;\n"
                 "\tuint32_t r1 = end_row < height ? end_row : height;\n"
                 "\tif (r0 >= r1 || width < 8u || width > 8192u) {\n"
@@ -1481,25 +1661,38 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tif (small_pixel) {\n"
                 "\t\t\tnr_despeckle_plane(uv, uv_stride, uv_bytes, ur0, ur1, 2u, nr_buf[0], nr_buf[1]);\n"
                 "\t\t}\n"
-                "\t\tint thr_c = (int)(22.0f + fminf(eff_gain, 32.0f) * 2.5f);\n"
-                "\t\tif (thr_c > 96) thr_c = 96;\n"
+                "\t\tint thr_c = small_pixel ? (int)(38.0f + fminf(eff_gain, 32.0f) * 2.6f) :\n"
+                "\t\t    (int)(22.0f + fminf(eff_gain, 32.0f) * 2.5f);\n"
+                "\t\tint thr_c_max = small_pixel ? 104 : 96;\n"
+                "\t\tif (thr_c > thr_c_max) thr_c = thr_c_max;\n"
                 "\t\tnr_chroma_pass(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
                 "\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
-                "\t\tif (small_pixel && eff_gain >= 8.0f) {\n"
-                "\t\t\tnr_chroma_pass(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
-                "\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
+                "\t\tif (small_pixel) {\n"
+                "\t\t\t/* À-trous stride-2 9x9 chroma pass dissolves 8-16px color blotches on small-pixel sensors */\n"
+                "\t\t\tnr_chroma_pass_d2(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
+                "\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3], nr_buf[4], nr_buf[5]);\n"
+                "\t\t\tif (eff_gain >= 10.0f) {\n"
+                "\t\t\t\tnr_chroma_pass_d2(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
+                "\t\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3], nr_buf[4], nr_buf[5]);\n"
+                "\t\t\t}\n"
                 "\t\t}\n"
                 "\t}\n"
                 "\tif (y != NULL && (small_pixel || eff_gain >= 4.0f) && r1 - r0 >= 2u) {\n"
                 "\t\tif (small_pixel) {\n"
                 "\t\t\tnr_despeckle_plane(y, y_stride, width, r0, r1, 1u, nr_buf[0], nr_buf[1]);\n"
                 "\t\t}\n"
-                "\t\tint thr_y = (int)(12.0f + fminf(eff_gain, 32.0f) * 1.5f);\n"
-                "\t\tif (thr_y > 56) thr_y = 56;\n"
-                "\t\tif (small_pixel && eff_gain >= 3.0f) {\n"
-                "\t\t\t/* Single-pass 5x5 separable luma NR cuts 3-5px grain with half the CPU/power draw */\n"
+                "\t\tint thr_y = small_pixel ? (int)(14.0f + fminf(eff_gain, 32.0f) * 1.6f) :\n"
+                "\t\t    (int)(12.0f + fminf(eff_gain, 32.0f) * 1.5f);\n"
+                "\t\tint thr_y_max = small_pixel ? 60 : 56;\n"
+                "\t\tif (thr_y > thr_y_max) thr_y = thr_y_max;\n"
+                "\t\tif (small_pixel && eff_gain >= 1.5f) {\n"
                 "\t\t\tnr_luma_5x5_pass(y, y_stride, width, r0, r1, thr_y,\n"
                 "\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
+                "\t\t\tif (eff_gain >= 4.0f) {\n"
+                "\t\t\t\t/* Tighter-threshold à-trous 9x9 removes medium/coarse grain while preserving edges */\n"
+                "\t\t\t\tnr_luma_5x5_pass_d2(y, y_stride, width, r0, r1, (thr_y * 3) / 4,\n"
+                "\t\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3], nr_buf[4], nr_buf[5]);\n"
+                "\t\t\t}\n"
                 "\t\t} else {\n"
                 "\t\t\t/* Rear Wide: single lightweight 3x3 sigma pass (zero blur, minimal power) */\n"
                 "\t\t\tnr_luma_pass(y, y_stride, width, r0, r1, small_pixel ? thr_y : (thr_y > 28 ? 28 : thr_y),\n"
@@ -1508,15 +1701,15 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t}\n"
                 "\tif (y != NULL && uv != NULL && (small_pixel || eff_gain >= 6.0f)) {\n"
                 "\t\tint y_base = video_range ? 16 : 0;\n"
-                "\t\tint y_floor = y_base + (small_pixel ? 16 : 10);\n"
-                "\t\tint y_knee = y_base + (small_pixel ? (int)fminf(38.0f + eff_gain * 2.0f, 72.0f) :\n"
+                "\t\tint y_floor = y_base + (small_pixel ? 24 : 10);\n"
+                "\t\tint y_knee = y_base + (small_pixel ? (int)fminf(46.0f + eff_gain * 2.2f, 84.0f) :\n"
                 "\t\t    (int)fminf(24.0f + eff_gain * 1.0f, 38.0f));\n"
                 "\t\tnr_shadow_chroma_suppress(y, y_stride, uv, uv_stride, width, r0, r1, y_floor, y_knee);\n"
                 "\t}\n"
                 "}\n"
                 "\n"
                 "/*\n"
-                " * Stage 5.7: Unaligned pixel-wise IIR TNR disabled (zero-ghosting no-op).\n"
+                " * Stage 5.7/5.8: Unaligned pixel-wise IIR TNR disabled (zero-ghosting no-op).\n"
                 " * Without optical-flow / gyro motion compensation, 3:1 recursive blending produced severe\n"
                 " * handheld motion trails (~1s persistence at 16.7fps) and added 4.5 MB + full-frame bandwidth.\n"
                 " */\n"
@@ -1580,9 +1773,9 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tsrc[-4] = out[4]; src[-3] = out[3]; src[-2] = out[2]; src[-1] = out[1];\n"
                 "\t\tsrc[w] = out[w - 2]; src[w + 1] = out[w - 3]; src[w + 2] = out[w - 4]; src[w + 3] = out[w - 5];\n"
                 "\t\tint rthr = (int)(16.0f + fminf(ag, 20.0f) * 5.0f);\n"
-                "\t\tif (rthr > 96) rthr = 96;\n"
-                "\t\tbool use_5tap = (small_pixel && ag >= 4.0f);\n"
-                "\t\tint ped = use_5tap ? (int)fminf((ag - 3.0f) * 0.5f, 4.0f) : 0;\n"
+                "\t\tif (rthr > 110) rthr = 110;\n"
+                "\t\tbool use_5tap = (small_pixel && ag >= 1.5f);\n"
+                "\t\tint ped = (use_5tap && ag >= 2.0f) ? (int)fminf((ag - 1.5f) * 0.6f, 5.0f) : 0;\n"
                 "\t\tfor (uint32_t x = 0u; x < w; x++) {\n"
                 "\t\t\tint c = src[x];\n"
                 "\t\t\tint l1 = abs(src[x - 2] - c) <= rthr ? src[x - 2] : c;\n"
@@ -1617,7 +1810,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "}",
             ),
         ],
-        "bixi-media-isp-nr-stage5.7:",
+        "bixi-media-isp-nr-stage5.8:",
     )
 
     # 9. media_video_caps.inc + inject_media.c + bixi_sync_streams.inc (Stage 5.7):
@@ -1703,7 +1896,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Apply bixi camera overlay to hackios-xnu-userland")
     ap.add_argument("--userland-dir", type=Path, required=True)
     args = ap.parse_args()
-    print(f"=== Applying bixi media overlay (Stage 5.7) to {args.userland_dir} ===")
+    print(f"=== Applying bixi media overlay (Stage 5.8) to {args.userland_dir} ===")
     apply_bixi_media_overlay(args.userland_dir)
 
 

@@ -223,7 +223,7 @@ jobs:
             .work/ref-k90-userland/userland/src/services/camera_isp.c
           codesign --force --sign - out/libannibale-media.dylib
           codesign --verify --strict out/libannibale-media.dylib
-          for needle in "camera-ovx8000-wide-mode19.tab" "camera-ov32b40-front-mode3.tab" "camera-s5kjn5-ultra-mode5.tab" "ov32b40" "s5kjn5" "Back Ultra Wide Camera" "AnnibaleSyncStreamsGroup"; do
+          for needle in "camera-ovx8000-wide-mode19.tab" "camera-ov32b40-front-mode1.tab" "camera-s5kjn5-ultra-mode5.tab" "ov32b40" "s5kjn5" "Back Ultra Wide Camera" "AnnibaleSyncStreamsGroup"; do
             strings out/libannibale-media.dylib | grep -qF "$needle" || { echo "ERROR: '$needle' missing from libannibale-media.dylib!"; exit 1; }
           done
           ls -lh out/libbixi-oslog.dylib out/libbixi-fixes.dylib out/libannibale-media.dylib

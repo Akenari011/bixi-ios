@@ -7364,7 +7364,7 @@ svc_tzsc_start(void)
                 "#define OV20B_M4_GAIN_DEFAULT   1024u\n"
                 "#define OV20B_M4_GAIN_MAX       4088u\n"
                 "#define OV20B_M4_BLACK_10BIT    64u",
-                "/* bixi-stage5.1-camera-exp: front OV32B40 mode 3 (3264x1836@30) + ultra S5KJN5 mode 5 (4096x3072@30) */\n"
+                "/* bixi-stage5.8-camera-exp: front OV32B40 mode 1 (3264x2448@30, 4:3 full-FOV) + ultra S5KJN5 mode 5 (4096x3072@30) */\n"
                 "#define OV20B_M4_FLL_MIN        5324u\n"
                 "#define OV20B_M4_FLL_MAX        10648u\n"
                 "#define OV20B_M4_MARGIN         32u\n"
@@ -7399,8 +7399,8 @@ svc_tzsc_start(void)
                 "static bool\n"
                 "cam_native_is_ov20b_m4(const struct annibale_camera_profile *p)\n"
                 "{\n"
-                "\treturn p != NULL && p->sensor == 2u && p->mode == 3u &&\n"
-                "\t       p->width == 3264u && p->height == 1836u;\n"
+                "\treturn p != NULL && p->sensor == 2u && p->width == 3264u &&\n"
+                "\t       ((p->mode == 1u && p->height == 2448u) || (p->mode == 3u && p->height == 1836u));\n"
                 "}\n"
                 "\n"
                 "static bool\n"
@@ -7492,7 +7492,7 @@ svc_tzsc_start(void)
                 "\t}",
             ),
         ],
-        "bixi-stage5.1-camera-exp",
+        "bixi-stage5.8-camera-exp",
     )
 
     patch_file(
@@ -7548,7 +7548,7 @@ svc_tzsc_start(void)
                 "\tconst uint8_t *selected = profile->sensor == 1u ? expected_back : expected;\n"
                 "\treturn memcmp(digest, selected, sizeof(digest)) == 0 ? 0 : EINVAL;\n"
                 "}",
-                "/* bixi-stage5.1-camera-profile: strict structural, geometry, power-rail, and 8/16-bit register validation for 3 sensors */\n"
+                "/* bixi-stage5.8-camera-profile: strict structural, geometry (incl. front mode 1 3264x2448), power-rail, and 8/16-bit register validation for 3 sensors */\n"
                 "static int\n"
                 "cam_profile_validate(const void *data, size_t bytes)\n"
                 "{\n"
@@ -7580,7 +7580,8 @@ svc_tzsc_start(void)
                 "\t\t    profile->lane_assign == 0x210u && profile->virtual_channel == 0u &&\n"
                 "\t\t    profile->data_type == 0x2bu);\n"
                 "\t} else if (profile->sensor == 2u) {\n"
-                "\t\tok_geom = (profile->mode == 3u && profile->width == 3264u && profile->height == 1836u &&\n"
+                "\t\tok_geom = (profile->width == 3264u &&\n"
+                "\t\t    ((profile->mode == 1u && profile->height == 2448u) || (profile->mode == 3u && profile->height == 1836u)) &&\n"
                 "\t\t    profile->stride == 4080u && profile->bayer == 3u && profile->lane_count == 4u &&\n"
                 "\t\t    profile->lane_assign == 0x3210u && profile->virtual_channel <= 3u &&\n"
                 "\t\t    profile->data_type == 0x2bu);\n"
@@ -7628,7 +7629,7 @@ svc_tzsc_start(void)
                 "}",
             ),
         ],
-        "bixi-stage5.1-camera-profile",
+        "bixi-stage5.8-camera-profile",
     )
 
     patch_file(

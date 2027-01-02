@@ -277,7 +277,7 @@ def _pack_regs(settings: list[dict], *, allow_16bit: bool = False) -> tuple[byte
 
 
 def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
-    """Export bixi rear-wide OVX8000 (mode 19), front OV32B40 (mode 3), or rear-ultra S5KJN5 (mode 5) as RWCTAB03."""
+    """Export bixi rear-wide OVX8000 (mode 19), front OV32B40 (mode 1), or rear-ultra S5KJN5 (mode 5) as RWCTAB03."""
     _require(role in ("wide", "front", "ultra"), f"unsupported camera role: {role}")
     mod = ChromatixV5(data)
     info = mod.inspect_sensor()
@@ -323,7 +323,8 @@ def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
                 and s0["dataType"] == 0x2B
                 and s0["bitWidth"] == 10
                 and s0["width"] == 3264
-                and s0["height"] == 1836
+                and s0["height"] == 2448
+                and md["fll"] >= 5000
                 and md["is3Phase"] == 0
                 and md["laneCount"] == 4
                 and md["cfa"] == 1
@@ -331,7 +332,7 @@ def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
             ):
                 target_mode = md
                 break
-        _require(target_mode is not None, "could not find OV32B40 3264x1836@30 D-PHY RAW10 mode")
+        _require(target_mode is not None, "could not find OV32B40 3264x2448@30 linear D-PHY RAW10 mode")
         sensor_id = 2
         expected_mode_idx = target_mode["index"]
     else:

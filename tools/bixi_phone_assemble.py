@@ -1207,7 +1207,7 @@ def load_bixi_camera_firmware(camera_fw_dir: Path) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
     specs = (
         ("wide", BIXI_CAM_WIDE_MODULE, "camera-ovx8000-wide-mode19.tab", BIXI_CAM_WIDE_TUNED, "camera-ovx8000.isp"),
-        ("front", BIXI_CAM_FRONT_MODULE, "camera-ov32b40-front-mode3.tab", BIXI_CAM_FRONT_TUNED, "camera-ov32b40.isp"),
+        ("front", BIXI_CAM_FRONT_MODULE, "camera-ov32b40-front-mode1.tab", BIXI_CAM_FRONT_TUNED, "camera-ov32b40.isp"),
         ("ultra", BIXI_CAM_ULTRA_MODULE, "camera-s5kjn5-ultra-mode5.tab", BIXI_CAM_ULTRA_TUNED, "camera-s5kjn5.isp"),
     )
     for role, mod_name, tab_name, tuned_name, isp_name in specs:
@@ -1239,7 +1239,7 @@ def load_bixi_camera_firmware(camera_fw_dir: Path) -> dict[str, bytes]:
 
 
 def inject_bixi_media_dylib(staging: Path, media_dylib: str | None) -> bool:
-    """Replace /annibale/lib/libannibale-media.dylib with the bixi-adapted build and purge stale K90 camera tables."""
+    """Replace /annibale/lib/libannibale-media.dylib with the bixi-adapted build and purge stale K90/mode3 camera tables."""
     if not media_dylib:
         return False
     src = Path(media_dylib)
@@ -1249,7 +1249,12 @@ def inject_bixi_media_dylib(staging: Path, media_dylib: str | None) -> bool:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
     os.chmod(dst, 0o755)
-    for stale in ("camera-ov20b-front-mode4.tab", "camera-ovx8000-wide-mode24.tab", "camera-ov20b40.isp"):
+    for stale in (
+        "camera-ov20b-front-mode4.tab",
+        "camera-ov32b40-front-mode3.tab",
+        "camera-ovx8000-wide-mode24.tab",
+        "camera-ov20b40.isp",
+    ):
         sp = staging / "fw" / stale
         if sp.is_file():
             sp.unlink()
