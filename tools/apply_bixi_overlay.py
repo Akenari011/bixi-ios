@@ -6517,28 +6517,40 @@ svc_tzsc_start(void)
         "bixi-bb-dualsim-telemetry-and-queue64",
     )
 
-    # 30. Stage 5: bixi (Xiaomi MIX Flip 2) camera pipeline alignment
+    # 30. Stage 5.1: bixi (Xiaomi MIX Flip 2) full 3-camera pipeline alignment
     #     Hardware verified against denial/linux-perpetua sm8750-xiaomi-bixi.dts (9deb1c302),
-    #     camcc-sm8750.c, ov32b40.c, ov50e40.c, gt9764.c and on-device stock V5.5.1 modules:
-    #       - Rear Wide OVX8000 (0x5650 @ CCI0 M1 0x10): CSIPHY1 (0x0adab000, PHY_NUM_SEL=2, 3-trio C-PHY),
+    #     camcc-sm8750.c, cambistmclkcc-sm8750.c, ov32b40.c, ov50e40.c, s5kjn5.c, gt9764.c
+    #     and on-device stock V5.5.1 modules:
+    #       - Rear Wide OVX8000 (sensor=1, 0x5650 @ CCI0 M1 0x10): CSIPHY1 (0x0adab000, PHY_NUM_SEL=2, 3-trio C-PHY),
     #         CAMCC PHY1 (0x10024/0x1003c/0x10040), ldoi1=1.176V, ldom7=3.104V VAF (no mode reg),
     #         mode 19 (2560x1920@30 RAW10 + VC1 2560x480 PDAF), GT9764BER VCM (0x02=0x00/0x02, 0x06=0x40, 0x07=0x03).
-    #       - Front OV32B40 (0x3242 @ QUPv3 SE9 GPIO4/5 0x10): CSIPHY4 (0x0adb1000, PHY_NUM_SEL=5, 4-lane D-PHY),
+    #       - Front OV32B40 (sensor=2, 0x3242 @ QUPv3 SE9 GPIO4/5 0x10): CSIPHY4 (0x0adb1000, PHY_NUM_SEL=5, 4-lane D-PHY),
     #         ldom1=1.104V, bobb2 allowed for front power sequence, mode 3 (3264x1836@30 RAW10 BGGR, VC=2 via reg 0x4813),
     #         integer-line exposure (NO << 4 shift; verified by ov32b40.c & stock FillExposureSettings disassembly).
+    #       - Rear Ultra-Wide S5KJN5 (sensor=3, 0x38e5 @ QUPv3 SE8 GPIO0/1 0x3d, 16-bit data): CSIPHY2 (0x0adad000,
+    #         PHY_NUM_SEL=3, 4-lane D-PHY), CAMCC PHY2 (0x10044/0x1005c/0x10060), MCLK2 (GPIO91 19.2MHz), RESET=GPIO3,
+    #         ldom5=1.8V + ldom2=1.056V(HPM) + ldom6=2.2V(NONE) + ldom4=2.8V VAF(NONE), mode 5 (4096x3072@30 RAW10 GBRG,
+    #         15.00 MiB inside 16 MiB CAMERA_SLOT_SIZE), GT9764V VCM (0x02=0x00/0x02, 0x06=0x40, 0x07=0x77, 0x08=0x00).
     patch_file(
         os.path.join(k90, "xnu/files/bsd/sys/annibale_camera.h"),
         [
             (
+                "#define ANNIBALE_CAM_INFO_FLAG_BACK_MODE24      (1u << 7)",
+                "#define ANNIBALE_CAM_INFO_FLAG_BACK_MODE24      (1u << 7)\n"
+                "#define ANNIBALE_CAM_INFO_FLAG_ULTRA_DETECTED   (1u << 8)\n"
+                "#define ANNIBALE_CAM_INFO_FLAG_ULTRA_MODE5      (1u << 9)",
+            ),
+            (
                 "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 6440u\n"
                 "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES 16136u",
-                "/* bixi-stage5-camera-hdr: OV32B40 mode 3 = 9788 B, OVX8000 mode 19 = 16184 B, bounded max 32768 B */\n"
+                "/* bixi-stage5.1-camera-hdr: OV32B40=9788 B, OVX8000=16184 B, S5KJN5=65672 B, cap 98304 B */\n"
                 "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 9788u\n"
-                "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES 16184u\n"
-                "#define ANNIBALE_CAMERA_MAX_PROFILE_BYTES 32768u",
+                "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES  16184u\n"
+                "#define ANNIBALE_CAMERA_ULTRA_PROFILE_BYTES 65672u\n"
+                "#define ANNIBALE_CAMERA_MAX_PROFILE_BYTES   98304u",
             ),
         ],
-        "bixi-stage5-camera-hdr",
+        "bixi-stage5.1-camera-hdr",
     )
 
     patch_file(
@@ -6547,11 +6559,61 @@ svc_tzsc_start(void)
             (
                 "#define CSIPHY3_PHYS            0x0adaf000UL\n"
                 "#define CSIPHY3_SIZE            0x00002000UL",
-                "/* bixi-stage5-camera-hw: rear wide OVX8000 routes into CSIPHY1 (0x0adab000), not K90 CSIPHY3 */\n"
+                "/* bixi-stage5.1-camera-hw: Wide=CSIPHY1 (0x0adab000), Ultra=CSIPHY2 (0x0adad000), Front=CSIPHY4 (0x0adb1000) */\n"
                 "#define CSIPHY1_PHYS            0x0adab000UL\n"
                 "#define CSIPHY1_SIZE            0x00002000UL\n"
+                "#define CSIPHY2_PHYS            0x0adad000UL\n"
+                "#define CSIPHY2_SIZE            0x00002000UL\n"
                 "#define CSIPHY3_PHYS            0x0adaf000UL\n"
                 "#define CSIPHY3_SIZE            0x00002000UL",
+            ),
+            (
+                "#define CAMERA_SLOT_SIZE        0x00800000UL    /* 8 MB: one frame */",
+                "#define CAMERA_SLOT_SIZE        0x01000000UL    /* 16 MB: fits S5KJN5 4096x3072 RAW10 (15.00 MiB) */",
+            ),
+            (
+                "#define MCLKCC_MCLK1_CBCR               0x4034u\n"
+                "#define MCLKCC_MCLK4_CMD_RCGR           0x4070u",
+                "#define MCLKCC_MCLK1_CBCR               0x4034u\n"
+                "#define MCLKCC_MCLK2_CMD_RCGR           0x4038u\n"
+                "#define MCLKCC_MCLK2_CFG_RCGR           0x403cu\n"
+                "#define MCLKCC_MCLK2_CBCR               0x4050u\n"
+                "#define MCLKCC_MCLK4_CMD_RCGR           0x4070u",
+            ),
+            (
+                "#define GPIO_SE9_I2C_SDA                4u      /* qupv3_se9_i2c: Front OV20B SDA */\n"
+                "#define GPIO_SE9_I2C_SCL                5u      /* qupv3_se9_i2c: Front OV20B SCL */\n"
+                "#define GPIO_WIDE_RESET                 6u      /* CAM_RESET1: Rear Wide OV50E */\n"
+                "#define GPIO_FRONT_RESET                7u      /* CAM_RESET4: Front OV20B */\n"
+                "#define GPIO_WIDE_MCLK1                 90u     /* cam_mclk (func 1): Rear Wide OV50E */\n"
+                "#define GPIO_FRONT_MCLK4                93u     /* cam_asc_mclk4 (func 1): Front OV20B */",
+                "#define GPIO_SE8_I2C_SDA                0u      /* qupv3_se8_i2c: Rear Ultra S5KJN5 SDA */\n"
+                "#define GPIO_SE8_I2C_SCL                1u      /* qupv3_se8_i2c: Rear Ultra S5KJN5 SCL */\n"
+                "#define GPIO_ULTRA_RESET                3u      /* CAM_RESET2: Rear Ultra S5KJN5 */\n"
+                "#define GPIO_SE9_I2C_SDA                4u      /* qupv3_se9_i2c: Front OV32B40 SDA */\n"
+                "#define GPIO_SE9_I2C_SCL                5u      /* qupv3_se9_i2c: Front OV32B40 SCL */\n"
+                "#define GPIO_WIDE_RESET                 6u      /* CAM_RESET1: Rear Wide OVX8000 */\n"
+                "#define GPIO_FRONT_RESET                7u      /* CAM_RESET4: Front OV32B40 */\n"
+                "#define GPIO_WIDE_MCLK1                 90u     /* cam_mclk (func 1): Rear Wide OVX8000 */\n"
+                "#define GPIO_ULTRA_MCLK2                91u     /* cam_aon_mclk2 (func 1): Rear Ultra S5KJN5 */\n"
+                "#define GPIO_FRONT_MCLK4                93u     /* cam_aon_mclk4 (func 1): Front OV32B40 */",
+            ),
+            (
+                "static uint16_t wide_chip_id = 0;\n"
+                "static uint16_t front_chip_id = 0;\n"
+                "static uint8_t wide_slave_addr = 0x36u;\n"
+                "static uint8_t front_slave_addr = 0x10u;",
+                "static uint16_t wide_chip_id = 0;\n"
+                "static uint16_t front_chip_id = 0;\n"
+                "static uint16_t ultra_chip_id = 0;\n"
+                "static uint8_t wide_slave_addr = 0x36u;\n"
+                "static uint8_t front_slave_addr = 0x10u;\n"
+                "static uint8_t ultra_slave_addr = 0x3du;",
+            ),
+            (
+                "static bool cam_vaf_powered = false;",
+                "static bool cam_vaf_powered = false;\n"
+                "static bool cam_ultra_vaf_powered = false;",
             ),
             (
                 '\t{ "ldom1",  1200u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm8010m_l1: front OV20B DVDD (1.056..1.200 V) */\n'
@@ -6561,18 +6623,198 @@ svc_tzsc_start(void)
                 '\t{ "ldom3",  2800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l3: front OV20B AVDD (2.8 V, no mode reg) */\n'
                 '\t{ "ldob8",  3104u, ANNIBALE_RPMH_MODE_HPM,  true  }, /* pm_humu_l8: rear wide VCM AF (3.104 V, enabled only by back sensor sequence) */',
                 '\t{ "ldom1",  1104u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm8010m_l1: bixi front OV32B40 DVDD (1.104 V) */\n'
+                '\t{ "ldom2",  1056u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm8010m_l2: bixi ultra S5KJN5 DVDD (1.056 V) */\n'
                 '\t{ "ldoi1",  1176u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm_v8i_l1: bixi rear wide OVX8000 DVDD (1.176 V) */\n'
-                '\t{ "ldom5",  1800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l5: bixi front OV32B40 DOVDD (1.8 V, no mode reg) */\n'
+                '\t{ "ldom5",  1800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l5: bixi front/ultra DOVDD (1.8 V, no mode reg) */\n'
                 '\t{ "ldob10", 1800u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm_humu_l10: bixi rear wide OVX8000 DOVDD (1.8 V) */\n'
                 '\t{ "ldom3",  2800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l3: bixi front OV32B40 AVDD (2.8 V, no mode reg) */\n'
-                '\t{ "ldom7",  3104u, ANNIBALE_RPMH_MODE_NONE, true  }, /* pm8010m_l7: bixi rear wide GT9764BER VAF (3.104 V, no mode reg) */',
+                '\t{ "ldom6",  2200u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l6: bixi ultra S5KJN5 AVDD (2.2 V, no mode reg) */\n'
+                '\t{ "ldom7",  3104u, ANNIBALE_RPMH_MODE_NONE, true  }, /* pm8010m_l7: bixi rear wide GT9764BER VAF (3.104 V, no mode reg) */\n'
+                '\t{ "ldom4",  2800u, ANNIBALE_RPMH_MODE_NONE, true  }, /* pm8010m_l4: bixi ultra GT9764V VAF (2.8 V, no mode reg) */',
+            ),
+            (
+                "\t\treg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & ~1u);\n"
+                "\t\treg_wr(mclkcc_base, MCLKCC_MCLK4_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK4_CBCR) & ~1u);",
+                "\t\treg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & ~1u);\n"
+                "\t\treg_wr(mclkcc_base, MCLKCC_MCLK2_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK2_CBCR) & ~1u);\n"
+                "\t\treg_wr(mclkcc_base, MCLKCC_MCLK4_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK4_CBCR) & ~1u);",
+            ),
+            (
+                "\t\tif (cam_vrm_rails[idx].on_demand) {\n"
+                "\t\t\tif (enable || !cam_vaf_powered) {\n"
+                "\t\t\t\tcontinue;\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t\tbool regulator_ok = annibale_rpmh_regulator(cam_vrm_rails[idx].name,\n"
+                "\t\t    cam_vrm_rails[idx].mv, enable,\n"
+                "\t\t    enable ? cam_vrm_rails[idx].mode : ANNIBALE_RPMH_MODE_NONE);\n"
+                "\t\tif (cam_vrm_rails[idx].on_demand && !enable && regulator_ok) {\n"
+                "\t\t\tcam_vaf_powered = false;\n"
+                "\t\t}",
+                "\t\tbool is_ultra_vaf = cam_vrm_rails[idx].on_demand && cam_vrm_rails[idx].mv == 2800u;\n"
+                "\t\tif (cam_vrm_rails[idx].on_demand) {\n"
+                "\t\t\tbool powered = is_ultra_vaf ? cam_ultra_vaf_powered : cam_vaf_powered;\n"
+                "\t\t\tif (enable || !powered) {\n"
+                "\t\t\t\tcontinue;\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t\tbool regulator_ok = annibale_rpmh_regulator(cam_vrm_rails[idx].name,\n"
+                "\t\t    cam_vrm_rails[idx].mv, enable,\n"
+                "\t\t    enable ? cam_vrm_rails[idx].mode : ANNIBALE_RPMH_MODE_NONE);\n"
+                "\t\tif (cam_vrm_rails[idx].on_demand && !enable && regulator_ok) {\n"
+                "\t\t\tif (is_ultra_vaf) {\n"
+                "\t\t\t\tcam_ultra_vaf_powered = false;\n"
+                "\t\t\t} else {\n"
+                "\t\t\t\tcam_vaf_powered = false;\n"
+                "\t\t\t}\n"
+                "\t\t}",
+            ),
+            (
+                "static void\n"
+                "cam_mux_front_se9_od(void)\n"
+                "{\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\ttlmm_config_pin(GPIO_SE9_I2C_SDA, 0, 3, 2, false, false);\n"
+                "\t\ttlmm_config_pin(GPIO_SE9_I2C_SCL, 0, 3, 2, false, false);\n"
+                "\t}\n"
+                "}",
+                "static void\n"
+                "cam_mux_front_se9_od(void)\n"
+                "{\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\ttlmm_config_pin(GPIO_SE9_I2C_SDA, 0, 3, 2, false, false);\n"
+                "\t\ttlmm_config_pin(GPIO_SE9_I2C_SCL, 0, 3, 2, false, false);\n"
+                "\t}\n"
+                "}\n"
+                "\n"
+                "static void\n"
+                "cam_mux_ultra_se8_od(void)\n"
+                "{\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\ttlmm_config_pin(GPIO_SE8_I2C_SDA, 0, 3, 2, false, false);\n"
+                "\t\ttlmm_config_pin(GPIO_SE8_I2C_SCL, 0, 3, 2, false, false);\n"
+                "\t}\n"
+                "}",
+            ),
+            (
+                "static bool\n"
+                "od_i2c_write_bytes(uint32_t sda_pin, uint32_t scl_pin, uint8_t slave7, uint8_t b0, uint8_t b1,\n"
+                "    uint8_t b2, uint32_t len)\n"
+                "{\n"
+                "\tif (len < 2 || len > 3 || !od_i2c_start(sda_pin, scl_pin)) {\n"
+                "\t\treturn false;\n"
+                "\t}\n"
+                "\tbool ok = od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)((slave7 << 1) | 0u)) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, b0) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, b1) &&\n"
+                "\t    (len < 3 || od_i2c_tx_byte(sda_pin, scl_pin, b2));\n"
+                "\tod_i2c_stop(sda_pin, scl_pin);\n"
+                "\treturn ok;\n"
+                "}",
+                "static bool\n"
+                "od_i2c_write_bytes(uint32_t sda_pin, uint32_t scl_pin, uint8_t slave7, uint8_t b0, uint8_t b1,\n"
+                "    uint8_t b2, uint32_t len)\n"
+                "{\n"
+                "\tif (len < 2 || len > 3 || !od_i2c_start(sda_pin, scl_pin)) {\n"
+                "\t\treturn false;\n"
+                "\t}\n"
+                "\tbool ok = od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)((slave7 << 1) | 0u)) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, b0) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, b1) &&\n"
+                "\t    (len < 3 || od_i2c_tx_byte(sda_pin, scl_pin, b2));\n"
+                "\tod_i2c_stop(sda_pin, scl_pin);\n"
+                "\treturn ok;\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "od_i2c_write_reg16_val16(uint32_t sda_pin, uint32_t scl_pin, uint8_t slave7, uint16_t reg, uint16_t val)\n"
+                "{\n"
+                "\tif (!od_i2c_start(sda_pin, scl_pin)) {\n"
+                "\t\treturn false;\n"
+                "\t}\n"
+                "\tbool ok = od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)((slave7 << 1) | 0u)) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)(reg >> 8)) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)(reg & 0xffu)) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)(val >> 8)) &&\n"
+                "\t    od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)(val & 0xffu));\n"
+                "\tod_i2c_stop(sda_pin, scl_pin);\n"
+                "\treturn ok;\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "od_i2c_read_reg8(uint32_t sda_pin, uint32_t scl_pin, uint8_t slave7, uint8_t reg, uint8_t *out, uint32_t count)\n"
+                "{\n"
+                "\tif (out == NULL || count == 0 || !od_i2c_start(sda_pin, scl_pin)) {\n"
+                "\t\treturn false;\n"
+                "\t}\n"
+                "\tif (!od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)((slave7 << 1) | 0u)) ||\n"
+                "\t    !od_i2c_tx_byte(sda_pin, scl_pin, reg) ||\n"
+                "\t    !od_i2c_start(sda_pin, scl_pin) ||\n"
+                "\t    !od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)((slave7 << 1) | 1u))) {\n"
+                "\t\tod_i2c_stop(sda_pin, scl_pin);\n"
+                "\t\treturn false;\n"
+                "\t}\n"
+                "\tbool ok = true;\n"
+                "\tfor (uint32_t i = 0; i < count; i++) {\n"
+                "\t\tif (!od_i2c_rx_byte(sda_pin, scl_pin, i + 1u < count, &out[i])) {\n"
+                "\t\t\tok = false;\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\tod_i2c_stop(sda_pin, scl_pin);\n"
+                "\treturn ok;\n"
+                "}",
             ),
             (
                 "#define FRONT_SENSOR_ID_EXPECTED      0x2042u",
-                "#define FRONT_SENSOR_ID_EXPECTED      0x3242u",
+                "#define FRONT_SENSOR_ID_EXPECTED      0x3242u\n"
+                "#define ULTRA_SLAVE7                  0x3du\n"
+                "#define ULTRA_SENSOR_ID_REG           0x0000u\n"
+                "#define ULTRA_SENSOR_ID_EXPECTED      0x38e5u\n"
+                "#define ULTRA_SENSOR_ID_MASK          0x0000ffffu",
+            ),
+            (
+                "\twide_chip_id = 0;\n"
+                "\tfront_chip_id = 0;\n"
+                "\twide_bus_mode = 0;",
+                "\twide_chip_id = 0;\n"
+                "\tfront_chip_id = 0;\n"
+                "\tultra_chip_id = 0;\n"
+                "\twide_bus_mode = 0;",
+            ),
+            (
+                '\t\t} else {\n'
+                '\t\t\tsay("QUPv3 SE9 I2C front probe NACK/mismatch (sda=%u scl=%u)\\n",\n'
+                '\t\t\t    tlmm_get_in(GPIO_SE9_I2C_SDA) ? 1u : 0u,\n'
+                '\t\t\t    tlmm_get_in(GPIO_SE9_I2C_SCL) ? 1u : 0u);\n'
+                '\t\t}\n'
+                '\t}\n'
+                '}',
+                '\t\t} else {\n'
+                '\t\t\tsay("QUPv3 SE9 I2C front probe NACK/mismatch (sda=%u scl=%u)\\n",\n'
+                '\t\t\t    tlmm_get_in(GPIO_SE9_I2C_SDA) ? 1u : 0u,\n'
+                '\t\t\t    tlmm_get_in(GPIO_SE9_I2C_SCL) ? 1u : 0u);\n'
+                '\t\t}\n'
+                '\t\tcam_mux_ultra_se8_od();\n'
+                '\t\tod_i2c_sda(GPIO_SE8_I2C_SDA, true);\n'
+                '\t\t(void)od_i2c_scl_high(GPIO_SE8_I2C_SCL);\n'
+                '\t\tdelay_for_interval(50, NSEC_PER_USEC);\n'
+                '\t\tif (od_i2c_read16_reg16(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL,\n'
+                '\t\t    ULTRA_SLAVE7, ULTRA_SENSOR_ID_REG, &id) &&\n'
+                '\t\t    sensor_id_matches(id, ULTRA_SENSOR_ID_EXPECTED, ULTRA_SENSOR_ID_MASK)) {\n'
+                '\t\t\tultra_chip_id = id;\n'
+                '\t\t\tultra_slave_addr = ULTRA_SLAVE7;\n'
+                '\t\t\tsay("QUPv3 SE8 I2C ultra-wide S5KJN5 matched at 0x%02x: chip_id=0x%04x\\n", ULTRA_SLAVE7, id);\n'
+                '\t\t} else {\n'
+                '\t\t\tsay("QUPv3 SE8 I2C ultra-wide probe NACK/mismatch (sda=%u scl=%u)\\n",\n'
+                '\t\t\t    tlmm_get_in(GPIO_SE8_I2C_SDA) ? 1u : 0u,\n'
+                '\t\t\t    tlmm_get_in(GPIO_SE8_I2C_SCL) ? 1u : 0u);\n'
+                '\t\t}\n'
+                '\t}\n'
+                '}',
             ),
         ],
-        "bixi-stage5-camera-hw",
+        "bixi-stage5.1-camera-hw",
     )
 
     patch_file(
@@ -6582,61 +6824,314 @@ svc_tzsc_start(void)
                 "#define CAMCC_PHY3_TIMER_CMD     0x10064u\n"
                 "#define CAMCC_PHY3_TIMER_CBCR    0x1007cu\n"
                 "#define CAMCC_PHY3_RX_CBCR       0x10080u",
-                "/* bixi-stage5-camera-clock: rear wide OVX8000 uses CSIPHY1 (camcc-sm8750.c 0x10024/0x1003c/0x10040) */\n"
+                "/* bixi-stage5.1-camera-clock: Wide=CSIPHY1 (0x10024/3c/40), Ultra=CSIPHY2 (0x10044/5c/60), Front=CSIPHY4 */\n"
                 "#define CAMCC_PHY1_TIMER_CMD     0x10024u\n"
                 "#define CAMCC_PHY1_TIMER_CBCR    0x1003cu\n"
                 "#define CAMCC_PHY1_RX_CBCR       0x10040u\n"
+                "#define CAMCC_PHY2_TIMER_CMD     0x10044u\n"
+                "#define CAMCC_PHY2_TIMER_CBCR    0x1005cu\n"
+                "#define CAMCC_PHY2_RX_CBCR       0x10060u\n"
                 "#define CAMCC_PHY3_TIMER_CMD     0x10064u\n"
                 "#define CAMCC_PHY3_TIMER_CBCR    0x1007cu\n"
                 "#define CAMCC_PHY3_RX_CBCR       0x10080u",
             ),
             (
+                "\tbool back = cam_profile->sensor == 1u;\n"
                 "\tcam_native_rcgs[4].command = back ? CAMCC_PHY3_TIMER_CMD : CAMCC_PHY4_TIMER_CMD;\n"
                 "\tcam_native_branches[3] = back ? CAMCC_PHY3_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR;\n"
                 "\tcam_native_branches[4] = back ? CAMCC_PHY3_RX_CBCR : CAMCC_PHY4_RX_CBCR;",
-                "\tcam_native_rcgs[4].command = back ? CAMCC_PHY1_TIMER_CMD : CAMCC_PHY4_TIMER_CMD;\n"
-                "\tcam_native_branches[3] = back ? CAMCC_PHY1_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR;\n"
-                "\tcam_native_branches[4] = back ? CAMCC_PHY1_RX_CBCR : CAMCC_PHY4_RX_CBCR;",
+                "\tuint32_t s = cam_profile->sensor;\n"
+                "\tcam_native_rcgs[4].command = s == 1u ? CAMCC_PHY1_TIMER_CMD : (s == 3u ? CAMCC_PHY2_TIMER_CMD : CAMCC_PHY4_TIMER_CMD);\n"
+                "\tcam_native_branches[3] = s == 1u ? CAMCC_PHY1_TIMER_CBCR : (s == 3u ? CAMCC_PHY2_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR);\n"
+                "\tcam_native_branches[4] = s == 1u ? CAMCC_PHY1_RX_CBCR : (s == 3u ? CAMCC_PHY2_RX_CBCR : CAMCC_PHY4_RX_CBCR);",
             ),
             (
+                'static bool\n'
+                'cam_native_sensor_power(bool up)\n'
+                '{\n'
+                '\tbool back = cam_profile->sensor == 1u;\n'
+                '\tconst struct annibale_camera_power *power = cam_profile_power(up);\n'
+                '\tuint32_t count = up ? cam_profile->up_count : cam_profile->down_count;\n'
+                '\tfor (uint32_t i = 0; i < count; i++) {\n'
+                '\t\tbool ok;\n'
+                '\t\tswitch (power[i].type) {\n'
+                '\t\tcase 0: {\n'
+                '\t\t\tuint32_t command = back ? MCLKCC_MCLK1_CMD_RCGR : MCLKCC_MCLK4_CMD_RCGR;\n'
+                '\t\t\tuint32_t config = command + 4u;\n'
+                '\t\t\tuint32_t branch = back ? MCLKCC_MCLK1_CBCR : MCLKCC_MCLK4_CBCR;\n'
+                '\t\t\tok = power[i].value == 0 || power[i].value == 19200000u;\n'
+                '\t\t\tif (ok && power[i].value != 0) {\n'
+                '\t\t\t\tok = cam_native_rcg_write(mclkcc_base, command,\n'
+                '\t\t\t\t    (reg_rd(mclkcc_base, config) & ~CAM_RCG_FIELDS) | 1u, 2u) &&\n'
+                '\t\t\t\t    cbcr_enable(mclkcc_base, branch, true);\n'
+                '\t\t\t} else if (ok) {\n'
+                '\t\t\t\treg_wr(mclkcc_base, branch, reg_rd(mclkcc_base, branch) & ~1u);\n'
+                '\t\t\t}\n'
+                '\t\t\tbreak;\n'
+                '\t\t}\n'
+                '\t\tcase 1:\n'
+                '\t\t\tif (back) {\n'
+                '\t\t\t\ttlmm_config_pin(GPIO_WIDE_VANA, 0, 0, 2, true, power[i].value != 0);\n'
+                '\t\t\t\tok = (reg_rd(tlmm_base, GPIO_WIDE_VANA * 0x1000u + 4u) & 2u) ==\n'
+                '\t\t\t\t    (power[i].value != 0 ? 2u : 0);\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tok = annibale_rpmh_regulator("ldom3", 2800u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\t}\n'
+                '\t\t\tbreak;\n'
                 '\t\tcase 2:\n'
                 '\t\t\tok = power[i].value == 0 || power[i].value == (back ? 1u : 1200000u);\n'
                 '\t\t\tok = ok && annibale_rpmh_regulator(back ? "ldoi1" : "ldom1", back ? 1152u : 1200u,\n'
                 '\t\t\t    power[i].value != 0,\n'
                 '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
-                '\t\t\tbreak;',
-                '\t\tcase 2:\n'
-                '\t\t\tok = power[i].value == 0 || power[i].value == 1u ||\n'
-                '\t\t\t    power[i].value == (back ? 1176000u : 1104000u);\n'
-                '\t\t\tok = ok && annibale_rpmh_regulator(back ? "ldoi1" : "ldom1", back ? 1176u : 1104u,\n'
-                '\t\t\t    power[i].value != 0,\n'
-                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
-                '\t\t\tbreak;',
-            ),
-            (
+                '\t\t\tbreak;\n'
+                '\t\tcase 3:\n'
+                '\t\t\tok = annibale_rpmh_regulator(back ? "ldob10" : "ldom5", 1800u, power[i].value != 0,\n'
+                '\t\t\t    back && power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tbreak;\n'
+                '\t\tcase 4:\n'
+                '\t\t\tif (!back) {\n'
+                '\t\t\t\tok = false;\n'
+                '\t\t\t\tbreak;\n'
+                '\t\t\t}\n'
+                '\t\t\tif (power[i].value == 0 && !cam_vaf_powered) {\n'
+                '\t\t\t\tok = true;\n'
+                '\t\t\t\tbreak;\n'
+                '\t\t\t}\n'
                 '\t\t\tok = annibale_rpmh_regulator("ldob8", 3104u, power[i].value != 0,\n'
-                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);',
-                '\t\t\tok = annibale_rpmh_regulator("ldom7", 3104u, power[i].value != 0,\n'
-                '\t\t\t    ANNIBALE_RPMH_MODE_NONE);',
-            ),
-            (
+                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tif (ok) {\n'
+                '\t\t\t\tcam_vaf_powered = power[i].value != 0;\n'
+                '\t\t\t}\n'
+                '\t\t\tbreak;\n'
                 '\t\tcase 14:\n'
                 '\t\t\tok = back && (power[i].value == 0 || power[i].value == 3296000u) &&\n'
                 '\t\t\t    annibale_rpmh_regulator("bobb2", 3296u, power[i].value != 0,\n'
                 '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_AUTO : ANNIBALE_RPMH_MODE_NONE);\n'
-                '\t\t\tbreak;',
+                '\t\t\tbreak;\n'
+                '\t\tcase 8: {\n'
+                '\t\t\tuint32_t pin = back ? GPIO_WIDE_RESET : GPIO_FRONT_RESET;\n'
+                '\t\t\ttlmm_config_pin(pin, 0, 0, 2, true, power[i].value != 0);\n'
+                '\t\t\tok = (reg_rd(tlmm_base, pin * 0x1000u + 4u) & 2u) ==\n'
+                '\t\t\t    (power[i].value != 0 ? 2u : 0);\n'
+                '\t\t\tbreak;\n'
+                '\t\t}\n'
+                '\t\tdefault:\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\tif (!ok) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\tdelay_for_interval(power[i].delay_ms, NSEC_PER_MSEC);\n'
+                '\t}\n'
+                '\tif (!back && up) {\n'
+                '\t\tcam_mux_front_se9_od();\n'
+                '\t\tcam_spmi_front_ldo_probe("front-seq-up");\n'
+                '\t}\n'
+                '\treturn true;\n'
+                '}',
+                'static bool\n'
+                'cam_native_sensor_power(bool up)\n'
+                '{\n'
+                '\tuint32_t s = cam_profile->sensor;\n'
+                '\tbool back = (s == 1u);\n'
+                '\tbool ultra = (s == 3u);\n'
+                '\tconst struct annibale_camera_power *power = cam_profile_power(up);\n'
+                '\tuint32_t count = up ? cam_profile->up_count : cam_profile->down_count;\n'
+                '\tfor (uint32_t i = 0; i < count; i++) {\n'
+                '\t\tbool ok;\n'
+                '\t\tswitch (power[i].type) {\n'
+                '\t\tcase 0: {\n'
+                '\t\t\tuint32_t command = back ? MCLKCC_MCLK1_CMD_RCGR : (ultra ? MCLKCC_MCLK2_CMD_RCGR : MCLKCC_MCLK4_CMD_RCGR);\n'
+                '\t\t\tuint32_t config = command + 4u;\n'
+                '\t\t\tuint32_t branch = back ? MCLKCC_MCLK1_CBCR : (ultra ? MCLKCC_MCLK2_CBCR : MCLKCC_MCLK4_CBCR);\n'
+                '\t\t\tok = power[i].value == 0 || power[i].value == 19200000u;\n'
+                '\t\t\tif (ok && power[i].value != 0) {\n'
+                '\t\t\t\tok = cam_native_rcg_write(mclkcc_base, command,\n'
+                '\t\t\t\t    (reg_rd(mclkcc_base, config) & ~CAM_RCG_FIELDS) | 1u, 2u) &&\n'
+                '\t\t\t\t    cbcr_enable(mclkcc_base, branch, true);\n'
+                '\t\t\t} else if (ok) {\n'
+                '\t\t\t\treg_wr(mclkcc_base, branch, reg_rd(mclkcc_base, branch) & ~1u);\n'
+                '\t\t\t}\n'
+                '\t\t\tbreak;\n'
+                '\t\t}\n'
+                '\t\tcase 1:\n'
+                '\t\t\tif (back) {\n'
+                '\t\t\t\ttlmm_config_pin(GPIO_WIDE_VANA, 0, 0, 2, true, power[i].value != 0);\n'
+                '\t\t\t\tok = (reg_rd(tlmm_base, GPIO_WIDE_VANA * 0x1000u + 4u) & 2u) ==\n'
+                '\t\t\t\t    (power[i].value != 0 ? 2u : 0);\n'
+                '\t\t\t} else if (ultra) {\n'
+                '\t\t\t\tok = annibale_rpmh_regulator("ldom6", 2200u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tok = annibale_rpmh_regulator("ldom3", 2800u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\t}\n'
+                '\t\t\tbreak;\n'
+                '\t\tcase 2: {\n'
+                '\t\t\tconst char *rail = back ? "ldoi1" : (ultra ? "ldom2" : "ldom1");\n'
+                '\t\t\tuint32_t mv = back ? 1176u : (ultra ? 1056u : 1104u);\n'
+                '\t\t\tok = power[i].value == 0 || power[i].value == 1u || power[i].value == mv * 1000u;\n'
+                '\t\t\tok = ok && annibale_rpmh_regulator(rail, mv, power[i].value != 0,\n'
+                '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tbreak;\n'
+                '\t\t}\n'
+                '\t\tcase 3:\n'
+                '\t\t\tok = annibale_rpmh_regulator(back ? "ldob10" : "ldom5", 1800u, power[i].value != 0,\n'
+                '\t\t\t    back && power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\tbreak;\n'
+                '\t\tcase 4:\n'
+                '\t\t\tif (!back && !ultra) {\n'
+                '\t\t\t\tok = false;\n'
+                '\t\t\t\tbreak;\n'
+                '\t\t\t}\n'
+                '\t\t\tif (ultra) {\n'
+                '\t\t\t\tif (power[i].value == 0 && !cam_ultra_vaf_powered) {\n'
+                '\t\t\t\t\tok = true;\n'
+                '\t\t\t\t\tbreak;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t\tok = annibale_rpmh_regulator("ldom4", 2800u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\t\tif (ok) {\n'
+                '\t\t\t\t\tcam_ultra_vaf_powered = power[i].value != 0;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tif (power[i].value == 0 && !cam_vaf_powered) {\n'
+                '\t\t\t\t\tok = true;\n'
+                '\t\t\t\t\tbreak;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t\tok = annibale_rpmh_regulator("ldom7", 3104u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);\n'
+                '\t\t\t\tif (ok) {\n'
+                '\t\t\t\t\tcam_vaf_powered = power[i].value != 0;\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t\tbreak;\n'
                 '\t\tcase 14:\n'
-                '\t\t\t/* bixi front OV32B40 also powers PM8010M parent bobb2 (3.296 V) in its stock power sequence. */\n'
+                '\t\t\t/* bixi front OV32B40 & ultra S5KJN5 also power PM8010M parent bobb2 (3.296 V). */\n'
                 '\t\t\tok = (power[i].value == 0 || power[i].value == 3296000u) &&\n'
                 '\t\t\t    annibale_rpmh_regulator("bobb2", 3296u, power[i].value != 0,\n'
                 '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_AUTO : ANNIBALE_RPMH_MODE_NONE);\n'
-                '\t\t\tbreak;',
+                '\t\t\tbreak;\n'
+                '\t\tcase 8: {\n'
+                '\t\t\tuint32_t pin = back ? GPIO_WIDE_RESET : (ultra ? GPIO_ULTRA_RESET : GPIO_FRONT_RESET);\n'
+                '\t\t\ttlmm_config_pin(pin, 0, 0, 2, true, power[i].value != 0);\n'
+                '\t\t\tok = (reg_rd(tlmm_base, pin * 0x1000u + 4u) & 2u) ==\n'
+                '\t\t\t    (power[i].value != 0 ? 2u : 0);\n'
+                '\t\t\tbreak;\n'
+                '\t\t}\n'
+                '\t\tdefault:\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\tif (!ok) {\n'
+                '\t\t\treturn false;\n'
+                '\t\t}\n'
+                '\t\tdelay_for_interval(power[i].delay_ms, NSEC_PER_MSEC);\n'
+                '\t}\n'
+                '\tif (up && s == 2u) {\n'
+                '\t\tcam_mux_front_se9_od();\n'
+                '\t\tcam_spmi_front_ldo_probe("front-seq-up");\n'
+                '\t} else if (up && ultra) {\n'
+                '\t\tcam_mux_ultra_se8_od();\n'
+                '\t}\n'
+                '\treturn true;\n'
+                '}',
             ),
             (
+                "static bool\n"
+                "cam_native_apply_exposure_regs(bool force)\n"
+                "{\n"
+                "\tif (cam_native_exposure_lines == 0 || cam_native_gain == 0 ||\n"
+                "\t    (!cam_native_is_ov20b_m4(cam_profile) && !cam_native_is_ovx8000_m24(cam_profile))) {\n"
+                "\t\treturn true;\n"
+                "\t}\n"
+                "\tuint32_t fll = cam_native_frame_lines;\n"
+                "\tuint32_t lines = cam_native_exposure_lines;\n"
+                "\tuint32_t gain = cam_native_gain;\n"
+                "\tif (!force && fll == cam_native_applied_frame_lines &&\n"
+                "\t    lines == cam_native_applied_exposure_lines &&\n"
+                "\t    gain == cam_native_applied_gain) {\n"
+                "\t\treturn true;\n"
+                "\t}\n"
                 "\t/* OV20B40 0x3500..0x3502 stores integration lines in Q4 fixed-point ([3:0] fractional). */\n"
                 "\tuint32_t raw_exp = cam_native_is_ov20b_m4(cam_profile) ? (lines << 4u) : lines;",
+                "static bool\n"
+                "cam_native_apply_exposure_regs(bool force)\n"
+                "{\n"
+                "\tif (cam_native_exposure_lines == 0 || cam_native_gain == 0 ||\n"
+                "\t    (!cam_native_is_ov20b_m4(cam_profile) && !cam_native_is_ovx8000_m24(cam_profile) &&\n"
+                "\t     !cam_native_is_s5kjn5_m5(cam_profile))) {\n"
+                "\t\treturn true;\n"
+                "\t}\n"
+                "\tuint32_t fll = cam_native_frame_lines;\n"
+                "\tuint32_t lines = cam_native_exposure_lines;\n"
+                "\tuint32_t gain = cam_native_gain;\n"
+                "\tif (!force && fll == cam_native_applied_frame_lines &&\n"
+                "\t    lines == cam_native_applied_exposure_lines &&\n"
+                "\t    gain == cam_native_applied_gain) {\n"
+                "\t\treturn true;\n"
+                "\t}\n"
+                "\tif (cam_native_is_s5kjn5_m5(cam_profile)) {\n"
+                "\t\t/* bixi S5KJN5 ultra-wide: 0x0104 group hold (1B), 0x0340 FLL (2B), 0x0202 CIT (2B), 0x0204 gain (2B, 1x=32) */\n"
+                "\t\tbool ok = od_i2c_write_bytes(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, ultra_slave_addr, 0x01u, 0x04u, 0x01u, 3u) &&\n"
+                "\t\t    od_i2c_write_reg16_val16(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, ultra_slave_addr, 0x0340u, (uint16_t)fll) &&\n"
+                "\t\t    od_i2c_write_reg16_val16(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, ultra_slave_addr, 0x0202u, (uint16_t)lines) &&\n"
+                "\t\t    od_i2c_write_reg16_val16(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, ultra_slave_addr, 0x0204u, (uint16_t)gain) &&\n"
+                "\t\t    od_i2c_write_bytes(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, ultra_slave_addr, 0x01u, 0x04u, 0x00u, 3u);\n"
+                "\t\tif (!ok) {\n"
+                "\t\t\tsay(\"sensor 3 S5KJN5 exposure write failed\\n\");\n"
+                "\t\t\treturn false;\n"
+                "\t\t}\n"
+                "\t\tcam_native_exp_writes += 5u;\n"
+                "\t\tcam_native_applied_frame_lines = fll;\n"
+                "\t\tcam_native_applied_exposure_lines = lines;\n"
+                "\t\tcam_native_applied_gain = gain;\n"
+                "\t\treturn true;\n"
+                "\t}\n"
                 "\t/* bixi OV32B40 & OVX8000 both store integer integration lines directly in 0x3500..0x3502 (no << 4). */\n"
                 "\tuint32_t raw_exp = lines;",
+            ),
+            (
+                "\t\tif (!wide_bus_write(OVX8000_LENS_SLAVE, 0x03u, (uint8_t)(next >> 8), (uint8_t)next, 3u)) {",
+                "\t\tbool ultra_lens = (cam_profile != NULL && cam_profile->sensor == 3u);\n"
+                "\t\tbool lens_ok = ultra_lens ?\n"
+                "\t\t    od_i2c_write_bytes(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, OVX8000_LENS_SLAVE, 0x03u, (uint8_t)(next >> 8), (uint8_t)next, 3u) :\n"
+                "\t\t    wide_bus_write(OVX8000_LENS_SLAVE, 0x03u, (uint8_t)(next >> 8), (uint8_t)next, 3u);\n"
+                "\t\tif (!lens_ok) {",
+            ),
+            (
+                "static uint32_t\n"
+                "cam_native_lens_read(uint8_t reg, uint32_t count)\n"
+                "{\n"
+                "\tuint8_t raw[2] = { 0, 0 };\n"
+                "\n"
+                "\tif (wide_bus_mode != 1u) {\n"
+                "\t\treturn UINT32_MAX;\n"
+                "\t}\n"
+                "\tif (!cci0_m1_read_bytes(OVX8000_LENS_SLAVE, reg, 1u, raw, count)) {\n"
+                "\t\tif (!cci_ready) {\n"
+                "\t\t\t(void)cci0_m1_init();\n"
+                "\t\t}\n"
+                "\t\treturn UINT32_MAX;\n"
+                "\t}\n"
+                "\treturn count == 2u ? ((uint32_t)raw[0] << 8) | raw[1] : raw[0];\n"
+                "}",
+                "static uint32_t\n"
+                "cam_native_lens_read(uint8_t reg, uint32_t count)\n"
+                "{\n"
+                "\tuint8_t raw[2] = { 0, 0 };\n"
+                "\tif (cam_profile != NULL && cam_profile->sensor == 3u) {\n"
+                "\t\tif (!od_i2c_read_reg8(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, OVX8000_LENS_SLAVE, reg, raw, count)) {\n"
+                "\t\t\treturn UINT32_MAX;\n"
+                "\t\t}\n"
+                "\t\treturn count == 2u ? ((uint32_t)raw[0] << 8) | raw[1] : raw[0];\n"
+                "\t}\n"
+                "\tif (wide_bus_mode != 1u) {\n"
+                "\t\treturn UINT32_MAX;\n"
+                "\t}\n"
+                "\tif (!cci0_m1_read_bytes(OVX8000_LENS_SLAVE, reg, 1u, raw, count)) {\n"
+                "\t\tif (!cci_ready) {\n"
+                "\t\t\t(void)cci0_m1_init();\n"
+                "\t\t}\n"
+                "\t\treturn UINT32_MAX;\n"
+                "\t}\n"
+                "\treturn count == 2u ? ((uint32_t)raw[0] << 8) | raw[1] : raw[0];\n"
+                "}",
             ),
             (
                 "\tstatic const uint8_t setup[][2] = { { 0x02u, 0x02u }, { 0x06u, 0x40u }, { 0x07u, 0x07u }, { 0x0bu, 0x03u } };\n"
@@ -6650,63 +7145,178 @@ svc_tzsc_start(void)
                 "\tfor (size_t i = 0; cam_native_lens_ready && i < sizeof(setup) / sizeof(setup[0]); i++) {\n"
                 "\t\tcam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, setup[i][0], setup[i][1], 0, 2u);\n"
                 "\t}",
-                "\t/* bixi GT9764BER init (stock actuatorDriver & denial gt9764.c): soft-wake 0x02=0x00 (+1 ms), SAC 0x02=0x02, 0x06=0x40, tvib 0x07=0x03 */\n"
-                "\tstatic const struct { uint8_t reg, val; uint16_t delay_us; } setup[] = {\n"
+                "\t/* bixi GT9764BER (wide, 0x07=0x03) & GT9764V (ultra, 0x07=0x77, 0x08=0x00) verified from denial gt9764.c */\n"
+                "\tstatic const struct { uint8_t reg, val; uint16_t delay_us; } wide_setup[] = {\n"
                 "\t\t{ 0x02u, 0x00u, 1000u },\n"
                 "\t\t{ 0x02u, 0x02u,  100u },\n"
                 "\t\t{ 0x06u, 0x40u,  100u },\n"
                 "\t\t{ 0x07u, 0x03u,  100u },\n"
                 "\t};\n"
-                "\n"
-                "\tif (!cam_native_is_ovx8000_m24(cam_profile)) {\n"
+                "\tstatic const struct { uint8_t reg, val; uint16_t delay_us; } ultra_setup[] = {\n"
+                "\t\t{ 0x02u, 0x00u, 1000u },\n"
+                "\t\t{ 0x02u, 0x02u,  100u },\n"
+                "\t\t{ 0x06u, 0x40u,  100u },\n"
+                "\t\t{ 0x07u, 0x77u,  100u },\n"
+                "\t\t{ 0x08u, 0x00u,  100u },\n"
+                "\t};\n"
+                "\tbool ultra_lens = cam_native_is_s5kjn5_m5(cam_profile);\n"
+                "\tif (!cam_native_is_ovx8000_m24(cam_profile) && !ultra_lens) {\n"
                 "\t\treturn;\n"
                 "\t}\n"
                 "\tuint32_t found_control = cam_native_lens_read(0x02u, 1u);\n"
                 "\tuint32_t found_position = cam_native_lens_read(0x03u, 2u);\n"
                 "\tcam_native_lens_ready = true;\n"
-                "\tfor (size_t i = 0; cam_native_lens_ready && i < sizeof(setup) / sizeof(setup[0]); i++) {\n"
-                "\t\tcam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, setup[i].reg, setup[i].val, 0, 2u);\n"
-                "\t\tif (cam_native_lens_ready && setup[i].delay_us != 0) {\n"
-                "\t\t\tdelay_for_interval(setup[i].delay_us, NSEC_PER_USEC);\n"
+                "\tsize_t nsetup = ultra_lens ? (sizeof(ultra_setup) / sizeof(ultra_setup[0])) : (sizeof(wide_setup) / sizeof(wide_setup[0]));\n"
+                "\tfor (size_t i = 0; cam_native_lens_ready && i < nsetup; i++) {\n"
+                "\t\tuint8_t r = ultra_lens ? ultra_setup[i].reg : wide_setup[i].reg;\n"
+                "\t\tuint8_t v = ultra_lens ? ultra_setup[i].val : wide_setup[i].val;\n"
+                "\t\tuint16_t d = ultra_lens ? ultra_setup[i].delay_us : wide_setup[i].delay_us;\n"
+                "\t\tcam_native_lens_ready = ultra_lens ?\n"
+                "\t\t    od_i2c_write_bytes(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, OVX8000_LENS_SLAVE, r, v, 0, 2u) :\n"
+                "\t\t    wide_bus_write(OVX8000_LENS_SLAVE, r, v, 0, 2u);\n"
+                "\t\tif (cam_native_lens_ready && d != 0) {\n"
+                "\t\t\tdelay_for_interval(d, NSEC_PER_USEC);\n"
                 "\t\t}\n"
                 "\t}",
             ),
+            (
+                "\tif (cam_native_lens_ready && wide_bus_write(OVX8000_LENS_SLAVE, 0x02u, 0x01u, 0, 2u)) {",
+                "\tbool ultra_lens = (cam_profile != NULL && cam_profile->sensor == 3u);\n"
+                "\tif (cam_native_lens_ready && (ultra_lens ?\n"
+                "\t    od_i2c_write_bytes(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, OVX8000_LENS_SLAVE, 0x02u, 0x01u, 0, 2u) :\n"
+                "\t    wide_bus_write(OVX8000_LENS_SLAVE, 0x02u, 0x01u, 0, 2u))) {",
+            ),
+            (
+                "\tfor (uint32_t i = 0; i < count; i++) {\n"
+                "\t\tbool ok = cam_profile->sensor == 1u ?\n"
+                "\t\t    wide_bus_write(wide_slave_addr, (uint8_t)(entries[i].address >> 8),\n"
+                "\t\t    (uint8_t)entries[i].address, (uint8_t)entries[i].value, 3u) :\n"
+                "\t\t    od_i2c_write_bytes(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL, front_slave_addr,\n"
+                "\t\t    (uint8_t)(entries[i].address >> 8), (uint8_t)entries[i].address,\n"
+                "\t\t    (uint8_t)entries[i].value, 3u);",
+                "\tfor (uint32_t i = 0; i < count; i++) {\n"
+                "\t\tbool ok;\n"
+                "\t\tif (cam_profile->sensor == 1u) {\n"
+                "\t\t\tok = wide_bus_write(wide_slave_addr, (uint8_t)(entries[i].address >> 8),\n"
+                "\t\t\t    (uint8_t)entries[i].address, (uint8_t)entries[i].value, 3u);\n"
+                "\t\t} else if (cam_profile->sensor == 3u) {\n"
+                "\t\t\tok = entries[i].data_bytes == 2u ?\n"
+                "\t\t\t    od_i2c_write_reg16_val16(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, ultra_slave_addr,\n"
+                "\t\t\t        entries[i].address, entries[i].value) :\n"
+                "\t\t\t    od_i2c_write_bytes(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL, ultra_slave_addr,\n"
+                "\t\t\t        (uint8_t)(entries[i].address >> 8), (uint8_t)entries[i].address,\n"
+                "\t\t\t        (uint8_t)entries[i].value, 3u);\n"
+                "\t\t} else {\n"
+                "\t\t\tok = od_i2c_write_bytes(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL, front_slave_addr,\n"
+                "\t\t\t    (uint8_t)(entries[i].address >> 8), (uint8_t)entries[i].address,\n"
+                "\t\t\t    (uint8_t)entries[i].value, 3u);\n"
+                "\t\t}",
+            ),
         ],
-        "bixi-stage5-camera-clock",
+        "bixi-stage5.1-camera-clock",
     )
 
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_phy.inc"),
         [
             (
+                "static vm_offset_t cam_phy3_base, cam_phy4_base;",
+                "static vm_offset_t cam_phy2_base, cam_phy3_base, cam_phy4_base;",
+            ),
+            (
                 "\tvm_offset_t *mapping = cphy ? &cam_phy3_base : &cam_phy4_base;\n"
                 "\tif (*mapping == 0) {\n"
                 "\t\t*mapping = ml_io_map(cphy ? CSIPHY3_PHYS : CSIPHY4_PHYS,\n"
                 "\t\t    cphy ? CSIPHY3_SIZE : CSIPHY4_SIZE);\n"
                 "\t}",
-                "\t/* bixi-stage5-camera-phy: rear wide OVX8000 uses CSIPHY1 (0x0adab000, ldof1+ldog3); front OV32B40 uses CSIPHY4 (0x0adb1000, ldoi3+ldog3) */\n"
-                "\tvm_offset_t *mapping = cphy ? &cam_phy3_base : &cam_phy4_base;\n"
+                "\t/* bixi-stage5.1-camera-phy: Wide=CSIPHY1 (C-PHY, ldof1+ldog3), Ultra=CSIPHY2 (D-PHY, ldoi3+ldog3), Front=CSIPHY4 (D-PHY, ldoi3+ldog3) */\n"
+                "\tbool ultra = cam_profile->sensor == 3u;\n"
+                "\tvm_offset_t *mapping = cphy ? &cam_phy3_base : (ultra ? &cam_phy2_base : &cam_phy4_base);\n"
                 "\tif (*mapping == 0) {\n"
-                "\t\t*mapping = ml_io_map(cphy ? CSIPHY1_PHYS : CSIPHY4_PHYS,\n"
-                "\t\t    cphy ? CSIPHY1_SIZE : CSIPHY4_SIZE);\n"
+                "\t\t*mapping = ml_io_map(cphy ? CSIPHY1_PHYS : (ultra ? CSIPHY2_PHYS : CSIPHY4_PHYS),\n"
+                "\t\t    cphy ? CSIPHY1_SIZE : (ultra ? CSIPHY2_SIZE : CSIPHY4_SIZE));\n"
                 "\t}",
             ),
+            (
+                "\tbool cphy = cam_profile != NULL && cam_profile->sensor == 1u;\n"
+                "\tvm_offset_t base = cphy ? cam_phy3_base : cam_phy4_base;",
+                "\tbool cphy = cam_profile != NULL && cam_profile->sensor == 1u;\n"
+                "\tbool ultra = cam_profile != NULL && cam_profile->sensor == 3u;\n"
+                "\tvm_offset_t base = cphy ? cam_phy3_base : (ultra ? cam_phy2_base : cam_phy4_base);",
+            ),
         ],
-        "bixi-stage5-camera-phy",
+        "bixi-stage5.1-camera-phy",
     )
 
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera_native.inc"),
         [
             (
+                "static bool\n"
+                "cam_native_back_mode24(void)\n"
+                "{\n"
+                "\treturn cam_hw_mmio != 0 && wide_chip_id == WIDE_SENSOR_ID_EXPECTED &&\n"
+                "\t       cached_csid_ver == 0x30000004u && cached_ife_ver == 0x20050000u;\n"
+                "}",
+                "static bool\n"
+                "cam_native_back_mode24(void)\n"
+                "{\n"
+                "\treturn cam_hw_mmio != 0 && wide_chip_id == WIDE_SENSOR_ID_EXPECTED &&\n"
+                "\t       cached_csid_ver == 0x30000004u && cached_ife_ver == 0x20050000u;\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "cam_native_ultra_mode5(void)\n"
+                "{\n"
+                "\treturn cam_hw_mmio != 0 && ultra_chip_id == ULTRA_SENSOR_ID_EXPECTED &&\n"
+                "\t       cached_csid_ver == 0x30000004u && cached_ife_ver == 0x20050000u;\n"
+                "}",
+            ),
+            (
+                "\tbool back = cam_profile->sensor == 1u;\n"
+                "\tif (back ? !cam_native_back_mode24() : !cam_native_front_mode4()) {\n"
+                "\t\treturn ENXIO;\n"
+                "\t}",
+                "\tuint32_t s = cam_profile->sensor;\n"
+                "\tbool back = (s == 1u);\n"
+                "\tbool ultra = (s == 3u);\n"
+                "\tif (back ? !cam_native_back_mode24() : (ultra ? !cam_native_ultra_mode5() : !cam_native_front_mode4())) {\n"
+                "\t\treturn ENXIO;\n"
+                "\t}",
+            ),
+            (
+                "\tbool identified = back ?\n"
+                "\t    (wide_bus_mode == 1u ? cci0_m1_read16(wide_slave_addr, WIDE_SENSOR_ID_REG, &id) :\n"
+                "\t    (wide_bus_mode == 2u && od_i2c_read16_reg16(GPIO_CCI0_M1_SDA, GPIO_CCI0_M1_SCL,\n"
+                "\t    wide_slave_addr, WIDE_SENSOR_ID_REG, &id))) :\n"
+                "\t    od_i2c_read16_reg16(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL,\n"
+                "\t    front_slave_addr, FRONT_SENSOR_ID_REG, &id);\n"
+                "\tif (!identified || id != (back ? WIDE_SENSOR_ID_EXPECTED : FRONT_SENSOR_ID_EXPECTED)) {\n"
+                "\t\treturn ENXIO;\n"
+                "\t}",
+                "\tbool identified = back ?\n"
+                "\t    (wide_bus_mode == 1u ? cci0_m1_read16(wide_slave_addr, WIDE_SENSOR_ID_REG, &id) :\n"
+                "\t    (wide_bus_mode == 2u && od_i2c_read16_reg16(GPIO_CCI0_M1_SDA, GPIO_CCI0_M1_SCL,\n"
+                "\t    wide_slave_addr, WIDE_SENSOR_ID_REG, &id))) :\n"
+                "\t    (ultra ? od_i2c_read16_reg16(GPIO_SE8_I2C_SDA, GPIO_SE8_I2C_SCL,\n"
+                "\t    ultra_slave_addr, ULTRA_SENSOR_ID_REG, &id) :\n"
+                "\t    od_i2c_read16_reg16(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL,\n"
+                "\t    front_slave_addr, FRONT_SENSOR_ID_REG, &id));\n"
+                "\tuint16_t want_id = back ? WIDE_SENSOR_ID_EXPECTED : (ultra ? ULTRA_SENSOR_ID_EXPECTED : FRONT_SENSOR_ID_EXPECTED);\n"
+                "\tif (!identified || id != want_id) {\n"
+                "\t\treturn ENXIO;\n"
+                "\t}",
+            ),
+            (
                 "\tuint32_t receive = (cam_profile->lane_count - 1u) | (cam_profile->lane_assign << 4) |\n"
                 "\t    ((back ? 4u : 5u) << 20) | (back ? 1u << 24 : 0);",
-                "\t/* bixi-stage5-camera-native: CSID980 PHY_NUM_SEL = phy_idx + 1 -> CSIPHY1=2u (rear wide), CSIPHY4=5u (front) */\n"
+                "\t/* bixi-stage5.1-camera-native: CSID980 PHY_NUM_SEL = phy_idx + 1 -> CSIPHY1=2u (wide), CSIPHY2=3u (ultra), CSIPHY4=5u (front) */\n"
+                "\tuint32_t phy_sel = back ? 2u : (cam_profile->sensor == 3u ? 3u : 5u);\n"
                 "\tuint32_t receive = (cam_profile->lane_count - 1u) | (cam_profile->lane_assign << 4) |\n"
-                "\t    ((back ? 2u : 5u) << 20) | (back ? 1u << 24 : 0);",
+                "\t    (phy_sel << 20) | (back ? 1u << 24 : 0);",
             ),
         ],
-        "bixi-stage5-camera-native",
+        "bixi-stage5.1-camera-native",
     )
 
     patch_file(
@@ -6721,7 +7331,7 @@ svc_tzsc_start(void)
                 "#define OV20B_M4_GAIN_DEFAULT   1024u\n"
                 "#define OV20B_M4_GAIN_MAX       4088u\n"
                 "#define OV20B_M4_BLACK_10BIT    64u",
-                "/* bixi-stage5-camera-exp: front OV32B40 mode 3 (3264x1836@30, FLL=5324, margin=32, line=6261 ns, gain 1x..15.5x) */\n"
+                "/* bixi-stage5.1-camera-exp: front OV32B40 mode 3 (3264x1836@30) + ultra S5KJN5 mode 5 (4096x3072@30) */\n"
                 "#define OV20B_M4_FLL_MIN        5324u\n"
                 "#define OV20B_M4_FLL_MAX        10648u\n"
                 "#define OV20B_M4_MARGIN         32u\n"
@@ -6729,7 +7339,15 @@ svc_tzsc_start(void)
                 "#define OV20B_M4_GAIN_UNITY     256u\n"
                 "#define OV20B_M4_GAIN_DEFAULT   512u\n"
                 "#define OV20B_M4_GAIN_MAX       3968u\n"
-                "#define OV20B_M4_BLACK_10BIT    64u",
+                "#define OV20B_M4_BLACK_10BIT    64u\n"
+                "#define S5KJN5_M5_FLL_MIN       5588u\n"
+                "#define S5KJN5_M5_FLL_MAX       11176u\n"
+                "#define S5KJN5_M5_MARGIN        16u\n"
+                "#define S5KJN5_M5_LINE_NS       5965u\n"
+                "#define S5KJN5_M5_GAIN_UNITY    32u\n"
+                "#define S5KJN5_M5_GAIN_DEFAULT  64u\n"
+                "#define S5KJN5_M5_GAIN_MAX      512u    /* 16x analog gain cap for clean software-ISP noise floor */\n"
+                "#define S5KJN5_M5_BLACK_10BIT   64u",
             ),
             (
                 "static bool\n"
@@ -6757,10 +7375,91 @@ svc_tzsc_start(void)
                 "{\n"
                 "\treturn p != NULL && p->sensor == 1u && p->mode == 19u &&\n"
                 "\t       p->width == 2560u && p->height == 1920u;\n"
+                "}\n"
+                "\n"
+                "static bool\n"
+                "cam_native_is_s5kjn5_m5(const struct annibale_camera_profile *p)\n"
+                "{\n"
+                "\treturn p != NULL && p->sensor == 3u && p->mode == 5u &&\n"
+                "\t       p->width == 4096u && p->height == 3072u;\n"
                 "}",
             ),
+            (
+                "\t} else if (cam_native_is_ovx8000_m24(p)) {\n"
+                "\t\tcam_native_frame_lines = OVX8000_M24_FLL_MIN;\n"
+                "\t\tcam_native_exposure_lines = OVX8000_M24_FLL_MIN - OVX8000_M24_MARGIN;\n"
+                "\t\tcam_native_gain = OVX8000_M24_GAIN_UNITY;\n"
+                "\t\tcam_native_focus = OVX8000_FOCUS_DEFAULT;\n"
+                "\t} else {",
+                "\t} else if (cam_native_is_ovx8000_m24(p)) {\n"
+                "\t\tcam_native_frame_lines = OVX8000_M24_FLL_MIN;\n"
+                "\t\tcam_native_exposure_lines = OVX8000_M24_FLL_MIN - OVX8000_M24_MARGIN;\n"
+                "\t\tcam_native_gain = OVX8000_M24_GAIN_UNITY;\n"
+                "\t\tcam_native_focus = OVX8000_FOCUS_DEFAULT;\n"
+                "\t} else if (cam_native_is_s5kjn5_m5(p)) {\n"
+                "\t\tcam_native_frame_lines = S5KJN5_M5_FLL_MIN;\n"
+                "\t\tcam_native_exposure_lines = S5KJN5_M5_FLL_MIN - S5KJN5_M5_MARGIN;\n"
+                "\t\tcam_native_gain = S5KJN5_M5_GAIN_DEFAULT;\n"
+                "\t\tcam_native_focus = OVX8000_FOCUS_DEFAULT;\n"
+                "\t} else {",
+            ),
+            (
+                "\tif (cam_native_is_ovx8000_m24(p)) {\n"
+                "\t\tuint32_t fll = frame_lines >= OVX8000_M24_FLL_MIN ?\n"
+                "\t\t    MIN(frame_lines, OVX8000_M24_FLL_MAX) : OVX8000_M24_FLL_MIN;\n"
+                "\t\tuint32_t max_lines = fll - OVX8000_M24_MARGIN;\n"
+                "\t\tcam_native_frame_lines = fll;\n"
+                "\t\tcam_native_exposure_lines = MIN(MAX(lines, 8u), max_lines);\n"
+                "\t\tcam_native_gain = MIN(MAX(gain, OVX8000_M24_GAIN_UNITY), OVX8000_M24_GAIN_MAX);\n"
+                "\t\treturn true;\n"
+                "\t}\n"
+                "\treturn false;",
+                "\tif (cam_native_is_ovx8000_m24(p)) {\n"
+                "\t\tuint32_t fll = frame_lines >= OVX8000_M24_FLL_MIN ?\n"
+                "\t\t    MIN(frame_lines, OVX8000_M24_FLL_MAX) : OVX8000_M24_FLL_MIN;\n"
+                "\t\tuint32_t max_lines = fll - OVX8000_M24_MARGIN;\n"
+                "\t\tcam_native_frame_lines = fll;\n"
+                "\t\tcam_native_exposure_lines = MIN(MAX(lines, 8u), max_lines);\n"
+                "\t\tcam_native_gain = MIN(MAX(gain, OVX8000_M24_GAIN_UNITY), OVX8000_M24_GAIN_MAX);\n"
+                "\t\treturn true;\n"
+                "\t}\n"
+                "\tif (cam_native_is_s5kjn5_m5(p)) {\n"
+                "\t\tuint32_t fll = frame_lines >= S5KJN5_M5_FLL_MIN ?\n"
+                "\t\t    MIN(frame_lines, S5KJN5_M5_FLL_MAX) : S5KJN5_M5_FLL_MIN;\n"
+                "\t\tuint32_t max_lines = fll - S5KJN5_M5_MARGIN;\n"
+                "\t\tcam_native_frame_lines = fll;\n"
+                "\t\tcam_native_exposure_lines = MIN(MAX(lines, 4u), max_lines);\n"
+                "\t\tcam_native_gain = MIN(MAX(gain, S5KJN5_M5_GAIN_UNITY), S5KJN5_M5_GAIN_MAX);\n"
+                "\t\treturn true;\n"
+                "\t}\n"
+                "\treturn false;",
+            ),
+            (
+                "\tif (!cam_native_is_ovx8000_m24(p)) {",
+                "\tif (!cam_native_is_ovx8000_m24(p) && !cam_native_is_s5kjn5_m5(p)) {",
+            ),
+            (
+                "\t\tf->margin = OVX8000_M24_MARGIN;\n"
+                "\t\tf->focus = cam_native_shown[1][3];\n"
+                "\t}",
+                "\t\tf->margin = OVX8000_M24_MARGIN;\n"
+                "\t\tf->focus = cam_native_shown[1][3];\n"
+                "\t} else if (cam_native_is_s5kjn5_m5(p)) {\n"
+                "\t\tf->black = S5KJN5_M5_BLACK_10BIT;\n"
+                "\t\tf->exposure_lines = lines;\n"
+                "\t\tf->line_ns = S5KJN5_M5_LINE_NS;\n"
+                "\t\tf->gain = gain;\n"
+                "\t\tf->gain_unity = S5KJN5_M5_GAIN_UNITY;\n"
+                "\t\tf->gain_max = S5KJN5_M5_GAIN_MAX;\n"
+                "\t\tf->frame_lines = frame_lines;\n"
+                "\t\tf->frame_lines_min = S5KJN5_M5_FLL_MIN;\n"
+                "\t\tf->frame_lines_max = S5KJN5_M5_FLL_MAX;\n"
+                "\t\tf->margin = S5KJN5_M5_MARGIN;\n"
+                "\t\tf->focus = cam_native_shown[1][3];\n"
+                "\t}",
+            ),
         ],
-        "bixi-stage5-camera-exp",
+        "bixi-stage5.1-camera-exp",
     )
 
     patch_file(
@@ -6816,7 +7515,7 @@ svc_tzsc_start(void)
                 "\tconst uint8_t *selected = profile->sensor == 1u ? expected_back : expected;\n"
                 "\treturn memcmp(digest, selected, sizeof(digest)) == 0 ? 0 : EINVAL;\n"
                 "}",
-                "/* bixi-stage5-camera-profile: strict structural, geometry, power-rail, and register validation */\n"
+                "/* bixi-stage5.1-camera-profile: strict structural, geometry, power-rail, and 8/16-bit register validation for 3 sensors */\n"
                 "static int\n"
                 "cam_profile_validate(const void *data, size_t bytes)\n"
                 "{\n"
@@ -6827,7 +7526,7 @@ svc_tzsc_start(void)
                 "\t\treturn EINVAL;\n"
                 "\t}\n"
                 "\tif (profile->up_count > 16u || profile->down_count > 16u ||\n"
-                "\t    profile->init_count > 2048u || profile->mode_count > 1024u ||\n"
+                "\t    profile->init_count > 6144u || profile->mode_count > 1024u ||\n"
                 "\t    profile->on_count > 64u || profile->off_count > 64u ||\n"
                 "\t    profile->on_count == 0u || profile->off_count == 0u) {\n"
                 "\t\treturn EINVAL;\n"
@@ -6852,6 +7551,11 @@ svc_tzsc_start(void)
                 "\t\t    profile->stride == 4080u && profile->bayer == 3u && profile->lane_count == 4u &&\n"
                 "\t\t    profile->lane_assign == 0x3210u && profile->virtual_channel <= 3u &&\n"
                 "\t\t    profile->data_type == 0x2bu);\n"
+                "\t} else if (profile->sensor == 3u) {\n"
+                "\t\tok_geom = (profile->mode == 5u && profile->width == 4096u && profile->height == 3072u &&\n"
+                "\t\t    profile->stride == 5120u && profile->bayer == 2u && profile->lane_count == 4u &&\n"
+                "\t\t    profile->lane_assign == 0x3210u && profile->virtual_channel == 0u &&\n"
+                "\t\t    profile->data_type == 0x2bu);\n"
                 "\t}\n"
                 "\tif (!ok_geom || (uint64_t)profile->stride * (uint64_t)profile->height > CAMERA_SLOT_SIZE) {\n"
                 "\t\treturn EINVAL;\n"
@@ -6870,7 +7574,7 @@ svc_tzsc_start(void)
                 "\t\tcase 1u: case 2u: case 3u: case 8u: case 14u:\n"
                 "\t\t\tbreak;\n"
                 "\t\tcase 4u:\n"
-                "\t\t\tif (profile->sensor != 1u) {\n"
+                "\t\t\tif (profile->sensor != 1u && profile->sensor != 3u) {\n"
                 "\t\t\t\treturn EINVAL;\n"
                 "\t\t\t}\n"
                 "\t\t\tbreak;\n"
@@ -6879,8 +7583,10 @@ svc_tzsc_start(void)
                 "\t\t}\n"
                 "\t}\n"
                 "\tconst struct annibale_camera_register *regs = (const void *)(pw + power_n);\n"
+                "\tbool allow_16bit = (profile->sensor == 3u);\n"
                 "\tfor (size_t i = 0; i < reg_n; i++) {\n"
-                "\t\tif (regs[i].address_bytes != 2u || regs[i].data_bytes != 1u ||\n"
+                "\t\tbool dt_ok = (regs[i].data_bytes == 1u) || (allow_16bit && regs[i].data_bytes == 2u);\n"
+                "\t\tif (regs[i].address_bytes != 2u || !dt_ok ||\n"
                 "\t\t    regs[i].operation != 0u || regs[i].delay_us > 20000u) {\n"
                 "\t\t\treturn EINVAL;\n"
                 "\t\t}\n"
@@ -6889,19 +7595,94 @@ svc_tzsc_start(void)
                 "}",
             ),
         ],
-        "bixi-stage5-camera-profile",
+        "bixi-stage5.1-camera-profile",
     )
 
     patch_file(
         os.path.join(k90, "xnu/files/bsd/dev/annibale/annibale_camera.c"),
         [
             (
+                "\t\ttlmm_config_pin(GPIO_WIDE_RESET, 0, 0, 2, true, false);\n"
+                "\t\ttlmm_config_pin(GPIO_FRONT_RESET, 0, 0, 2, true, false);\n"
+                "\t\ttlmm_config_pin(GPIO_WIDE_MCLK1, 1, 0, 2, false, false);\n"
+                "\t\ttlmm_config_pin(GPIO_FRONT_MCLK4, 1, 0, 2, false, false);\n"
+                "\t}\n"
+                "\tif (mclkcc_base != 0 && gcc_mclk_ahb_ok) {\n"
+                "\t\trcgr_enable_xo(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR, MCLKCC_SLEEP_CFG_RCGR);\n"
+                "\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_SLEEP_CBCR, true);\n"
+                "\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, MCLKCC_MCLK1_CFG_RCGR);\n"
+                "\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);\n"
+                "\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK4_CMD_RCGR, MCLKCC_MCLK4_CFG_RCGR);\n"
+                "\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK4_CBCR, true);\n"
+                "\t}\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\tdelay_for_interval(2, NSEC_PER_MSEC);\n"
+                "\t\ttlmm_set_out(GPIO_WIDE_RESET, true);\n"
+                "\t\ttlmm_set_out(GPIO_FRONT_RESET, true);\n"
+                "\t\tdelay_for_interval(5, NSEC_PER_MSEC);\n"
+                "\t}",
+                "\t\ttlmm_config_pin(GPIO_WIDE_RESET, 0, 0, 2, true, false);\n"
+                "\t\ttlmm_config_pin(GPIO_ULTRA_RESET, 0, 0, 2, true, false);\n"
+                "\t\ttlmm_config_pin(GPIO_FRONT_RESET, 0, 0, 2, true, false);\n"
+                "\t\ttlmm_config_pin(GPIO_WIDE_MCLK1, 1, 0, 2, false, false);\n"
+                "\t\ttlmm_config_pin(GPIO_ULTRA_MCLK2, 1, 0, 2, false, false);\n"
+                "\t\ttlmm_config_pin(GPIO_FRONT_MCLK4, 1, 0, 2, false, false);\n"
+                "\t}\n"
+                "\tif (mclkcc_base != 0 && gcc_mclk_ahb_ok) {\n"
+                "\t\trcgr_enable_xo(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR, MCLKCC_SLEEP_CFG_RCGR);\n"
+                "\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_SLEEP_CBCR, true);\n"
+                "\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, MCLKCC_MCLK1_CFG_RCGR);\n"
+                "\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);\n"
+                "\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK2_CMD_RCGR, MCLKCC_MCLK2_CFG_RCGR);\n"
+                "\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK2_CBCR, true);\n"
+                "\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK4_CMD_RCGR, MCLKCC_MCLK4_CFG_RCGR);\n"
+                "\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK4_CBCR, true);\n"
+                "\t}\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\tdelay_for_interval(2, NSEC_PER_MSEC);\n"
+                "\t\ttlmm_set_out(GPIO_WIDE_RESET, true);\n"
+                "\t\ttlmm_set_out(GPIO_ULTRA_RESET, true);\n"
+                "\t\ttlmm_set_out(GPIO_FRONT_RESET, true);\n"
+                "\t\tdelay_for_interval(8, NSEC_PER_MSEC);\n"
+                "\t}",
+            ),
+            (
+                '\tsay("CPAS=0x%08x/0x%08x titan_top=%u smmu=%u wide=0x%04x@0x%02x(bus=%u) front=0x%04x@0x%02x ready\\n",\n'
+                '\t    cached_cpas_ver, cached_cpas_cap, titan_top_on ? 1u : 0u, cam_smmu_slot,\n'
+                '\t    wide_chip_id, wide_slave_addr, wide_bus_mode, front_chip_id, front_slave_addr);',
+                '\tsay("CPAS=0x%08x/0x%08x titan_top=%u smmu=%u wide=0x%04x@0x%02x(bus=%u) ultra=0x%04x@0x%02x front=0x%04x@0x%02x ready\\n",\n'
+                '\t    cached_cpas_ver, cached_cpas_cap, titan_top_on ? 1u : 0u, cam_smmu_slot,\n'
+                '\t    wide_chip_id, wide_slave_addr, wide_bus_mode, ultra_chip_id, ultra_slave_addr, front_chip_id, front_slave_addr);',
+            ),
+            (
+                "\tcsid_lite_hardware_stop();\n\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\ttlmm_set_out(GPIO_WIDE_RESET, false);\n"
+                "\t\ttlmm_set_out(GPIO_FRONT_RESET, false);",
+                "\tcsid_lite_hardware_stop();\n\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\ttlmm_set_out(GPIO_WIDE_RESET, false);\n"
+                "\t\ttlmm_set_out(GPIO_ULTRA_RESET, false);\n"
+                "\t\ttlmm_set_out(GPIO_FRONT_RESET, false);",
+            ),
+            (
+                "\tcam_return_lens_park();\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\ttlmm_set_out(GPIO_WIDE_RESET, false);\n"
+                "\t\ttlmm_set_out(GPIO_FRONT_RESET, false);",
+                "\tcam_return_lens_park();\n"
+                "\tif (tlmm_base != 0) {\n"
+                "\t\ttlmm_set_out(GPIO_WIDE_RESET, false);\n"
+                "\t\ttlmm_set_out(GPIO_ULTRA_RESET, false);\n"
+                "\t\ttlmm_set_out(GPIO_FRONT_RESET, false);",
+            ),
+            (
                 "\t\t\tif ((cmd.bytes != CAM_NATIVE_PROFILE_BYTES && cmd.bytes != CAM_BACK_PROFILE_BYTES) ||\n"
                 "\t\t\t    cmd.a || cmd.b || cmd.c || cmd.d ||\n"
                 "\t\t\t    uio_resid(uio) != (user_ssize_t)cmd.bytes) {\n"
                 "\t\t\t\treturn EINVAL;\n"
                 "\t\t\t}",
-                "\t\t\t/* bixi-stage5-camera-c: bounded flexible RWCTAB03 size validated by cam_profile_validate() */\n"
+                "\t\t\t/* bixi-stage5.1-camera-c: bounded flexible RWCTAB03 size validated by cam_profile_validate() */\n"
                 "\t\t\tif (cmd.bytes < sizeof(struct annibale_camera_profile) ||\n"
                 "\t\t\t    cmd.bytes > ANNIBALE_CAMERA_MAX_PROFILE_BYTES ||\n"
                 "\t\t\t    cmd.a || cmd.b || cmd.c || cmd.d ||\n"
@@ -6909,15 +7690,29 @@ svc_tzsc_start(void)
                 "\t\t\t\treturn EINVAL;\n"
                 "\t\t\t}",
             ),
+            (
+                "\t\tif (cam_native_back_mode24()) {\n"
+                "\t\t\tfl |= ANNIBALE_CAM_INFO_FLAG_BACK_MODE24;\n"
+                "\t\t}",
+                "\t\tif (cam_native_back_mode24()) {\n"
+                "\t\t\tfl |= ANNIBALE_CAM_INFO_FLAG_BACK_MODE24;\n"
+                "\t\t}\n"
+                "\t\tif (ultra_chip_id != 0) {\n"
+                "\t\t\tfl |= ANNIBALE_CAM_INFO_FLAG_ULTRA_DETECTED;\n"
+                "\t\t}\n"
+                "\t\tif (cam_native_ultra_mode5()) {\n"
+                "\t\t\tfl |= ANNIBALE_CAM_INFO_FLAG_ULTRA_MODE5;\n"
+                "\t\t}",
+            ),
         ],
-        "bixi-stage5-camera-c",
+        "bixi-stage5.1-camera-c",
     )
 
     if args.build_loader:
         print("=== Building loader-bixi.efi (clang + lld-link) ===")
         env = os.environ.copy()
         env["EXTRA_CFLAGS"] = "-DDIRECT_PHONE_PLAT -DBIXI_DISABLE_SLOT_WRITE"
-        env["LOADER_VERSION"] = "bixi-stage5.0"
+        env["LOADER_VERSION"] = "bixi-stage5.1"
         env["BUILD_ID"] = EXPECTED_COMMIT
         subprocess.check_call(["bash", "build.sh"], cwd=os.path.join(k90, "xnuloader"), env=env)
         src_efi = os.path.join(k90, "xnuloader/loader-phone.efi")

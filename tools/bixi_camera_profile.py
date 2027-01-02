@@ -240,26 +240,49 @@ class ChromatixV5:
         }
 
 
-def _pack_regs(settings: list[dict]) -> bytearray:
-    out = bytearray()
+def _pack_regs(settings: list[dict], *, allow_16bit: bool = False) -> tuple[bytearray, int]:
+    """Pack Chromatix register list into RWCTAB03 entries.
+
+    For 16-bit Samsung sensors (e.g. S5KJN5), a trailing standby poll (operation == 4)
+    is folded into a safe 10 ms settling delay on the preceding register write so the
+    kernel table executor stays strictly single-write and bounded.
+    """
+    packed: list[list[int]] = []
     for s in settings:
         _require(s["slaveAddr"] is None and all(x is None for x in s["extras"]), "unsupported register options")
+        if allow_16bit and s["operation"] == 4 and len(s["registerData"]) == 1:
+            if packed:
+                packed[-1][6] = min(20000, max(packed[-1][6], 10000))
+            continue
+        allowed_dt = (1, 2) if allow_16bit else (1,)
         _require(
-            s["regAddrType"] == 2 and s["regDataType"] == 1 and s["operation"] == 0 and len(s["registerData"]) == 1,
-            "register entry must be 16-bit addr / 8-bit data single write",
+            s["regAddrType"] == 2
+            and s["regDataType"] in allowed_dt
+            and s["operation"] == 0
+            and len(s["registerData"]) == 1,
+            f"unsupported register entry: addrType={s['regAddrType']} dataType={s['regDataType']} op={s['operation']}",
         )
         delay = int(s["delayUs"])
         _require(0 <= delay <= 20000, f"register delay out of safe range: {delay}")
-        out += PROFILE_REG.pack(s["registerAddr"], s["registerData"][0], 2, 1, 0, 0, delay)
-    return out
+        val = int(s["registerData"][0])
+        if s["regDataType"] == 1:
+            _require(0 <= val <= 0xFF, f"8-bit register value out of range: {val}")
+        else:
+            _require(0 <= val <= 0xFFFF, f"16-bit register value out of range: {val}")
+        packed.append([int(s["registerAddr"]), val, 2, int(s["regDataType"]), 0, 0, delay])
+    out = bytearray()
+    for row in packed:
+        out += PROFILE_REG.pack(*row)
+    return out, len(packed)
 
 
 def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
-    """Export bixi rear-wide OVX8000 (mode 19) or front OV32B40 (mode 3) as RWCTAB03."""
-    _require(role in ("wide", "front"), f"unsupported camera role: {role}")
+    """Export bixi rear-wide OVX8000 (mode 19), front OV32B40 (mode 3), or rear-ultra S5KJN5 (mode 5) as RWCTAB03."""
+    _require(role in ("wide", "front", "ultra"), f"unsupported camera role: {role}")
     mod = ChromatixV5(data)
     info = mod.inspect_sensor()
     ident = info["identity"]
+    allow_16bit = False
 
     if role == "wide":
         _require(ident["sensorId"] == 0x5650 and ident["slaveAddress"] == 0x20,
@@ -287,7 +310,7 @@ def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
         _require(target_mode is not None, "could not find OVX8000 2560x1920@30 C-PHY RAW10 + PDAF mode")
         sensor_id = 1
         expected_mode_idx = target_mode["index"]
-    else:
+    elif role == "front":
         _require(ident["sensorId"] == 0x3242 and ident["slaveAddress"] == 0x20,
                  f"front sensor identity mismatch: {ident}")
         target_mode = None
@@ -311,6 +334,32 @@ def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
         _require(target_mode is not None, "could not find OV32B40 3264x1836@30 D-PHY RAW10 mode")
         sensor_id = 2
         expected_mode_idx = target_mode["index"]
+    else:
+        _require(ident["sensorId"] == 0x38E5 and ident["slaveAddress"] == 0x7A,
+                 f"ultra sensor identity mismatch: {ident}")
+        target_mode = None
+        for md in info["modes"]:
+            s0 = md["streams"][0]
+            if (
+                len(md["streams"]) >= 1
+                and s0["virtualChannel"] == [0]
+                and s0["dataType"] == 0x2B
+                and s0["bitWidth"] == 10
+                and s0["width"] == 4096
+                and s0["height"] == 3072
+                and md["is3Phase"] == 0
+                and md["laneCount"] == 4
+                and md["cfa"] == 2
+                and md["hBin"] == 2
+                and md["vBin"] == 2
+                and abs(md["fps"] - 30.0) < 1.0
+            ):
+                target_mode = md
+                break
+        _require(target_mode is not None, "could not find S5KJN5 4096x3072@30 D-PHY RAW10 full-FOV mode")
+        sensor_id = 3
+        expected_mode_idx = target_mode["index"]
+        allow_16bit = True
 
     _require(target_mode["mipiFlags"] == 0, "unverified PHY MIPI flags on selected mode")
     mode_regs = mod.reg_settings(target_mode["raw"], 140)
@@ -321,14 +370,17 @@ def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
     for seq in powers:
         for e in seq:
             payload += PROFILE_POWER.pack(e["configType"], e["configValue"], e["delayMs"])
+    table_counts: list[int] = []
     for tbl in tables:
-        payload += _pack_regs(tbl)
+        chunk, cnt = _pack_regs(tbl, allow_16bit=allow_16bit)
+        payload += chunk
+        table_counts.append(cnt)
 
     stream = target_mode["streams"][0]
     _require(stream["width"] % 4 == 0, "RAW10 width not multiple of 4")
     row_bytes = stream["width"] * 5 // 4
     stride = (row_bytes + 15) & ~15
-    _require(stride * stream["height"] <= 8 * 1024 * 1024, "RAW10 frame exceeds 8 MiB slot")
+    _require(stride * stream["height"] <= 16 * 1024 * 1024, "RAW10 frame exceeds 16 MiB slot")
     bayer = {1: 3, 2: 2, 3: 1, 4: 0}[target_mode["cfa"]]
     primary_vc = stream["virtualChannel"][0]
 
@@ -349,7 +401,7 @@ def export_bixi_profile(data: bytes, role: str) -> tuple[bytes, dict]:
         target_mode["llp"],
         target_mode["fll"],
         round(target_mode["fps"] * 1000),
-        *(len(t) for t in tables),
+        *table_counts,
         *(len(p) for p in powers),
     )
     blob = PROFILE_HEADER.pack(b"RWCTAB03", *fields, bytes.fromhex(info["source_sha256"])) + payload
@@ -403,6 +455,21 @@ def _crop_lsc_grids(grids: tuple[float, ...], part: tuple[float, float, float, f
     return out
 
 
+def _clamp_lsc_grids(vals: list[float] | tuple[float, ...], max_gain: float = 2.25) -> list[float]:
+    """Soft-compress extreme corner LSC gains for software ISP without hardware ANR/TNR.
+
+    Stock OV32B40 lsc502_tfe_v2 reaches 6.45x at corners under low lux (relying on
+    Qualcomm IPE ANR/TNR to clean amplified noise and risking int16 gain overflow in
+    camera_isp_video.inc). Compressing (v - 1.0) proportionally into [1.0, max_gain]
+    preserves smooth vignetting roll-off while eliminating corner noise explosions.
+    """
+    g_max = max(vals)
+    if g_max <= max_gain or g_max <= 1.0:
+        return list(vals)
+    scale = (max_gain - 1.0) / (g_max - 1.0)
+    return [1.0 + (v - 1.0) * scale if v > 1.0 else v for v in vals]
+
+
 def export_bixi_tuning(tuned_data: bytes, module_data: bytes | None = None, mode_index: int | None = None) -> tuple[bytes, dict]:
     """Export V5.2.1 / V5.5.1 Chromatix tuning binary to RWCISP02."""
     mod = ChromatixV5(tuned_data)
@@ -420,6 +487,24 @@ def export_bixi_tuning(tuned_data: bytes, module_data: bytes | None = None, mode
     def depth(node: tuple) -> int:
         return 0 if node[2] == 0 else 1 + depth(children(node)[0])
 
+    def _is_lux_cct_sens_tree(node: tuple) -> bool:
+        """Detect V5.5.1 3-level Lux -> CCT -> Sensitivity/Gain trees (e.g. bixi OV32B40 cc14_ipe_v2)."""
+        if depth(node) != 3:
+            return False
+        lux_nodes = children(node)
+        if not lux_nodes:
+            return False
+        max_lux = max(n[1] for n in lux_nodes)
+        cct_nodes = [c for ln in lux_nodes for c in children(ln)]
+        if not cct_nodes:
+            return False
+        max_cct = max(c[1] for c in cct_nodes)
+        sens_nodes = [s for cn in cct_nodes for s in children(cn)]
+        if not sens_nodes:
+            return False
+        max_sens = max(s[1] for s in sens_nodes)
+        return max_lux <= 1200.0 and max_cct >= 3000.0 and max_sens <= 200.0
+
     def parse_tree(name: str, floats: int) -> list:
         hdr = first_named(name)
         root_sid = struct.unpack_from("<I", hdr, len(hdr) - 4)[0]
@@ -428,18 +513,30 @@ def export_bixi_tuning(tuned_data: bytes, module_data: bytes | None = None, mode
         roots = [struct.unpack_from("<2f4I", raw_root, 24 * i) for i in range(len(raw_root) // 24)]
         node = next((n for n in roots if n[0] <= 0 <= n[1]), roots[0])
         while depth(node) > 2:
+            if _is_lux_cct_sens_tree(node):
+                break
             nodes = children(node)
             node = next(
                 (n for n in nodes if n[0] <= 1 <= n[1]),
                 next((n for n in nodes if n[0] <= 0 <= n[1]), nodes[0]),
             )
+        if _is_lux_cct_sens_tree(node):
+            result = []
+            for lux in children(node):
+                cct_list = []
+                for c in children(lux):
+                    snodes = children(c)
+                    leaf = next((sn for sn in snodes if sn[0] <= 1.0 <= sn[1]), snodes[0])
+                    cct_list.append((c[0], c[1], struct.unpack_from("<%df" % floats, mod.value(leaf[5]))))
+                result.append((lux[0], lux[1], cct_list[:6]))
+            return result[:6]
         return [
             (
                 lux[0],
                 lux[1],
-                [(c[0], c[1], struct.unpack_from("<%df" % floats, mod.value(c[5]))) for c in children(lux)],
+                [(c[0], c[1], struct.unpack_from("<%df" % floats, mod.value(c[5]))) for c in children(lux)[:6]],
             )
-            for lux in children(node)
+            for lux in children(node)[:6]
         ]
 
     ccm = parse_tree("cc14_ipe_v2", 9)
@@ -457,7 +554,12 @@ def export_bixi_tuning(tuned_data: bytes, module_data: bytes | None = None, mode
     if module_data is not None and mode_index is not None:
         part = _mode_crop_window(module_data, mode_index)
         lsc = [
-            (lf, lt, [(cf, ct, _crop_lsc_grids(v, part)) for cf, ct, v in ranges])
+            (lf, lt, [(cf, ct, _clamp_lsc_grids(_crop_lsc_grids(v, part))) for cf, ct, v in ranges])
+            for lf, lt, ranges in lsc
+        ]
+    else:
+        lsc = [
+            (lf, lt, [(cf, ct, _clamp_lsc_grids(v)) for cf, ct, v in ranges])
             for lf, lt, ranges in lsc
         ]
 
@@ -477,10 +579,12 @@ def export_bixi_tuning(tuned_data: bytes, module_data: bytes | None = None, mode
     for rg, bg, cct in refs:
         out += struct.pack("<3f", rg, bg, cct)
 
+    lsc_max_out = max((max(v) for _, _, ranges in lsc for _, _, v in ranges), default=1.0)
     summary = {
         "bytes": len(out),
         "ccm_lux_ranges": len(ccm),
         "lsc_lux_ranges": len(lsc),
+        "lsc_max_gain": round(lsc_max_out, 3),
         "ref_lights": len(refs),
         "crop_window": part,
     }
@@ -492,7 +596,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_prof = sub.add_parser("profile", help="Export RWCTAB03 profile from stock sensormodule .bin")
-    p_prof.add_argument("--role", choices=("wide", "front"), required=True)
+    p_prof.add_argument("--role", choices=("wide", "front", "ultra"), required=True)
     p_prof.add_argument("module_bin", type=Path)
     p_prof.add_argument("output_tab", type=Path)
 

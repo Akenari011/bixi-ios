@@ -3,9 +3,12 @@
 
 Applies clean, idempotent, hardware-verified deltas onto a shallow checkout of
 iola1999/hackios-xnu-userland so macOS CI can build a native arm64e libannibale-media.dylib
-matching bixi's actual sensors:
-  - Rear Wide:  OVX8000 (mode 19, 2560x1920@30 RAW10 C-PHY + 2560x480 PDAF, 16,184 B RWCTAB03, Sunny P24C128F EEPROM)
-  - Front:      OV32B40 (mode 3,  3264x1836@30 RAW10 D-PHY, 9,788 B RWCTAB03)
+matching bixi's actual sensors and ISP requirements (Stage 5.1):
+  - Rear Wide:       OVX8000 (sensor=1, mode 19, 2560x1920@30 RAW10 C-PHY + 2560x480 PDAF, 16,184 B, Sunny P24C128F EEPROM)
+  - Front:           OV32B40 (sensor=2, mode 3,  3264x1836@30 RAW10 D-PHY, 9,788 B, 0.700 um pixel pitch)
+  - Rear Ultra-Wide: S5KJN5  (sensor=3, mode 5,  4096x3072@30 RAW10 D-PHY, 65,672 B, PortTypeBackSuperWide / SensorID 0x0972)
+  - Software ISP NR: reduced-preview multi-cell box averaging, AE digital gain cap <= 2x,
+                     and thread-safe per-slice high-ISO edge-preserving NV12 chroma + luma denoising.
 
 Zero proprietary files or vendor register tables are included in this script.
 
@@ -27,7 +30,7 @@ def patch_file(path: Path, replacements: list[tuple[str, str]], tag: str) -> Non
         count = text.count(old)
         if count != 1:
             raise SystemExit(
-                f"ERROR: {path}: expected 1 match for anchor ({tag}), found {count}:\n{old[:200]!r}"
+                f"ERROR: {path}: expected 1 match for anchor ({tag}), found {count}:\n{old[:240]!r}"
             )
         text = text.replace(old, new, 1)
     path.write_text(text, encoding="utf-8")
@@ -37,46 +40,56 @@ def patch_file(path: Path, replacements: list[tuple[str, str]], tag: str) -> Non
 def apply_bixi_media_overlay(userland_dir: Path) -> None:
     svc = userland_dir / "userland" / "src" / "services"
 
-    # 1. annibale_camera.h: align profile byte constants to bixi OVX8000 mode 19 (16184 B) & OV32B40 mode 3 (9788 B)
+    # 1. annibale_camera.h: align profile byte constants and add sensor=3 (S5KJN5 ultra-wide) info flags
     patch_file(
         svc / "annibale_camera.h",
         [
             (
-                "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 6440u",
-                "/* bixi-media-overlay: OV32B40 mode 3 = 9788 B, OVX8000 mode 19 = 16184 B, cap 32768 B */\n"
-                "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 9788u\n"
-                "#define ANNIBALE_CAMERA_MAX_PROFILE_BYTES   32768u",
+                "#define ANNIBALE_CAM_INFO_FLAG_BACK_MODE24      (1u << 7)",
+                "#define ANNIBALE_CAM_INFO_FLAG_BACK_MODE24      (1u << 7)\n"
+                "#define ANNIBALE_CAM_INFO_FLAG_ULTRA_DETECTED   (1u << 8)\n"
+                "#define ANNIBALE_CAM_INFO_FLAG_ULTRA_MODE5      (1u << 9)",
             ),
             (
+                "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 6440u\n"
                 "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES 16136u",
-                "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES 16184u",
+                "/* bixi-media-overlay-stage5.1: OV32B40=9788 B, OVX8000=16184 B, S5KJN5=65672 B, cap=98304 B */\n"
+                "#define ANNIBALE_CAMERA_FRONT_PROFILE_BYTES 9788u\n"
+                "#define ANNIBALE_CAMERA_BACK_PROFILE_BYTES  16184u\n"
+                "#define ANNIBALE_CAMERA_ULTRA_PROFILE_BYTES 65672u\n"
+                "#define ANNIBALE_CAMERA_MAX_PROFILE_BYTES   98304u",
             ),
         ],
-        "bixi-media-overlay:",
+        "bixi-media-overlay-stage5.1:",
     )
 
-    # 2. camera_device_native.inc: bixi profile filenames, mode numbers (19 wide / 3 front), and bounded flexible size
+    # 2. camera_device_native.inc: support sensor=1 (OVX8000 mode 19), sensor=2 (OV32B40 mode 3), sensor=3 (S5KJN5 mode 5)
+    #    and heap-allocate the bounded flexible profile packet to avoid 96 KiB thread stack pressure.
     patch_file(
         svc / "camera_device_native.inc",
         [
             (
                 '#define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode4.tab"\n'
                 '#define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode24.tab"',
-                '/* bixi-media-native-overlay */\n'
+                '/* bixi-media-native-overlay-stage5.1 */\n'
                 '#define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov32b40-front-mode3.tab"\n'
-                '#define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode19.tab"',
+                '#define CAMERA_BACK_PROFILE  "/annibale/fw/camera-ovx8000-wide-mode19.tab"\n'
+                '#define CAMERA_ULTRA_PROFILE "/annibale/fw/camera-s5kjn5-ultra-mode5.tab"',
             ),
             (
                 "\tstruct {\n"
                 "\t\tstruct annibale_camera_command command;\n"
                 "\t\tuint8_t bytes[ANNIBALE_CAMERA_BACK_PROFILE_BYTES];\n"
-                "\t} packet = { .command = { .command = ANNIBALE_CAMERA_PROFILE } };",
-                "\tstruct {\n"
-                "\t\tstruct annibale_camera_command command;\n"
-                "\t\tuint8_t bytes[ANNIBALE_CAMERA_MAX_PROFILE_BYTES];\n"
-                "\t} packet = { .command = { .command = ANNIBALE_CAMERA_PROFILE } };",
-            ),
-            (
+                "\t} packet = { .command = { .command = ANNIBALE_CAMERA_PROFILE } };\n"
+                "\tstruct annibale_camera_info info;\n"
+                "\tstruct stat st;\n"
+                "\tint source = -1, device = -1, error;\n"
+                "\tsize_t offset = 0;\n"
+                "\n"
+                "\tif (sensor != 1 && sensor != 2) {\n"
+                "\t\terrno = ENOTSUP;\n"
+                "\t\treturn -1;\n"
+                "\t}\n"
                 "\tuint32_t profile_bytes = sensor == 1 ? ANNIBALE_CAMERA_BACK_PROFILE_BYTES : ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;\n"
                 "\tuint32_t mode = sensor == 1 ? 24u : 4u;\n"
                 "\tuint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4;\n"
@@ -91,10 +104,78 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tif (st.st_size != profile_bytes) {\n"
                 "\t\terrno = EINVAL;\n"
                 "\t\tgoto fail;\n"
-                "\t}",
-                "\tuint32_t mode = sensor == 1 ? 19u : 3u;\n"
-                "\tuint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4;\n"
-                "\tsource = open(sensor == 1 ? CAMERA_BACK_PROFILE : CAMERA_FRONT_PROFILE, O_RDONLY);\n"
+                "\t}\n"
+                "\twhile (offset < profile_bytes) {\n"
+                "\t\tssize_t n = read(source, packet.bytes + offset, profile_bytes - offset);\n"
+                "\n"
+                "\t\tif (n < 0 && errno == EINTR) {\n"
+                "\t\t\tcontinue;\n"
+                "\t\t}\n"
+                "\t\tif (n <= 0) {\n"
+                "\t\t\tif (n == 0) errno = EIO;\n"
+                "\t\t\tgoto fail;\n"
+                "\t\t}\n"
+                "\t\toffset += (size_t)n;\n"
+                "\t}\n"
+                "\tclose(source);\n"
+                "\tsource = -1;\n"
+                "\tmemcpy(profile, packet.bytes, sizeof(*profile));\n"
+                "\tif (memcmp(profile->magic, ANNIBALE_CAMERA_PROFILE_MAGIC, sizeof(profile->magic)) != 0 ||\n"
+                "\t    profile->bytes != profile_bytes || profile->sensor != sensor || profile->mode != mode) {\n"
+                "\t\terrno = EINVAL;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tfor (int tries = 0; tries < 20; tries++) {\n"
+                "\t\tdevice = open(ANNIBALE_CAMERA_DEVICE, O_RDWR);\n"
+                "\t\tif (device >= 0 || errno != EBUSY) {\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t\tusleep(25000);\n"
+                "\t}\n"
+                "\tif (device < 0 || ioctl(device, CAMIOC_G_INFO, &info) != 0) {\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tif ((info.flags & capability) == 0) {\n"
+                "\t\terrno = ENOTSUP;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tsize_t packet_bytes = sizeof(packet.command) + profile_bytes;\n"
+                "\tssize_t written = write(device, &packet, packet_bytes);\n"
+                "\tif (written != (ssize_t)packet_bytes) {\n"
+                "\t\tif (written >= 0) errno = EIO;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tif (ioctl(device, CAMIOC_G_INFO, &info) != 0) {\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tif ((info.flags & ANNIBALE_CAM_INFO_FLAG_NATIVE_PROFILE) == 0) {\n"
+                "\t\terrno = EIO;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\treturn device;\n"
+                "\n"
+                "fail:\n"
+                "\terror = errno;\n"
+                "\tif (source >= 0) close(source);\n"
+                "\tif (device >= 0) close(device);\n"
+                "\terrno = error;\n"
+                "\treturn -1;",
+                "\tstruct annibale_camera_command *packet = NULL;\n"
+                "\tstruct annibale_camera_info info;\n"
+                "\tstruct stat st;\n"
+                "\tint source = -1, device = -1, error;\n"
+                "\tsize_t offset = 0;\n"
+                "\n"
+                "\tif (sensor != 1 && sensor != 2 && sensor != 3) {\n"
+                "\t\terrno = ENOTSUP;\n"
+                "\t\treturn -1;\n"
+                "\t}\n"
+                "\tuint32_t mode = sensor == 1 ? 19u : (sensor == 3 ? 5u : 3u);\n"
+                "\tuint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 :\n"
+                "\t    (sensor == 3 ? ANNIBALE_CAM_INFO_FLAG_ULTRA_MODE5 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4);\n"
+                "\tconst char *path = sensor == 1 ? CAMERA_BACK_PROFILE :\n"
+                "\t    (sensor == 3 ? CAMERA_ULTRA_PROFILE : CAMERA_FRONT_PROFILE);\n"
+                "\tsource = open(path, O_RDONLY);\n"
                 "\tif (source < 0) {\n"
                 "\t\treturn -1;\n"
                 "\t}\n"
@@ -107,27 +188,91 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tgoto fail;\n"
                 "\t}\n"
                 "\tuint32_t profile_bytes = (uint32_t)st.st_size;\n"
-                "\tpacket.command.bytes = profile_bytes;",
+                "\tsize_t packet_bytes = sizeof(*packet) + profile_bytes;\n"
+                "\tpacket = calloc(1, packet_bytes);\n"
+                "\tif (packet == NULL) {\n"
+                "\t\terrno = ENOMEM;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tpacket->command = ANNIBALE_CAMERA_PROFILE;\n"
+                "\tpacket->bytes = profile_bytes;\n"
+                "\tuint8_t *payload = (uint8_t *)(packet + 1);\n"
+                "\twhile (offset < profile_bytes) {\n"
+                "\t\tssize_t n = read(source, payload + offset, profile_bytes - offset);\n"
+                "\n"
+                "\t\tif (n < 0 && errno == EINTR) {\n"
+                "\t\t\tcontinue;\n"
+                "\t\t}\n"
+                "\t\tif (n <= 0) {\n"
+                "\t\t\tif (n == 0) errno = EIO;\n"
+                "\t\t\tgoto fail;\n"
+                "\t\t}\n"
+                "\t\toffset += (size_t)n;\n"
+                "\t}\n"
+                "\tclose(source);\n"
+                "\tsource = -1;\n"
+                "\tmemcpy(profile, payload, sizeof(*profile));\n"
+                "\tif (memcmp(profile->magic, ANNIBALE_CAMERA_PROFILE_MAGIC, sizeof(profile->magic)) != 0 ||\n"
+                "\t    profile->bytes != profile_bytes || profile->sensor != sensor || profile->mode != mode) {\n"
+                "\t\terrno = EINVAL;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tfor (int tries = 0; tries < 20; tries++) {\n"
+                "\t\tdevice = open(ANNIBALE_CAMERA_DEVICE, O_RDWR);\n"
+                "\t\tif (device >= 0 || errno != EBUSY) {\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t\tusleep(25000);\n"
+                "\t}\n"
+                "\tif (device < 0 || ioctl(device, CAMIOC_G_INFO, &info) != 0) {\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tif ((info.flags & capability) == 0) {\n"
+                "\t\terrno = ENOTSUP;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tssize_t written = write(device, packet, packet_bytes);\n"
+                "\tif (written != (ssize_t)packet_bytes) {\n"
+                "\t\tif (written >= 0) errno = EIO;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tif (ioctl(device, CAMIOC_G_INFO, &info) != 0) {\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tif ((info.flags & ANNIBALE_CAM_INFO_FLAG_NATIVE_PROFILE) == 0) {\n"
+                "\t\terrno = EIO;\n"
+                "\t\tgoto fail;\n"
+                "\t}\n"
+                "\tfree(packet);\n"
+                "\treturn device;\n"
+                "\n"
+                "fail:\n"
+                "\terror = errno;\n"
+                "\tfree(packet);\n"
+                "\tif (source >= 0) close(source);\n"
+                "\tif (device >= 0) close(device);\n"
+                "\terrno = error;\n"
+                "\treturn -1;",
             ),
         ],
-        "bixi-media-native-overlay",
+        "bixi-media-native-overlay-stage5.1",
     )
 
-    # 3. camera_device_worker.inc: tuning filename for front OV32B40 and PDAF alloc for wide mode 19
+    # 3. camera_device_worker.inc: tuning filenames for ovx8000 / ov32b40 / s5kjn5 and PDAF alloc for wide mode 19
     patch_file(
         svc / "camera_device_worker.inc",
         [
             (
                 '\tstatic const char *const names[] = { NULL, "ovx8000", "ov20b40" };',
-                '\t/* bixi-media-worker-overlay */\n'
-                '\tstatic const char *const names[] = { NULL, "ovx8000", "ov32b40" };',
+                '\t/* bixi-media-worker-overlay-stage5.1 */\n'
+                '\tstatic const char *const names[] = { NULL, "ovx8000", "ov32b40", "s5kjn5" };',
             ),
             (
                 "\tsize_t pd_alloc = (profile.sensor == 1u && profile.mode == 24u) ? PDAF_MAX_BYTES : 0u;",
                 "\tsize_t pd_alloc = (profile.sensor == 1u && profile.mode == 19u) ? PDAF_MAX_BYTES : 0u;",
             ),
         ],
-        "bixi-media-worker-overlay",
+        "bixi-media-worker-overlay-stage5.1",
     )
 
     # 4. camera_pdaf.inc: support Sunny P24C128F EEPROM (vendor 0x01, V-GainMap/DCC at 0x139a/0x1554/0x1714) as well as AAC (0x10)
@@ -165,17 +310,339 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         "bixi-media-pdaf-overlay:",
     )
 
-    # 5. camera_device.c: align OV32B40 front pixel pitch (0.700 um)
+    # 5. camera_device.c: register PortTypeBackSuperWide and 3rd physical camera (S5KJN5 Back Ultra Wide)
     patch_file(
         svc / "camera_device.c",
         [
             (
-                '\t{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 77.3, 0.702 },',
-                '\t/* bixi-media-device-overlay: OV32B40 0.70 um pixel pitch */\n'
-                '\t{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 78.0, 0.700 },',
+                "static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */\n"
+                "static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */",
+                "/* bixi-media-device-overlay-stage5.1 */\n"
+                "static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */\n"
+                "static CFStringRef port_back_superwide; /* kFigCapturePortType_BackFacingSuperWideCamera */\n"
+                "static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */",
+            ),
+            (
+                '\tport = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");\n'
+                "\tport_back = port != NULL ? *port : NULL;",
+                '\tport = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");\n'
+                "\tport_back = port != NULL ? *port : NULL;\n"
+                '\tport = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");\n'
+                "\tport_back_superwide = port != NULL ? *port : NULL;",
+            ),
+            (
+                "} cameras[2] = {\n"
+                '\t{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 69.4, 1.008 },\n'
+                '\t{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 77.3, 0.702 },\n'
+                "};",
+                "} cameras[3] = {\n"
+                '\t{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 69.4, 1.008 },\n'
+                '\t{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 78.0, 0.700 },\n'
+                '\t{ 3, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 115.0, 0.640 },\n'
+                "};",
+            ),
+            (
+                "\t\t/* FigFlashlight requests the back port without stream control on iOS 26. */\n"
+                "\t\tCMBaseObjectRef one = stream_create(allocator, &cameras[i], cameras[i].sensor == 1 ? port_back : port_front,\n"
+                "\t\t    fd >= 0 ? &profile : NULL, torch_fd);",
+                "\t\tCFStringRef port = cameras[i].sensor == 1 ? port_back :\n"
+                "\t\t    (cameras[i].sensor == 3 ? port_back_superwide : port_front);\n"
+                "\t\tif (port == NULL) {\n"
+                "\t\t\tif (torch_fd >= 0) close(torch_fd);\n"
+                "\t\t\tcontinue;\n"
+                "\t\t}\n"
+                "\t\t/* FigFlashlight requests the back port without stream control on iOS 26. */\n"
+                "\t\tCMBaseObjectRef one = stream_create(allocator, &cameras[i], port,\n"
+                "\t\t    fd >= 0 ? &profile : NULL, torch_fd);",
             ),
         ],
-        "bixi-media-device-overlay:",
+        "bixi-media-device-overlay-stage5.1",
+    )
+
+    # 6. camera_device_stream.inc: MAX_STREAMS=3 and SensorID=0x0972 for PortTypeBackSuperWide (V57/CameraSetup.plist)
+    patch_file(
+        svc / "camera_device_stream.inc",
+        [
+            (
+                "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : 0x0914;",
+                "\t/* bixi-media-stream-overlay-stage5.1: V57 SensorIDs (Wide=0x0904, UltraWide=0x0972, Front=0x0914) */\n"
+                "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);",
+            ),
+            (
+                '\t\tput(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : 0x0914));',
+                '\t\tput(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914)));',
+            ),
+            (
+                "#define MAX_STREAMS 2",
+                "#define MAX_STREAMS 3",
+            ),
+        ],
+        "bixi-media-stream-overlay-stage5.1:",
+    )
+
+    # 7. camera_formats_ios26.inc: V57/AVCaptureSession.plist AVCaptureDevices[1] ("Back Ultra Wide Camera", PortTypeBackSuperWide)
+    patch_file(
+        svc / "camera_formats_ios26.inc",
+        [
+            (
+                "\t{ 2112, 1192, 1, 0, 0,    0,    0, 240, 0, 0, 0, 0 },\n"
+                "};",
+                "\t{ 2112, 1192, 1, 0, 0,    0,    0, 240, 0, 0, 0, 0 },\n"
+                "};\n"
+                "\n"
+                "/* bixi-media-formats-overlay-stage5.1: V57/AVCaptureSession.plist AVCaptureDevices[1] (Back Ultra Wide Camera) */\n"
+                "static const struct ios26_stream_format_spec v57_back_superwide_specs[] = {\n"
+                "\t{ 2112, 1192, 1, 0, 1, 1536,  864, 240, 0, 0, 0, 0 },\n"
+                "\t{ 2112, 1188, 1, 0, 1, 1536,  864, 240, 0, 0, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 1, 1440, 1080,  60, 1, 2, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 0,    0,    0,  60, 1, 1, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 1, 1920, 1440,  60, 1, 1, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 1, 2464, 1764,  60, 1, 2, 0, 0 },\n"
+                "\t{ 4224, 2640, 0, 0, 0,    0,    0,  30, 1, 2, 0, 0 },\n"
+                "\t{ 4224, 2640, 0, 0, 1, 2464, 1540,  60, 1, 2, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 0,    0,    0,  30, 1, 2, 0, 0 },\n"
+                "\t{ 2112, 1512, 1, 0, 0,    0,    0,   0, 0, 0, 0, 0 },\n"
+                "\t{ 4224, 2640, 0, 0, 0,    0,    0,  60, 1, 2, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 0,    0,    0,  60, 1, 2, 0, 0 },\n"
+                "\t{ 2112, 1512, 1, 0, 1, 1440, 1080,   0, 0, 0, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 1, 2464, 1764,  30, 1, 2, 0, 0 },\n"
+                "\t{ 4224, 3024, 0, 0, 1, 2464, 1764,  30, 1, 1, 0, 0 },\n"
+                "\t{ 4224, 2376, 0, 0, 1, 2304, 1296, 120, 0, 0, 0, 0 },\n"
+                "\t{ 2112, 1192, 1, 0, 0,    0,    0, 240, 0, 0, 0, 0 },\n"
+                "\t{ 2112, 1188, 1, 0, 0,    0,    0, 240, 0, 0, 0, 0 },\n"
+                "};",
+            ),
+            (
+                "\t\t} else if (profile->sensor == 2) {\n"
+                "\t\t\tspecs = v57_front_specs;\n"
+                "\t\t\tnspecs = sizeof(v57_front_specs) / sizeof(v57_front_specs[0]);\n"
+                "\t\t}",
+                "\t\t} else if (profile->sensor == 2) {\n"
+                "\t\t\tspecs = v57_front_specs;\n"
+                "\t\t\tnspecs = sizeof(v57_front_specs) / sizeof(v57_front_specs[0]);\n"
+                "\t\t} else if (profile->sensor == 3) {\n"
+                "\t\t\tspecs = v57_back_superwide_specs;\n"
+                "\t\t\tnspecs = sizeof(v57_back_superwide_specs) / sizeof(v57_back_superwide_specs[0]);\n"
+                "\t\t}",
+            ),
+        ],
+        "bixi-media-formats-overlay-stage5.1:",
+    )
+
+    # 8. camera_isp.c:
+    #    (a) Cap AE digital gain at 2x (instead of 4x) to avoid amplifying read noise in dim indoor light.
+    #    (b) Multi-cell Bayer box averaging in render_line() reduced-preview path (2x2 for >=1.5x, 3-cell for >=1.2x).
+    #    (c) Thread-safe per-slice high-ISO edge-preserving NV12 chroma (eff_gain >= 2x) + luma (eff_gain >= 3x) NR.
+    patch_file(
+        svc / "camera_isp.c",
+        [
+            (
+                "\tif (g > most) {\n"
+                "\t\tdigital = g / most > 4 ? 4 : g / most;\n"
+                "\t\tg = most;\n"
+                "\t}",
+                "\t/* bixi-media-isp-nr-stage5.1: cap digital gain at 2x to keep high-ISO noise floor bounded */\n"
+                "\tif (g > most) {\n"
+                "\t\tdigital = g / most > 2 ? 2 : g / most;\n"
+                "\t\tg = most;\n"
+                "\t}",
+            ),
+            (
+                "\tuint32_t cy = y0 + (uint32_t)(((uint64_t)row * ch + ch / 2) / height);\n"
+                "\tif (cy >= cells_h) cy = cells_h - 1;\n"
+                "\tconst uint8_t *top = raw + (size_t)cy * 2 * f->stride;\n"
+                "\tuint64_t step = (((uint64_t)cw << 32) + width - 1) / width;\n"
+                "\tuint64_t at = ((uint64_t)x0 << 32) + step / 2;\n"
+                "\tfloat v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };\n"
+                "\n"
+                "\tfor (uint32_t x = 0; x < width; x++, at += step) {\n"
+                "\t\tuint32_t cx = (uint32_t)(at >> 32);\n"
+                "\t\tif (cx >= cells_w) cx = cells_w - 1;\n"
+                "\t\tint v[4], g = 0;\n"
+                "\n"
+                "\t\tcell(top, f->stride, cx, f->black, v);\n"
+                "\t\tfor (int j = 0; j < 4; j++) {\n"
+                "\t\t\tg += j != r && j != b ? v[j] : 0;\n"
+                "\t\t}\n"
+                "\t\tif (isp->lsc.on) {\n"
+                "\t\t\tlsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);\n"
+                "\t\t}\n"
+                "\t\tpixel(isp, &lines->pipe, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));\n"
+                "\t}",
+                "\tuint32_t cy = y0 + (uint32_t)(((uint64_t)row * ch + ch / 2) / height);\n"
+                "\tif (cy >= cells_h) cy = cells_h - 1;\n"
+                "\tuint32_t cy1 = cy + 1 < cells_h ? cy + 1 : cy;\n"
+                "\tconst uint8_t *top = raw + (size_t)cy * 2 * f->stride;\n"
+                "\tconst uint8_t *top1 = raw + (size_t)cy1 * 2 * f->stride;\n"
+                "\tbool box2x2 = (cw * 2u >= width * 3u && ch * 2u >= height * 3u && cells_w >= 2u && cells_h >= 2u);\n"
+                "\tbool box3 = (!box2x2 && cw * 5u >= width * 6u && ch * 5u >= height * 6u && cells_w >= 2u && cells_h >= 2u);\n"
+                "\tuint64_t step = (((uint64_t)cw << 32) + width - 1) / width;\n"
+                "\tuint64_t at = ((uint64_t)x0 << 32) + step / 2;\n"
+                "\tfloat v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };\n"
+                "\tint g0_idx = (r == 0 || b == 0) ? 1 : 0;\n"
+                "\tint g1_idx = 3 - g0_idx;\n"
+                "\n"
+                "\tfor (uint32_t x = 0; x < width; x++, at += step) {\n"
+                "\t\tuint32_t cx = (uint32_t)(at >> 32);\n"
+                "\t\tif (cx >= cells_w) cx = cells_w - 1;\n"
+                "\t\tint v[4];\n"
+                "\t\tfloat rv, gv, bv;\n"
+                "\n"
+                "\t\tcell(top, f->stride, cx, f->black, v);\n"
+                "\t\tif (box2x2) {\n"
+                "\t\t\tuint32_t cx1 = cx + 1 < cells_w ? cx + 1 : cx;\n"
+                "\t\t\tint v10[4], v01[4], v11[4];\n"
+                "\t\t\tcell(top, f->stride, cx1, f->black, v10);\n"
+                "\t\t\tcell(top1, f->stride, cx, f->black, v01);\n"
+                "\t\t\tcell(top1, f->stride, cx1, f->black, v11);\n"
+                "\t\t\trv = (v[r] + v10[r] + v01[r] + v11[r]) * 0.25f;\n"
+                "\t\t\tgv = (v[g0_idx] + v[g1_idx] + v10[g0_idx] + v10[g1_idx] +\n"
+                "\t\t\t    v01[g0_idx] + v01[g1_idx] + v11[g0_idx] + v11[g1_idx]) * 0.125f;\n"
+                "\t\t\tbv = (v[b] + v10[b] + v01[b] + v11[b]) * 0.25f;\n"
+                "\t\t} else if (box3) {\n"
+                "\t\t\tuint32_t cx1 = cx + 1 < cells_w ? cx + 1 : cx;\n"
+                "\t\t\tint v10[4], v01[4];\n"
+                "\t\t\tcell(top, f->stride, cx1, f->black, v10);\n"
+                "\t\t\tcell(top1, f->stride, cx, f->black, v01);\n"
+                "\t\t\trv = (2 * v[r] + v10[r] + v01[r]) * 0.25f;\n"
+                "\t\t\tgv = (2 * (v[g0_idx] + v[g1_idx]) + v10[g0_idx] + v10[g1_idx] +\n"
+                "\t\t\t    v01[g0_idx] + v01[g1_idx]) * 0.125f;\n"
+                "\t\t\tbv = (2 * v[b] + v10[b] + v01[b]) * 0.25f;\n"
+                "\t\t} else {\n"
+                "\t\t\trv = (float)v[r];\n"
+                "\t\t\tgv = (v[g0_idx] + v[g1_idx]) * 0.5f;\n"
+                "\t\t\tbv = (float)v[b];\n"
+                "\t\t}\n"
+                "\t\tif (isp->lsc.on) {\n"
+                "\t\t\tlsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);\n"
+                "\t\t}\n"
+                "\t\tpixel(isp, &lines->pipe, rv * gains[0], gv * gains[1], bv * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));\n"
+                "\t}",
+            ),
+            (
+                "void\n"
+                "isp_render_nv12_color(",
+                "/*\n"
+                " * Thread-safe per-slice high-ISO edge-preserving NV12 noise reduction.\n"
+                " * Strictly operates within [first_row & ~1u, min(end_row, height)) using TLS rolling line buffers,\n"
+                " * so parallel render_piece() workers never race across slice boundaries.\n"
+                " */\n"
+                "static void\n"
+                "isp_denoise_nv12_slice(const struct isp *isp, const struct annibale_camera_frame *f,\n"
+                "    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,\n"
+                "    uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row)\n"
+                "{\n"
+                "\tstatic __thread uint8_t nr_prev[8192];\n"
+                "\tstatic __thread uint8_t nr_cur[8192];\n"
+                "\tuint32_t r0 = first_row & ~1u;\n"
+                "\tuint32_t r1 = end_row < height ? end_row : height;\n"
+                "\tif (r0 >= r1 || width < 4u || width > 8192u) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tfloat ag = (f->gain_unity > 0u && f->gain > 0u) ? (float)f->gain / (float)f->gain_unity : 1.0f;\n"
+                "\tfloat dg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
+                "\tfloat eff_gain = ag * dg;\n"
+                "\tif (eff_gain < 2.0f) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\t/* 1. Chroma (Cb/Cr interleaved) 3x3 edge-preserving bilateral box filter (eff_gain >= 2.0x) */\n"
+                "\tuint32_t ur0 = r0 / 2u;\n"
+                "\tuint32_t ur1 = (r1 + 1u) / 2u;\n"
+                "\tuint32_t uv_bytes = (width + 1u) & ~1u;\n"
+                "\tif (uv != NULL && ur0 < ur1 && uv_bytes >= 6u && uv_bytes <= 8192u) {\n"
+                "\t\tint thr_c = (int)(8.0f + fminf(eff_gain, 32.0f) * 0.75f);\n"
+                "\t\tint wc = eff_gain >= 6.0f ? 1 : 2;\n"
+                "\t\tmemcpy(nr_cur, uv + (size_t)ur0 * uv_stride, uv_bytes);\n"
+                "\t\tmemcpy(nr_prev, nr_cur, uv_bytes);\n"
+                "\t\tfor (uint32_t ur = ur0; ur < ur1; ur++) {\n"
+                "\t\t\tconst uint8_t *nxt = (ur + 1u < ur1) ? (uv + (size_t)(ur + 1u) * uv_stride) : nr_cur;\n"
+                "\t\t\tuint8_t *dst = uv + (size_t)ur * uv_stride;\n"
+                "\t\t\tfor (uint32_t x = 2u; x + 2u < uv_bytes; x++) {\n"
+                "\t\t\t\tint c = nr_cur[x];\n"
+                "\t\t\t\tint sum = c * wc;\n"
+                "\t\t\t\tint w = wc;\n"
+                "\t\t\t\tint nb[8] = {\n"
+                "\t\t\t\t\tnr_prev[x - 2u], nr_prev[x], nr_prev[x + 2u],\n"
+                "\t\t\t\t\tnr_cur[x - 2u],              nr_cur[x + 2u],\n"
+                "\t\t\t\t\tnxt[x - 2u],     nxt[x],     nxt[x + 2u],\n"
+                "\t\t\t\t};\n"
+                "\t\t\t\tfor (int k = 0; k < 8; k++) {\n"
+                "\t\t\t\t\tint d = nb[k] - c;\n"
+                "\t\t\t\t\tif (d >= -thr_c && d <= thr_c) {\n"
+                "\t\t\t\t\t\tsum += nb[k];\n"
+                "\t\t\t\t\t\tw++;\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tdst[x] = (uint8_t)((sum + (w >> 1)) / w);\n"
+                "\t\t\t}\n"
+                "\t\t\tmemcpy(nr_prev, nr_cur, uv_bytes);\n"
+                "\t\t\tif (ur + 1u < ur1) {\n"
+                "\t\t\t\tmemcpy(nr_cur, nxt, uv_bytes);\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\t/* 2. Luma (Y) 3x3 edge-preserving sigma filter (eff_gain >= 3.0x) */\n"
+                "\tif (y != NULL && eff_gain >= 3.0f && r1 - r0 >= 2u) {\n"
+                "\t\tint thr_y = (int)(6.0f + fminf(eff_gain - 2.0f, 30.0f) * 0.6f);\n"
+                "\t\tint wy = eff_gain >= 8.0f ? 2 : 4;\n"
+                "\t\tmemcpy(nr_cur, y + (size_t)r0 * y_stride, width);\n"
+                "\t\tmemcpy(nr_prev, nr_cur, width);\n"
+                "\t\tfor (uint32_t r = r0; r < r1; r++) {\n"
+                "\t\t\tconst uint8_t *nxt = (r + 1u < r1) ? (y + (size_t)(r + 1u) * y_stride) : nr_cur;\n"
+                "\t\t\tuint8_t *dst = y + (size_t)r * y_stride;\n"
+                "\t\t\tfor (uint32_t x = 1u; x + 1u < width; x++) {\n"
+                "\t\t\t\tint c = nr_cur[x];\n"
+                "\t\t\t\tint sum = c * wy;\n"
+                "\t\t\t\tint w = wy;\n"
+                "\t\t\t\tint nb[8] = {\n"
+                "\t\t\t\t\tnr_prev[x - 1u], nr_prev[x], nr_prev[x + 1u],\n"
+                "\t\t\t\t\tnr_cur[x - 1u],              nr_cur[x + 1u],\n"
+                "\t\t\t\t\tnxt[x - 1u],     nxt[x],     nxt[x + 1u],\n"
+                "\t\t\t\t};\n"
+                "\t\t\t\tfor (int k = 0; k < 8; k++) {\n"
+                "\t\t\t\t\tint d = nb[k] - c;\n"
+                "\t\t\t\t\tif (d >= -thr_y && d <= thr_y) {\n"
+                "\t\t\t\t\t\tsum += nb[k];\n"
+                "\t\t\t\t\t\tw++;\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tdst[x] = (uint8_t)((sum + (w >> 1)) / w);\n"
+                "\t\t\t}\n"
+                "\t\t\tmemcpy(nr_prev, nr_cur, width);\n"
+                "\t\t\tif (r + 1u < r1) {\n"
+                "\t\t\t\tmemcpy(nr_cur, nxt, width);\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t}\n"
+                "}\n"
+                "\n"
+                "void\n"
+                "isp_render_nv12_color(",
+            ),
+            (
+                "\t\tnv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,\n"
+                "\t\t    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);\n"
+                "\t}\n"
+                "}",
+                "\t\tnv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,\n"
+                "\t\t    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);\n"
+                "\t}\n"
+                "\tisp_denoise_nv12_slice(isp, f, y, y_stride, uv, uv_stride, width, height, first_row, end_row);\n"
+                "}",
+            ),
+            (
+                "\t\tnv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,\n"
+                "\t\t    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);\n"
+                "\t}\n"
+                "}",
+                "\t\tnv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,\n"
+                "\t\t    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);\n"
+                "\t}\n"
+                "\tisp_denoise_nv12_slice(isp, f, y, y_stride, uv, uv_stride, width, height, first_row, end_row);\n"
+                "}",
+            ),
+        ],
+        "bixi-media-isp-nr-stage5.1:",
     )
 
 
@@ -183,7 +650,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Apply bixi camera overlay to hackios-xnu-userland")
     ap.add_argument("--userland-dir", type=Path, required=True)
     args = ap.parse_args()
-    print(f"=== Applying bixi media overlay to {args.userland_dir} ===")
+    print(f"=== Applying bixi media overlay (Stage 5.1) to {args.userland_dir} ===")
     apply_bixi_media_overlay(args.userland_dir)
 
 

@@ -63,8 +63,10 @@ BIXI_BT_REQUIRED_FW = ("gngbtfw20.mbn", "gngbtnv20.bin")
 # Local bixi stock camera Chromatix V5.5.1 binaries (/odm/lib64/camera or /vendor/lib64/camera)
 BIXI_CAM_WIDE_MODULE = "com.qti.sensormodule.bixi_sunny_ovx8000_wide_i.bin"
 BIXI_CAM_FRONT_MODULE = "com.qti.sensormodule.bixi_sunny_ov32b40_front_i.bin"
+BIXI_CAM_ULTRA_MODULE = "com.qti.sensormodule.bixi_ofilm_s5kjn5_ultra_i.bin"
 BIXI_CAM_WIDE_TUNED = "com.qti.tuned.bixi_sunny_ovx8000_wide_i.bin"
 BIXI_CAM_FRONT_TUNED = "com.qti.tuned.bixi_sunny_ov32b40_front_i.bin"
+BIXI_CAM_ULTRA_TUNED = "com.qti.tuned.bixi_ofilm_s5kjn5_ultra_i.bin"
 
 # Hardware-verified Stage 5 SpringBoard + Cellular + Camera baseline for Xiaomi MIX Flip 2 (bixi):
 #   - Core 7 + 7 cores (Core 0 stays with UEFI loader for live blackbox & block fallback)
@@ -1206,6 +1208,7 @@ def load_bixi_camera_firmware(camera_fw_dir: Path) -> dict[str, bytes]:
     specs = (
         ("wide", BIXI_CAM_WIDE_MODULE, "camera-ovx8000-wide-mode19.tab", BIXI_CAM_WIDE_TUNED, "camera-ovx8000.isp"),
         ("front", BIXI_CAM_FRONT_MODULE, "camera-ov32b40-front-mode3.tab", BIXI_CAM_FRONT_TUNED, "camera-ov32b40.isp"),
+        ("ultra", BIXI_CAM_ULTRA_MODULE, "camera-s5kjn5-ultra-mode5.tab", BIXI_CAM_ULTRA_TUNED, "camera-s5kjn5.isp"),
     )
     for role, mod_name, tab_name, tuned_name, isp_name in specs:
         mod_path = find_cam_file(mod_name)

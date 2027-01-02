@@ -183,10 +183,10 @@ jobs:
           KBIN=".work/ref-k90-kernel/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
           ls -lh "$KBIN"
           nm -g "$KBIN" | grep -q " _lx_start$" || { echo "ERROR: _lx_start missing from kernel (ath12k.o not linked!)"; exit 1; }
-          for needle in "wcn7860 hw2.0" "WMI_PDEV_SET_MAC_CONFIG_CMDID" "download rate confirmed at" "in-band sleep disabled (bt_no_ibs=1)" "bt_baud=3200000" "wifi_card_sleep=0" "ldom7"; do
+          for needle in "wcn7860 hw2.0" "WMI_PDEV_SET_MAC_CONFIG_CMDID" "download rate confirmed at" "in-band sleep disabled (bt_no_ibs=1)" "bt_baud=3200000" "wifi_card_sleep=0" "ldom7" "ldom4" "ldom6"; do
             strings "$KBIN" | grep -qF "$needle" || { echo "ERROR: '$needle' missing from mach.development.bixi!"; exit 1; }
           done
-          echo "[VERIFIED] Stage 5 kernel (WCN7860 Wi-Fi/BT, MPSS/IPA, bixi OVX8000/OV32B40 camera) linked into mach.development.bixi"
+          echo "[VERIFIED] Stage 5.1 kernel (WCN7860 Wi-Fi/BT, MPSS/IPA, bixi OVX8000/OV32B40/S5KJN5 3-camera) linked into mach.development.bixi"
           cp "$KBIN" out/mach.development.bixi
           xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fblocks \
             -dynamiclib -install_name /annibale/lib/libbixi-oslog.dylib \
@@ -223,7 +223,7 @@ jobs:
             .work/ref-k90-userland/userland/src/services/camera_isp.c
           codesign --force --sign - out/libannibale-media.dylib
           codesign --verify --strict out/libannibale-media.dylib
-          for needle in "camera-ovx8000-wide-mode19.tab" "camera-ov32b40-front-mode3.tab" "ov32b40"; do
+          for needle in "camera-ovx8000-wide-mode19.tab" "camera-ov32b40-front-mode3.tab" "camera-s5kjn5-ultra-mode5.tab" "ov32b40" "s5kjn5" "Back Ultra Wide Camera"; do
             strings out/libannibale-media.dylib | grep -qF "$needle" || { echo "ERROR: '$needle' missing from libannibale-media.dylib!"; exit 1; }
           done
           ls -lh out/libbixi-oslog.dylib out/libbixi-fixes.dylib out/libannibale-media.dylib
