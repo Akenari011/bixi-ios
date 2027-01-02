@@ -265,7 +265,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         [
             (
                 '\tstatic const char *const names[] = { NULL, "ovx8000", "ov20b40" };',
-                '\t/* bixi-media-worker-overlay-stage5.3 */\n'
+                '\t/* bixi-media-worker-overlay-stage5.4 */\n'
                 '\tstatic const char *const names[] = { NULL, "ovx8000", "ov32b40", "s5kjn5" };',
             ),
             (
@@ -318,7 +318,17 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tstruct af af = { 0 };\n"
                 "\tstruct focus_cmdid_echo cmd_echo = { 0 };\n"
                 "\tbool yielded = false;\n"
-                "\tint device = camera_native_open(s->camera->sensor, &profile);\n"
+                "\tint device = -1;\n"
+                "\tfor (unsigned tries = 0; tries < 40u && s->state == CAM_STREAM_ACTIVE; tries++) {\n"
+                "\t\tif (!stream_owns_hardware(s->camera->sensor)) {\n"
+                "\t\t\treturn true;\n"
+                "\t\t}\n"
+                "\t\tdevice = camera_native_open(s->camera->sensor, &profile);\n"
+                "\t\tif (device >= 0 || errno != EBUSY) {\n"
+                "\t\t\tbreak;\n"
+                "\t\t}\n"
+                "\t\tusleep(15000u);\n"
+                "\t}\n"
                 "\n"
                 "\tif (device < 0) {\n"
                 "\t\tif (s->state == CAM_STREAM_ACTIVE && !stream_owns_hardware(s->camera->sensor)) {\n"
@@ -363,10 +373,10 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 '\t\t\tsay("frame %llu: %ux%u RAW10, input mean R %.0f G %.0f B %.0f above black; white balance R %.2f B %.2f",\n'
                 '\t\t\t    f->sequence, f->width, f->height, st.mean[0], st.mean[1], st.mean[2], isp.wb[0], isp.wb[2]);\n'
                 '\t\t}',
-                '\t\tif (s->frames == 1 || s->frames % 300 == 0) {\n'
+                '\t\tif (s->frames == 1 || s->frames == 30 || s->frames % 300 == 0) {\n'
                 '\t\t\tfloat ag = (f->gain_unity > 0u) ? (float)f->gain / (float)f->gain_unity : 1.0f;\n'
-                '\t\t\tsay("frame %llu: %ux%u RAW10, input mean R %.0f G %.0f B %.0f above black; white balance R %.2f B %.2f; exp=%u/%u gain=%.2fx dg=%.2fx",\n'
-                '\t\t\t    f->sequence, f->width, f->height, st.mean[0], st.mean[1], st.mean[2], isp.wb[0], isp.wb[2],\n'
+                '\t\t\tsay("frame %llu (s%u): %ux%u RAW10, input mean R %.0f G %.0f B %.0f above black; wb R %.2f B %.2f; exp=%u/%u gain=%.2fx dg=%.2fx",\n'
+                '\t\t\t    f->sequence, f->sensor, f->width, f->height, st.mean[0], st.mean[1], st.mean[2], isp.wb[0], isp.wb[2],\n'
                 '\t\t\t    f->exposure_lines, f->frame_lines, ag, isp.digital);\n'
                 '\t\t}',
             ),
@@ -396,7 +406,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "}",
             ),
         ],
-        "bixi-media-worker-overlay-stage5.3",
+        "bixi-media-worker-overlay-stage5.4",
     )
 
     # 4. camera_pdaf.inc: support Sunny P24C128F EEPROM (vendor 0x01, V-GainMap/DCC at 0x139a/0x1554/0x1714) as well as AAC (0x10)
@@ -490,16 +500,30 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         [
             (
                 "#include <sys/sysctl.h>",
-                "#include <sys/sysctl.h>\n#include <sys/time.h>",
+                "#include <sys/sysctl.h>\n#include <sys/time.h>\n\n"
+                "extern void isp_tnr_apply_nv12(const struct isp *isp, const struct annibale_camera_frame *f,\n"
+                "    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height);",
             ),
             (
                 "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : 0x0914;",
-                "\t/* bixi-media-stream-overlay-stage5.2: V57 SensorIDs (Wide=0x0904, UltraWide=0x0972, Front=0x0914) */\n"
+                "\t/* bixi-media-stream-overlay-stage5.4: V57 SensorIDs (Wide=0x0904, UltraWide=0x0972, Front=0x0914) */\n"
                 "\tint32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);",
             ),
             (
                 '\t\tput(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : 0x0914));',
                 '\t\tput(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914)));',
+            ),
+            (
+                "\tapplied = mach_absolute_time();\n"
+                "\tif (job.still) {",
+                "\tapplied = mach_absolute_time();\n"
+                "\tif (!still && pf != PF_BGRA) {\n"
+                "\t\tisp_tnr_apply_nv12(isp, f,\n"
+                "\t\t    CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),\n"
+                "\t\t    CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),\n"
+                "\t\t    width, height);\n"
+                "\t}\n"
+                "\tif (job.still) {",
             ),
             (
                 '#include "camera_device_worker.inc"\n'
@@ -645,7 +669,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t}",
             ),
         ],
-        "bixi-media-stream-overlay-stage5.2:",
+        "bixi-media-stream-overlay-stage5.4:",
     )
 
     # 7. camera_formats_ios26.inc: V57/AVCaptureSession.plist AVCaptureDevices[1] ("Back Ultra Wide Camera", PortTypeBackSuperWide)
@@ -742,7 +766,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t\tlines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;\n"
                 "\t\tlines = steady_lines(flash, f->exposure_lines, lines, want / 16);\n"
                 "\t}",
-                "\t/* bixi-media-isp-nr-stage5.3: extend exposure earlier (6x gain knee on small-pixel front/ultra) to keep ISO low */\n"
+                "\t/* bixi-media-isp-nr-stage5.4: extend exposure earlier (6x gain knee on small-pixel front/ultra) to keep ISO low */\n"
                 "\tdouble gain_knee = (f->sensor == 1u) ? 12.0 : 6.0;\n"
                 "\tif (want <= (double)fast * gain_knee) {\n"
                 "\t\tlines = steady_lines(flash, f->exposure_lines, want < 4 ? 4 : want < fast ? (uint32_t)want : fast, want);\n"
@@ -850,6 +874,64 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "{\n"
                 "\tint d = (int)nb - (int)c;\n"
                 "\treturn (d >= -thr && d <= thr) ? nb : c;\n"
+                "}\n"
+                "\n"
+                "/*\n"
+                " * NEON 3x3 impulse despeckle (8-neighbor min/max clamp): eliminates isolated hot/cold/shot-noise\n"
+                " * spikes of ANY amplitude (which otherwise bypass bilateral thresholds as 'edges') while leaving\n"
+                " * every real 1-pixel edge completely untouched (real edges always have at least one neighbor on\n"
+                " * the same side). step=1 for Y, step=2 for interleaved Cb/Cr UV.\n"
+                " */\n"
+                "static void\n"
+                "nr_despeckle_plane(uint8_t *plane, size_t stride, uint32_t bytes_w, uint32_t r0, uint32_t r1,\n"
+                "    uint32_t step, uint8_t *prev, uint8_t *cur)\n"
+                "{\n"
+                "\tif (r1 - r0 < 2u || bytes_w <= step * 2u + 2u) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tmemcpy(cur, plane + (size_t)r0 * stride, bytes_w);\n"
+                "\tmemcpy(prev, cur, bytes_w);\n"
+                "\tfor (uint32_t r = r0; r < r1; r++) {\n"
+                "\t\tconst uint8_t *nxt = (r + 1u < r1) ? (plane + (size_t)(r + 1u) * stride) : cur;\n"
+                "\t\tuint8_t *dst = plane + (size_t)r * stride;\n"
+                "\t\tuint32_t x = step;\n"
+                "#if defined(__aarch64__)\n"
+                "\t\tfor (; x + 16u + step <= bytes_w; x += 16u) {\n"
+                "\t\t\tuint8x16_t c  = vld1q_u8(cur + x);\n"
+                "\t\t\tuint8x16_t n0 = vld1q_u8(prev + x - step);\n"
+                "\t\t\tuint8x16_t n1 = vld1q_u8(prev + x);\n"
+                "\t\t\tuint8x16_t n2 = vld1q_u8(prev + x + step);\n"
+                "\t\t\tuint8x16_t n3 = vld1q_u8(cur + x - step);\n"
+                "\t\t\tuint8x16_t n4 = vld1q_u8(cur + x + step);\n"
+                "\t\t\tuint8x16_t n5 = vld1q_u8(nxt + x - step);\n"
+                "\t\t\tuint8x16_t n6 = vld1q_u8(nxt + x);\n"
+                "\t\t\tuint8x16_t n7 = vld1q_u8(nxt + x + step);\n"
+                "\t\t\tuint8x16_t mn = vminq_u8(vminq_u8(vminq_u8(n0, n1), vminq_u8(n2, n3)),\n"
+                "\t\t\t    vminq_u8(vminq_u8(n4, n5), vminq_u8(n6, n7)));\n"
+                "\t\t\tuint8x16_t mx = vmaxq_u8(vmaxq_u8(vmaxq_u8(n0, n1), vmaxq_u8(n2, n3)),\n"
+                "\t\t\t    vmaxq_u8(vmaxq_u8(n4, n5), vmaxq_u8(n6, n7)));\n"
+                "\t\t\tvst1q_u8(dst + x, vminq_u8(vmaxq_u8(c, mn), mx));\n"
+                "\t\t}\n"
+                "#endif\n"
+                "\t\tfor (; x + step < bytes_w; x++) {\n"
+                "\t\t\tuint8_t c = cur[x];\n"
+                "\t\t\tuint8_t nb[8] = {\n"
+                "\t\t\t\tprev[x - step], prev[x], prev[x + step],\n"
+                "\t\t\t\tcur[x - step],           cur[x + step],\n"
+                "\t\t\t\tnxt[x - step],  nxt[x],  nxt[x + step]\n"
+                "\t\t\t};\n"
+                "\t\t\tuint8_t mn = nb[0], mx = nb[0];\n"
+                "\t\t\tfor (int k = 1; k < 8; k++) {\n"
+                "\t\t\t\tif (nb[k] < mn) mn = nb[k];\n"
+                "\t\t\t\tif (nb[k] > mx) mx = nb[k];\n"
+                "\t\t\t}\n"
+                "\t\t\tdst[x] = c < mn ? mn : (c > mx ? mx : c);\n"
+                "\t\t}\n"
+                "\t\tmemcpy(prev, cur, bytes_w);\n"
+                "\t\tif (r + 1u < r1) {\n"
+                "\t\t\tmemcpy(cur, nxt, bytes_w);\n"
+                "\t\t}\n"
+                "\t}\n"
                 "}\n"
                 "\n"
                 "static void\n"
@@ -1004,35 +1086,155 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\tfloat ag = (f->gain_unity > 0u && f->gain > 0u) ? (float)f->gain / (float)f->gain_unity : 1.0f;\n"
                 "\tfloat dg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
                 "\tfloat eff_gain = ag * dg;\n"
-                "\t/* Small-pixel front/ultra sensors benefit from slightly stronger NR at moderate ISO */\n"
-                "\tif (f->sensor != 1u) {\n"
-                "\t\teff_gain *= 1.35f;\n"
+                "\tbool small_pixel = (f->sensor != 1u);\n"
+                "\t/* Small-pixel front OV32B40 (0.70um) & ultra S5KJN5 (0.64um) engage full despeckle + NR earlier */\n"
+                "\tif (small_pixel) {\n"
+                "\t\teff_gain *= 1.50f;\n"
                 "\t}\n"
-                "\tif (eff_gain < 1.5f) {\n"
+                "\tif (!small_pixel && eff_gain < 1.5f) {\n"
                 "\t\treturn;\n"
+                "\t}\n"
+                "\tif (small_pixel && eff_gain < 1.2f) {\n"
+                "\t\teff_gain = 1.2f;\n"
                 "\t}\n"
                 "\tuint32_t ur0 = r0 / 2u;\n"
                 "\tuint32_t ur1 = (r1 + 1u) / 2u;\n"
                 "\tuint32_t uv_bytes = (width + 1u) & ~1u;\n"
                 "\tif (uv != NULL && ur0 < ur1 && uv_bytes >= 10u && uv_bytes <= 8192u) {\n"
-                "\t\tint thr_c = (int)(18.0f + fminf(eff_gain, 24.0f) * 2.2f);\n"
-                "\t\tif (thr_c > 68) thr_c = 68;\n"
+                "\t\tif (small_pixel || eff_gain >= 2.0f) {\n"
+                "\t\t\tnr_despeckle_plane(uv, uv_stride, uv_bytes, ur0, ur1, 2u, nr_buf[0], nr_buf[1]);\n"
+                "\t\t}\n"
+                "\t\tint thr_c = (int)(22.0f + fminf(eff_gain, 32.0f) * 2.5f);\n"
+                "\t\tif (thr_c > 96) thr_c = 96;\n"
                 "\t\tnr_chroma_pass(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
                 "\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
-                "\t\tif (eff_gain >= 5.0f) {\n"
+                "\t\tif (small_pixel || eff_gain >= 4.0f) {\n"
                 "\t\t\tnr_chroma_pass(uv, uv_stride, uv_bytes, ur0, ur1, thr_c,\n"
                 "\t\t\t    nr_buf[0], nr_buf[1], nr_buf[2], nr_buf[3]);\n"
                 "\t\t}\n"
                 "\t}\n"
-                "\tif (y != NULL && eff_gain >= 1.8f && r1 - r0 >= 2u) {\n"
-                "\t\tint thr_y = (int)(10.0f + fminf(eff_gain - 1.5f, 24.0f) * 1.4f);\n"
-                "\t\tif (thr_y > 42) thr_y = 42;\n"
-                "\t\tbool strong = (eff_gain >= 4.0f);\n"
+                "\tif (y != NULL && (small_pixel || eff_gain >= 1.8f) && r1 - r0 >= 2u) {\n"
+                "\t\tif (small_pixel || eff_gain >= 2.0f) {\n"
+                "\t\t\tnr_despeckle_plane(y, y_stride, width, r0, r1, 1u, nr_buf[0], nr_buf[1]);\n"
+                "\t\t}\n"
+                "\t\tint thr_y = (int)(12.0f + fminf(eff_gain, 32.0f) * 1.5f);\n"
+                "\t\tif (thr_y > 56) thr_y = 56;\n"
+                "\t\tbool strong = (small_pixel || eff_gain >= 3.5f);\n"
                 "\t\tnr_luma_pass(y, y_stride, width, r0, r1, thr_y, strong, nr_buf[0], nr_buf[1]);\n"
-                "\t\tif (eff_gain >= 6.0f) {\n"
-                "\t\t\tnr_luma_pass(y, y_stride, width, r0, r1, (thr_y * 3) >> 2, false, nr_buf[0], nr_buf[1]);\n"
+                "\t\tif (eff_gain >= 4.5f) {\n"
+                "\t\t\tnr_luma_pass(y, y_stride, width, r0, r1, (thr_y * 3) >> 2, strong, nr_buf[0], nr_buf[1]);\n"
                 "\t\t}\n"
                 "\t}\n"
+                "}\n"
+                "\n"
+                "/*\n"
+                " * NEON motion-adaptive Temporal Noise Reduction (TNR) for live preview/video NV12 frames.\n"
+                " * Keeps one compact <=4.5 MB previous-frame buffer; static regions integrate with 3:1 IIR\n"
+                " * (equivalent to multi-frame stacking, crushing animated dark-room grain with zero blur),\n"
+                " * while moving regions exceeding threshold pass through instantaneously with zero ghosting.\n"
+                " */\n"
+                "static void\n"
+                "tnr_blend_plane(uint8_t *cur, size_t cur_stride, uint8_t *prev, uint32_t row_bytes, uint32_t rows, int thr)\n"
+                "{\n"
+                "\tint thr_half = thr >> 1;\n"
+                "\tfor (uint32_t r = 0u; r < rows; r++) {\n"
+                "\t\tuint8_t *c_row = cur + (size_t)r * cur_stride;\n"
+                "\t\tuint8_t *p_row = prev + (size_t)r * row_bytes;\n"
+                "\t\tuint32_t x = 0u;\n"
+                "#if defined(__aarch64__)\n"
+                "\t\tuint8x16_t vt1 = vdupq_n_u8((uint8_t)thr_half);\n"
+                "\t\tuint8x16_t vt2 = vdupq_n_u8((uint8_t)thr);\n"
+                "\t\tfor (; x + 16u <= row_bytes; x += 16u) {\n"
+                "\t\t\tuint8x16_t c = vld1q_u8(c_row + x);\n"
+                "\t\t\tuint8x16_t p = vld1q_u8(p_row + x);\n"
+                "\t\t\tuint8x16_t d = vabdq_u8(c, p);\n"
+                "\t\t\tuint8x16_t m50 = vrhaddq_u8(p, c);\n"
+                "\t\t\tuint8x16_t m75 = vrhaddq_u8(p, m50);\n"
+                "\t\t\tuint8x16_t o = vbslq_u8(vcleq_u8(d, vt2), m50, c);\n"
+                "\t\t\to = vbslq_u8(vcleq_u8(d, vt1), m75, o);\n"
+                "\t\t\tvst1q_u8(c_row + x, o);\n"
+                "\t\t\tvst1q_u8(p_row + x, o);\n"
+                "\t\t}\n"
+                "#endif\n"
+                "\t\tfor (; x < row_bytes; x++) {\n"
+                "\t\t\tint c = c_row[x], p = p_row[x];\n"
+                "\t\t\tint d = c >= p ? c - p : p - c;\n"
+                "\t\t\tuint8_t o = (d <= thr_half) ? (uint8_t)((3 * p + c + 2) >> 2) :\n"
+                "\t\t\t    (d <= thr ? (uint8_t)((p + c + 1) >> 1) : (uint8_t)c);\n"
+                "\t\t\tc_row[x] = o;\n"
+                "\t\t\tp_row[x] = o;\n"
+                "\t\t}\n"
+                "\t}\n"
+                "}\n"
+                "\n"
+                "void\n"
+                "isp_tnr_apply_nv12(const struct isp *isp, const struct annibale_camera_frame *f,\n"
+                "    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height)\n"
+                "{\n"
+                "\tstatic pthread_mutex_t tnr_lock = PTHREAD_MUTEX_INITIALIZER;\n"
+                "\tstatic uint8_t *tnr_y = NULL, *tnr_uv = NULL;\n"
+                "\tstatic size_t tnr_cap_y = 0, tnr_cap_uv = 0;\n"
+                "\tstatic uint32_t tnr_sensor = 0, tnr_w = 0, tnr_h = 0;\n"
+                "\tstatic bool tnr_valid = false;\n"
+                "\n"
+                "\tif (isp == NULL || f == NULL || y == NULL || uv == NULL || width < 16u || height < 16u) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tsize_t pixels = (size_t)width * (size_t)height;\n"
+                "\tif (pixels > 3500000u) {\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tfloat ag = (f->gain_unity > 0u && f->gain > 0u) ? (float)f->gain / (float)f->gain_unity : 1.0f;\n"
+                "\tfloat dg = isp->digital > 0.0f ? isp->digital : 1.0f;\n"
+                "\tfloat eff_gain = ag * dg;\n"
+                "\tbool small_pixel = (f->sensor != 1u);\n"
+                "\tif (!small_pixel && eff_gain < 2.5f) {\n"
+                "\t\tpthread_mutex_lock(&tnr_lock);\n"
+                "\t\ttnr_valid = false;\n"
+                "\t\tpthread_mutex_unlock(&tnr_lock);\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tuint32_t uv_bytes = (width + 1u) & ~1u;\n"
+                "\tuint32_t uv_rows = (height + 1u) / 2u;\n"
+                "\tsize_t need_y = pixels;\n"
+                "\tsize_t need_uv = (size_t)uv_bytes * (size_t)uv_rows;\n"
+                "\n"
+                "\tpthread_mutex_lock(&tnr_lock);\n"
+                "\tif (need_y > tnr_cap_y || need_uv > tnr_cap_uv) {\n"
+                "\t\tuint8_t *ny = realloc(tnr_y, need_y);\n"
+                "\t\tuint8_t *nuv = realloc(tnr_uv, need_uv);\n"
+                "\t\tif (ny != NULL) tnr_y = ny;\n"
+                "\t\tif (nuv != NULL) tnr_uv = nuv;\n"
+                "\t\tif (ny == NULL || nuv == NULL) {\n"
+                "\t\t\ttnr_valid = false;\n"
+                "\t\t\tpthread_mutex_unlock(&tnr_lock);\n"
+                "\t\t\treturn;\n"
+                "\t\t}\n"
+                "\t\ttnr_cap_y = need_y;\n"
+                "\t\ttnr_cap_uv = need_uv;\n"
+                "\t\ttnr_valid = false;\n"
+                "\t}\n"
+                "\tif (!tnr_valid || tnr_sensor != f->sensor || tnr_w != width || tnr_h != height) {\n"
+                "\t\tfor (uint32_t r = 0u; r < height; r++) {\n"
+                "\t\t\tmemcpy(tnr_y + (size_t)r * width, y + (size_t)r * y_stride, width);\n"
+                "\t\t}\n"
+                "\t\tfor (uint32_t r = 0u; r < uv_rows; r++) {\n"
+                "\t\t\tmemcpy(tnr_uv + (size_t)r * uv_bytes, uv + (size_t)r * uv_stride, uv_bytes);\n"
+                "\t\t}\n"
+                "\t\ttnr_sensor = f->sensor;\n"
+                "\t\ttnr_w = width;\n"
+                "\t\ttnr_h = height;\n"
+                "\t\ttnr_valid = true;\n"
+                "\t\tpthread_mutex_unlock(&tnr_lock);\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tint thr_y = (int)(14.0f + fminf(eff_gain, 24.0f) * 1.1f);\n"
+                "\tif (thr_y > 36) thr_y = 36;\n"
+                "\tint thr_c = (int)(20.0f + fminf(eff_gain, 24.0f) * 1.4f);\n"
+                "\tif (thr_c > 48) thr_c = 48;\n"
+                "\ttnr_blend_plane(y, y_stride, tnr_y, width, height, thr_y);\n"
+                "\ttnr_blend_plane(uv, uv_stride, tnr_uv, uv_bytes, uv_rows, thr_c);\n"
+                "\tpthread_mutex_unlock(&tnr_lock);\n"
                 "}\n"
                 "\n"
                 "void\n"
@@ -1061,12 +1263,13 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "}",
             ),
         ],
-        "bixi-media-isp-nr-stage5.3:",
+        "bixi-media-isp-nr-stage5.4:",
     )
 
-    # 9. media_video_caps.inc + inject_media.c + bixi_sync_streams.inc (Stage 5.3):
+    # 9. media_video_caps.inc + inject_media.c + bixi_sync_streams.inc (Stage 5.4):
     #    - Log every initialized FigCaptureSourceBacking (name, uniqueID, formats, syncIDs) cleanly.
-    #    - Expose AnnibaleSyncStreamsGroup across all BWFigCaptureDevice SyncGroup accessors.
+    #    - Expose AnnibaleSyncStreamsGroup across all BWFigCaptureDevice SyncGroup accessors +
+    #      trace BWFigVideoCaptureSynchronizedStreamsGroup init result/error cleanly.
     inject_dir = userland_dir / "userland" / "src" / "inject"
     patch_file(
         inject_dir / "media_video_caps.inc",
@@ -1107,7 +1310,7 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
         [
             (
                 '#include "media_video_caps.inc"',
-                '/* bixi-media-sync-group-stage5.3: native Back Dual Wide (0.5x / 1x) in stock Camera.app */\n'
+                '/* bixi-media-sync-group-stage5.4: native Back Dual Wide (0.5x / 1x) in stock Camera.app */\n'
                 '#include "media_video_caps.inc"\n'
                 '#include "bixi_sync_streams.inc"',
             ),
@@ -1133,10 +1336,12 @@ def apply_bixi_media_overlay(userland_dir: Path) -> None:
                 "\t  0UL, (IMP)bixi_device_get_prop, &original_bixi_device_get_prop, true, false },\n"
                 '\t{ "BWFigCaptureDevice", "getPropertyIfSupported:error:",\n'
                 "\t  0UL, (IMP)bixi_device_get_prop_if, &original_bixi_device_get_prop_if, true, false },\n"
+                '\t{ "BWFigVideoCaptureSynchronizedStreamsGroup", "initWithSynchronizedStreamsGroup:activeStreams:readOnly:baseZoomFactorOverrides:clientBaseZoomFactorsByPortType:error:",\n'
+                "\t  0UL, (IMP)bixi_video_sync_group_init, &original_bixi_video_sync_group_init, true, false },\n"
                 "};",
             ),
         ],
-        "bixi-media-sync-group-stage5.3:",
+        "bixi-media-sync-group-stage5.4:",
     )
 
 
@@ -1144,7 +1349,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Apply bixi camera overlay to hackios-xnu-userland")
     ap.add_argument("--userland-dir", type=Path, required=True)
     args = ap.parse_args()
-    print(f"=== Applying bixi media overlay (Stage 5.3) to {args.userland_dir} ===")
+    print(f"=== Applying bixi media overlay (Stage 5.4) to {args.userland_dir} ===")
     apply_bixi_media_overlay(args.userland_dir)
 
 
