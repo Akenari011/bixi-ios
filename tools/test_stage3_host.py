@@ -3189,7 +3189,7 @@ def verify_stage4_5_overlay(k90: Path) -> None:
         assert needle in bb, f"Missing {needle} in AnnibaleBaseband.cpp"
 
     inst_sh = (Path(__file__).resolve().parent / "install_ios26_phone.sh").read_text(encoding="utf-8")
-    assert "v0.8.2-stage5-bixi-camera-native-05x" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.2"
+    assert "v0.8.3-stage5-bixi-camera-native-05x-fix" in inst_sh, "install_ios26_phone.sh default BIXI_TAG must be v0.8.3"
 
     print("[PASS] bixi Stage 4.5 overlay wiring (tzsc <-> SSGSCA(85)/5009 bridge, qwesd/ssgtzd identity, cb_post, redacted storage.txt, sticky mpss_svcs)")
 
@@ -4117,6 +4117,7 @@ def verify_stage5_camera(k90: Path) -> None:
     for needle in (
         "AnnibaleSyncStreamsGroup",
         "bixi_capture_device_init",
+        'class_getInstanceVariable(cls, "_stream")',
         "kFigCaptureSynchronizedStreamsGroupProperty_BaseZoomFactorsByPortType",
         "kFigCaptureSynchronizedStreamsGroupProperty_Extrinsics",
         "setMasterStream:slaveConfigurationsByPortType:",

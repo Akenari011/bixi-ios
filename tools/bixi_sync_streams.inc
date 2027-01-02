@@ -131,7 +131,18 @@ bixi_bw_stream_fig(id bw_stream)
 	if (bw_stream == nil) {
 		return NULL;
 	}
-	return ((CFTypeRef (*)(id, SEL))objc_msgSend)(bw_stream, sel_registerName("figCaptureStream"));
+	Class cls = object_getClass(bw_stream);
+	if (cls != NULL) {
+		Ivar iv = class_getInstanceVariable(cls, "_stream");
+		if (iv != NULL) {
+			return *(CFTypeRef *)((const char *)bw_stream + ivar_getOffset(iv));
+		}
+	}
+	SEL sel = sel_registerName("figCaptureStream");
+	if (cls != NULL && class_respondsToSelector(cls, sel)) {
+		return ((CFTypeRef (*)(id, SEL))objc_msgSend)(bw_stream, sel);
+	}
+	return NULL;
 }
 
 static CFStringRef
